@@ -132,6 +132,11 @@ import {
   isReservedOfficialHandle,
   setRuntimeOfficialVybeUid,
 } from './utils/verification';
+import { getVybeDeviceId } from './utils/deviceId';
+import {
+  HumanChallengeData,
+  HumanVerificationModal,
+} from './components/HumanVerificationModal';
 import {
   acknowledgeFirestoreMessagesDelivered,
   addCommentIfRemoteVideo,
@@ -248,12 +253,12 @@ const EMPTY_WALLET: WalletState = {
 
 const DEFAULT_LIVE_BROADCAST: ActiveLiveBroadcast = {
   id: 'global-live',
-  hostHandle: '@dj_kairo_nbo',
-  hostInitials: 'DK',
-  title: 'Nairobi Rooftop Afro-Tech Session',
+  hostHandle: '',
+  hostInitials: 'VC',
+  title: 'No active live broadcast',
   category: 'Music',
   allowGifts: true,
-  isActive: true,
+  isActive: false,
 };
 
 const ADMIN_EMAIL = 'vybeconnect01@gmail.com';
@@ -389,6 +394,9 @@ export default function App() {
   >([]);
 
   const [posts, setPosts] = useState<VybePost[]>(INITIAL_POSTS);
+  const [humanChallenge, setHumanChallenge] = useState<HumanChallengeData | null>(null);
+  const [humanChallengeReason, setHumanChallengeReason] = useState<string>('');
+  const pendingChallengeRetryRef = useRef<(() => void) | null>(null);
   const [communities, setCommunities] = useState<CommunityItem[]>(() => {
     try {
       const raw = localStorage.getItem('vybe_community_themes_v1');
@@ -5954,28 +5962,116 @@ export default function App() {
     visibleFeedPosts,
   ]);
 
+  const postAuthenticatedInteraction = useCallback(
+    async (
+      postId: string,
+      payload: {
+        action: 'like' | 'view' | 'comment' | 'repost';
+        text?: string;
+        watchMs?: number;
+        desiredState?: boolean;
+      }
+    ) => {
+      const current = auth.currentUser || fbUser;
+      if (!current) return null;
+      try {
+        const token = await current.getIdToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        };
+        const devId = getVybeDeviceId();
+        if (devId) headers['X-Vybe-Device-Id'] = devId;
+        const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 429 || res.status === 403) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            code?: string;
+            error?: string;
+            challenge?: HumanChallengeData;
+          };
+          if (errData.code === 'HUMAN_CHALLENGE_REQUIRED' && errData.challenge) {
+            pendingChallengeRetryRef.current = () => {
+              void postAuthenticatedInteraction(postId, payload);
+            };
+            setHumanChallengeReason(
+              errData.error || 'Complete this quick check to confirm you are human.'
+            );
+            setHumanChallenge(errData.challenge);
+          } else if (errData.code === 'ACCOUNT_SUSPENDED') {
+            showToast(errData.error || 'Your account is suspended pending safety review.', '⚠️');
+          }
+          return null;
+        }
+        if (!res.ok) return null;
+        return (await res.json()) as {
+          post?: {
+            id: string;
+            likes?: number;
+            views?: number;
+            reposts?: number;
+            likedByMe?: boolean;
+            repostedByMe?: boolean;
+          };
+        };
+      } catch {
+        return null;
+      }
+    },
+    [fbUser, showToast]
+  );
+
+  const reportAuthLifecycleEvent = useCallback(
+    async (userObj: typeof fbUser, eventType: 'register' | 'login') => {
+      if (!userObj) return;
+      try {
+        const token = await userObj.getIdToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        };
+        const devId = getVybeDeviceId();
+        if (devId) headers['X-Vybe-Device-Id'] = devId;
+        const res = await fetch('/api/auth/login-event', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ eventType, deviceId: devId }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { challenge?: HumanChallengeData };
+          if (data.challenge) {
+            setHumanChallengeReason(
+              'Unusual sign-in activity detected. Please complete a quick human check.'
+            );
+            setHumanChallenge(data.challenge);
+          }
+        }
+      } catch {
+        // non-blocking telemetry
+      }
+    },
+    []
+  );
+
   const handleRegisterView = useCallback(
     (postId: string) => {
-      if (!postId) return;
-      setPosts((prev) =>
-        prev.map((p) => {
-          if (p.id !== postId) return p;
-          const nextViews = (p.views ?? 0) + 1;
-          if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-            void updateVideoMetricsIfRemote(postId, { viewsCount: nextViews });
-          }
-          return { ...p, views: nextViews };
-        })
-      );
-      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'view' }),
-      }).catch(() => {
-        // Seed posts may not live on server store
+      if (!postId || !(auth.currentUser || fbUser)) return;
+      void postAuthenticatedInteraction(postId, {
+        action: 'view',
+        watchMs: 2500,
+      }).then((data) => {
+        const serverViews = data?.post?.views;
+        if (typeof serverViews === 'number') {
+          setPosts((prev) =>
+            prev.map((p) => (p.id === postId ? { ...p, views: serverViews } : p))
+          );
+        }
       });
     },
-    [fbUser]
+    [fbUser, postAuthenticatedInteraction]
   );
 
   const handleToggleFavoriteGift = useCallback((giftId: string) => {
@@ -6010,7 +6106,8 @@ export default function App() {
     try {
       await ensureAuthPersistence();
       const provider = createGoogleSignInProvider(emailHint);
-      await signInWithPopup(auth, provider);
+      const cred = await signInWithPopup(auth, provider);
+      void reportAuthLifecycleEvent(cred.user, 'login');
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
       } catch {
@@ -6034,6 +6131,7 @@ export default function App() {
     try {
       await ensureAuthPersistence();
       const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      void reportAuthLifecycleEvent(cred.user, 'login');
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
       } catch {
@@ -6064,8 +6162,34 @@ export default function App() {
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
     try {
+      const devId = getVybeDeviceId();
+      const checkHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (devId) checkHeaders['X-Vybe-Device-Id'] = devId;
+      const checkRes = await fetch('/api/auth/register-check', {
+        method: 'POST',
+        headers: checkHeaders,
+        body: JSON.stringify({ email: cleanEmail, deviceId: devId }),
+      });
+      if (checkRes.status === 429) {
+        const checkData = (await checkRes.json().catch(() => ({}))) as {
+          error?: string;
+          challenge?: HumanChallengeData;
+        };
+        if (checkData.challenge) {
+          pendingChallengeRetryRef.current = () => {
+            void handleEmailRegister(email, password, displayName);
+          };
+          setHumanChallengeReason(
+            checkData.error || 'Please verify you are human before creating an account.'
+          );
+          setHumanChallenge(checkData.challenge);
+          setAuthLoading(false);
+          return;
+        }
+      }
       await ensureAuthPersistence();
       const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      void reportAuthLifecycleEvent(cred.user, 'register');
       if (cleanDisplayName) {
         try {
           await updateProfile(cred.user, { displayName: cleanDisplayName });
@@ -6670,21 +6794,23 @@ export default function App() {
 
   // Feed Interactions
   const handleToggleLike = (postId: string) => {
-    let shouldSyncLike = false;
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to like posts', '🔒');
+      return;
+    }
+    let desiredLiked = false;
     let deltaForOwnPost = 0;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
         const nextLiked = !p.liked;
-        shouldSyncLike = nextLiked;
+        desiredLiked = nextLiked;
         const delta = nextLiked ? 1 : -1;
         if (p.isMine || (fbUser?.uid && p.authorUid === fbUser.uid)) {
           deltaForOwnPost = delta;
         }
         const nextLikes = Math.max(0, p.likes + delta);
-        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-          void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
-        }
         return { ...p, liked: nextLiked, likes: nextLikes };
       })
     );
@@ -6700,18 +6826,32 @@ export default function App() {
         return prev;
       });
     }
-    if (shouldSyncLike) {
-      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'like' }),
-      }).catch(() => {
-        // ignore if seed post
-      });
-    }
+    void postAuthenticatedInteraction(postId, {
+      action: 'like',
+      desiredState: desiredLiked,
+    }).then((data) => {
+      if (typeof data?.post?.likes === 'number') {
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId
+              ? {
+                  ...p,
+                  likes: data.post!.likes!,
+                  liked: data.post!.likedByMe ?? desiredLiked,
+                }
+              : p
+          )
+        );
+      }
+    });
   };
 
   const handleDoubleTapLike = (postId: string) => {
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to like posts', '🔒');
+      return;
+    }
     let shouldSyncLike = false;
     let isOwnPost = false;
     setPosts((prev) =>
@@ -6721,11 +6861,7 @@ export default function App() {
         if (p.isMine || (fbUser?.uid && p.authorUid === fbUser.uid)) {
           isOwnPost = true;
         }
-        const nextLikes = p.likes + 1;
-        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-          void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
-        }
-        return { ...p, liked: true, likes: nextLikes };
+        return { ...p, liked: true, likes: p.likes + 1 };
       })
     );
     if (isOwnPost) {
@@ -6741,12 +6877,19 @@ export default function App() {
       });
     }
     if (shouldSyncLike) {
-      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'like' }),
-      }).catch(() => {
-        // ignore if seed post
+      void postAuthenticatedInteraction(postId, {
+        action: 'like',
+        desiredState: true,
+      }).then((data) => {
+        if (typeof data?.post?.likes === 'number') {
+          setPosts((prev) =>
+            prev.map((p) =>
+              p.id === postId
+                ? { ...p, likes: data.post!.likes!, liked: data.post!.likedByMe ?? true }
+                : p
+            )
+          );
+        }
       });
     }
   };
@@ -6767,6 +6910,11 @@ export default function App() {
   };
 
   const handleToggleRepost = (postId: string) => {
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to repost', '🔒');
+      return;
+    }
     let addedRepost = false;
     setPosts((prev) => {
       const nextPosts = prev.map((p) => {
@@ -6791,15 +6939,20 @@ export default function App() {
       addedRepost ? 'Reposted to your Profile' : 'Removed from Profile Reposts',
       '🔁'
     );
-    if (addedRepost) {
-      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'repost' }),
-      }).catch(() => {
-        // ignore if seed post
-      });
-    }
+    void postAuthenticatedInteraction(postId, {
+      action: 'repost',
+      desiredState: addedRepost,
+    }).then((data) => {
+      if (typeof data?.post?.reposts === 'number') {
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId
+              ? { ...p, reposts: data.post!.reposts!, reposted: data.post!.repostedByMe ?? addedRepost }
+              : p
+          )
+        );
+      }
+    });
   };
 
   const handleToggleFollowByHandle = (rawHandle: string, explicitDesired?: boolean) => {
@@ -6840,20 +6993,39 @@ export default function App() {
     if (fbUser) {
       void fbUser
         .getIdToken()
-        .then((token) =>
-          fetch('/api/social/follows/toggle', {
+        .then((token) => {
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          };
+          const devId = getVybeDeviceId();
+          if (devId) headers['X-Vybe-Device-Id'] = devId;
+          return fetch('/api/social/follows/toggle', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers,
             body: JSON.stringify({
               targetHandle: cleanHandle,
               desiredFollowing: nextFollowed,
             }),
-          })
-        )
+          });
+        })
         .then(async (res) => {
+          if (res.status === 429) {
+            const errData = (await res.json().catch(() => ({}))) as {
+              code?: string;
+              error?: string;
+              challenge?: HumanChallengeData;
+            };
+            if (errData.code === 'HUMAN_CHALLENGE_REQUIRED' && errData.challenge) {
+              pendingChallengeRetryRef.current = () =>
+                handleToggleFollowByHandle(cleanHandle, nextFollowed);
+              setHumanChallengeReason(
+                errData.error || 'Complete this quick check to continue following.'
+              );
+              setHumanChallenge(errData.challenge);
+            }
+            return;
+          }
           if (!res.ok) return;
           const payload = (await res.json()) as {
             followedHandles?: string[];
@@ -6907,6 +7079,13 @@ export default function App() {
   };
 
   const handleAddComment = (postId: string, text: string) => {
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to post a comment', '🔒');
+      return;
+    }
+    const cleanText = text.trim();
+    if (!cleanText) return;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
@@ -6922,30 +7101,20 @@ export default function App() {
             user: user.handle,
             verified: Boolean(user.verified || isCurrentOfficial),
             isOfficialAccount: isCurrentOfficial,
-            text,
+            text: cleanText,
             time: 'Just now',
           },
           ...p.comments,
         ];
         if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-          void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, text);
-          void updateVideoMetricsIfRemote(postId, {
-            commentsCount: nextComments.length,
-          });
+          void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, cleanText);
         }
         return { ...p, comments: nextComments };
       })
     );
-    void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'comment',
-        userHandle: user.handle,
-        text,
-      }),
-    }).catch(() => {
-      // ignore if seed post
+    void postAuthenticatedInteraction(postId, {
+      action: 'comment',
+      text: cleanText,
     });
   };
 
@@ -11373,6 +11542,24 @@ export default function App() {
           </div>
         </div>
       )}
+      <HumanVerificationModal
+        open={Boolean(humanChallenge)}
+        challenge={humanChallenge}
+        reasonMessage={humanChallengeReason}
+        getAuthToken={getAuthToken}
+        onClose={() => {
+          setHumanChallenge(null);
+          pendingChallengeRetryRef.current = null;
+        }}
+        onChallengeRefreshed={(nextChallenge) => setHumanChallenge(nextChallenge)}
+        onVerified={() => {
+          const retry = pendingChallengeRetryRef.current;
+          pendingChallengeRetryRef.current = null;
+          setHumanChallenge(null);
+          showToast('Verification complete! Thank you for keeping Vybe real.', '✅');
+          if (retry) retry();
+        }}
+      />
     </div>
   );
 }

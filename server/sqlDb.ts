@@ -1063,10 +1063,97 @@ export function getSqlDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_media_events_type_created ON media_events(event_type, created_at DESC);
+
+    -- Zero-Bots & Authentic Engagement tables
+    CREATE TABLE IF NOT EXISTS post_likes (
+      post_id TEXT NOT NULL,
+      uid TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (post_id, uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_post_likes_post ON post_likes(post_id);
+    CREATE INDEX IF NOT EXISTS idx_post_likes_uid_created ON post_likes(uid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS post_reposts (
+      post_id TEXT NOT NULL,
+      uid TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (post_id, uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_post_reposts_post ON post_reposts(post_id);
+
+    CREATE TABLE IF NOT EXISTS post_views (
+      post_id TEXT NOT NULL,
+      viewer_key TEXT NOT NULL,
+      uid TEXT,
+      watch_ms INTEGER NOT NULL DEFAULT 0,
+      qualified INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (post_id, viewer_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_post_views_post_qualified ON post_views(post_id, qualified);
+    CREATE INDEX IF NOT EXISTS idx_post_views_uid_created ON post_views(uid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS device_registrations (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      device_id TEXT NOT NULL DEFAULT '',
+      ip_hash TEXT NOT NULL DEFAULT '',
+      email_domain TEXT NOT NULL DEFAULT '',
+      event_type TEXT NOT NULL DEFAULT 'register',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_reg_device_created ON device_registrations(device_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_device_reg_ip_created ON device_registrations(ip_hash, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_device_reg_uid ON device_registrations(uid);
+
+    CREATE TABLE IF NOT EXISTS account_security_state (
+      uid TEXT PRIMARY KEY,
+      risk_score INTEGER NOT NULL DEFAULT 0,
+      review_status TEXT NOT NULL DEFAULT 'clear',
+      challenge_required INTEGER NOT NULL DEFAULT 0,
+      flagged_reasons_json TEXT NOT NULL DEFAULT '[]',
+      last_reviewed_by TEXT,
+      last_reviewed_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_acct_sec_status ON account_security_state(review_status, risk_score DESC);
+
+    CREATE TABLE IF NOT EXISTS bot_risk_events (
+      id TEXT PRIMARY KEY,
+      uid TEXT,
+      device_id TEXT,
+      ip_hash TEXT,
+      event_type TEXT NOT NULL,
+      risk_delta INTEGER NOT NULL DEFAULT 0,
+      severity TEXT NOT NULL DEFAULT 'low',
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_risk_uid_created ON bot_risk_events(uid, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bot_risk_created ON bot_risk_events(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS verification_challenges (
+      id TEXT PRIMARY KEY,
+      uid TEXT,
+      device_id TEXT,
+      ip_hash TEXT,
+      kind TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      answer_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ver_chal_uid_status ON verification_challenges(uid, status);
+    CREATE INDEX IF NOT EXISTS idx_ver_chal_device_status ON verification_challenges(device_id, status);
   `);
   ensureColumnExists(db, 'private_media_files', 'recipient_uid', 'TEXT');
   ensureColumnExists(db, 'media_assets', 'storage_provider', "TEXT NOT NULL DEFAULT 'vybe_persistent_server'");
   ensureColumnExists(db, 'media_assets', 'category', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'post_comments', 'author_uid', "TEXT NOT NULL DEFAULT ''");
 
   dbInstance = db;
   dbInstancePath = targetDbPath;

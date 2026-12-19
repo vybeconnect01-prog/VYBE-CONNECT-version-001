@@ -1812,24 +1812,6 @@ export function AuthOnboardingModal({
           </p>
         </div>
 
-        {/* Google Sign-In */}
-        {mode !== 'reset' && onPhoneEmailAuth && (
-          <div className="space-y-3">
-            <GoogleSignInButton
-              label="Continue with Google"
-              loading={loading && activeAction === 'google'}
-              disabled={!agreed || loading || resetBusy}
-              onClick={handleGoogleSignInClick}
-              className="w-full"
-            />
-            <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-zinc-500">
-              <div className="h-px flex-1 bg-white/10" />
-              <span>or continue with email</span>
-              <div className="h-px flex-1 bg-white/10" />
-            </div>
-          </div>
-        )}
-
         {/* Mode Tabs (Sign In / Create Account) */}
         {mode !== 'reset' && (
           <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-black/35 border border-white/10">
@@ -1932,27 +1914,35 @@ export function AuthOnboardingModal({
               />
             )}
 
-            <button
-              type="submit"
-              disabled={(mode !== 'reset' && !agreed) || loading || resetBusy}
-              className={`w-full py-3 min-h-[44px] rounded-2xl font-display font-extrabold text-sm transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
-                (mode === 'reset' || agreed) && !loading && !resetBusy
-                  ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
-                  : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
-              }`}
-            >
-              {mode === 'reset'
-                ? resetBusy
-                  ? 'Sending Reset Link...'
-                  : 'Send Password Reset Link'
-                : mode === 'signup'
-                ? loading && activeAction === 'email'
+            {mode === 'signin' ? (
+              onPhoneEmailAuth && (
+                <GoogleSignInButton
+                  label="Continue with Google"
+                  loading={loading && activeAction === 'google'}
+                  disabled={!agreed || loading || resetBusy}
+                  onClick={handleGoogleSignInClick}
+                  className="w-full py-3 min-h-[48px] text-sm font-bold shadow-[0_0_24px_rgba(255,255,255,0.12)]"
+                />
+              )
+            ) : (
+              <button
+                type="submit"
+                disabled={(mode !== 'reset' && !agreed) || loading || resetBusy}
+                className={`w-full py-3 min-h-[44px] rounded-2xl font-display font-extrabold text-sm transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
+                  (mode === 'reset' || agreed) && !loading && !resetBusy
+                    ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
+                    : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
+                }`}
+              >
+                {mode === 'reset'
+                  ? resetBusy
+                    ? 'Sending Reset Link...'
+                    : 'Send Password Reset Link'
+                  : loading && activeAction === 'email'
                   ? 'Creating Account...'
-                  : 'Create Account'
-                : loading && activeAction === 'email'
-                ? 'Signing In...'
-                : 'Sign In'}
-            </button>
+                  : 'Create Account'}
+              </button>
+            )}
 
             {mode === 'reset' && (
               <button

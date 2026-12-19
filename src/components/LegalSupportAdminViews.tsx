@@ -97,6 +97,7 @@ import {
 } from '../types/vybe';
 import { GiftArtwork } from './GiftArtwork';
 import { VybePremiumBadge } from './VybePremiumBadge';
+import { AdminAntiBotPanel } from './AdminAntiBotPanel';
 
 function renderTextWithClickableContacts(text: string): React.ReactNode {
   const tokenRe = /(vybepaymentshq@gmail\.com|vybeconnect01@gmail\.com|https:\/\/vybeconnect\.app)/gi;
@@ -1573,7 +1574,7 @@ export function AdminDashboardView({
   onReconcileTransaction,
 }: AdminDashboardViewProps) {
   const [tab, setTab] = useState<
-    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'discovery' | 'storage' | 'logs'
+    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'discovery' | 'storage' | 'integrity' | 'logs'
   >('catalog');
   const [storageSummary, setStorageSummary] = useState<{
     totalBytesUsed: number;
@@ -2340,6 +2341,7 @@ export function AdminDashboardView({
             { id: 'discovery' as const, label: 'Discovery & Recs' },
             { id: 'storage' as const, label: 'Media & Storage' },
             { id: 'moderation' as const, label: 'Content & Reports' },
+            { id: 'integrity' as const, label: 'Anti-Bot & Integrity' },
             { id: 'logs' as const, label: 'Audit Logs' },
           ].map((t) => (
             <button
@@ -5443,6 +5445,10 @@ export function AdminDashboardView({
         )}
 
         {/* TAB 5: AUDIT LOGS */}
+        {tab === 'integrity' && (
+          <AdminAntiBotPanel getAuthToken={getAuthToken} />
+        )}
+
         {tab === 'logs' && (
           <div className="space-y-5">
             <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">

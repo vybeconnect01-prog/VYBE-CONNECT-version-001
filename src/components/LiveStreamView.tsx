@@ -88,7 +88,7 @@ export function LiveStreamView({
   const [inputValue, setInputValue] = useState('');
   const [floatingHearts, setFloatingHearts] = useState<FloatingHeart[]>([]);
   const [tapBursts, setTapBursts] = useState<TapHeartBurst[]>([]);
-  const [liveLikes, setLiveLikes] = useState<number>(128);
+  const [liveLikes, setLiveLikes] = useState<number>(0);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [activePoll, setActivePoll] = useState<LivePoll | null>(null);
   const [votedPollOptId, setVotedPollOptId] = useState<string | null>(null);

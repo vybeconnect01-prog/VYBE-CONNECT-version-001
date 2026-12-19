@@ -192,7 +192,7 @@ export function DiscoverVideoLounge({
   const [callSeconds, setCallSeconds] = useState<number>(0);
   const [connectedSeconds, setConnectedSeconds] = useState<number>(0);
   const [sessionVcSpent, setSessionVcSpent] = useState<number>(0);
-  const [liveMatchesCount, setLiveMatchesCount] = useState<number>(159552);
+  const [liveMatchesCount, setLiveMatchesCount] = useState<number>(0);
   const [boostActive, setBoostActive] = useState<boolean>(false);
   const [boostInFlight, setBoostInFlight] = useState<boolean>(false);
   const [boostNotice, setBoostNotice] = useState<string | null>(null);
@@ -234,14 +234,7 @@ export function DiscoverVideoLounge({
     Boolean(isSignedIn) && sessionPaid && availableCoins < Math.max(LOW_BALANCE_WARNING_VC, discoverRateVcPerMin);
   const openWallet = onOpenWallet ?? (() => onOpenSection('wallet'));
 
-  const [historyEntries, setHistoryEntries] = useState<LoungeHistoryEntry[]>(() =>
-    candidates.slice(0, 3).map((c, idx) => ({
-      id: `hist-init-${c.id}`,
-      candidate: c,
-      when: idx === 0 ? '2h ago' : idx === 1 ? 'Yesterday' : '2d ago',
-      duration: idx === 0 ? '04:18' : idx === 1 ? '02:45' : '06:02',
-    }))
-  );
+  const [historyEntries, setHistoryEntries] = useState<LoungeHistoryEntry[]>([]);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);

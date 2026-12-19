@@ -1,22 +1,21 @@
-# VYBE CONNECT Security Specification (Phase 0)
+# Vybe Connect — Zero-Bots & Authentic Engagement Security Spec
 
-## 1. Core Data Invariants
-1. **PII Isolation**: User emails, birth years, and privacy preferences live strictly in `/users/{userId}/private/info`, never in public `/users/{userId}`.
-2. **No Self-Assigned Privileges**: Users cannot set `verified: true`, `accountStatus: 'suspended'`, or create `/admins/{uid}` documents.
-3. **Immutable Ownership & Timestamps**: `uid`, `authorUid`, `senderUid`, `reporterUid`, and `createdAt` cannot be forged or modified after creation; `createdAt` and `updatedAt` must match `request.time`.
-4. **Strict Financial Ledger Separation**: `/transactions` and `/giftEvents` are append-only (`allow update, delete: if false` for non-admins); `/wallets/{userId}` can only be read/updated by the owner with bounded non-negative values or by an admin.
-5. **Query Enforcer**: All `allow list` rules on private collections (`wallets`, `transactions`, `withdrawals`, `reports`, `supportTickets`, `matches`) validate `resource.data.uid == request.auth.uid` (or `isAdmin()`), never trusting client-side filters alone.
-
-## 2. The "Dirty Dozen" Attack Payloads (All Must Return PERMISSION_DENIED)
-1. **Shadow Field Injection on Profile**: `{ uid, username, displayName, verified: true, role: "admin" }`
-2. **Cross-User Wallet Tampering**: Authenticated user A attempting to read or write `/wallets/{userB}`
-3. **PII Leak Attempt**: Authenticated user A reading `/users/{userB}/private/info`
-4. **Timestamp Forgery**: Creating a video with `createdAt: "2020-01-01T00:00:00Z"` instead of `request.time`
-5. **Author Spoofing**: Creating a video or comment with `authorUid != request.auth.uid`
-6. **Oversized ID Poisoning**: Document ID > 128 chars or containing `/` / special symbols
-7. **Unverified Email Bypass**: Attempting writes when `request.auth.token.email_verified == false`
-8. **Ledger Deletion/Mutation**: Attempting `delete` or `update` on `/transactions/{txId}`
-9. **Report Status Tampering**: Non-admin user updating `/reports/{reportId}` `status` to `'resolved'`
-10. **Admin Log Forgery**: Non-admin writing to `/adminLogs/{logId}`
-11. **Unbounded Array Poisoning**: Passing > 10 items in `interests` or `hashtags`
-12. **Blanket List Scraping**: Unfiltered `getDocs(collection(db, 'supportTickets'))` by non-admin user
+## Core Invariants
+1. **Authentic User Accounts**: Only real authenticated Firebase Auth users can write data. Known seeded/dummy accounts are purged non-destructively while preserving legitimate users, posts, messages, and financial records.
+2. **Exclusive Official Verification**: Only the permanent official `@vybeconnect01` account holds `verified = true` / `isOfficialAccount = true`.
+3. **Deduplicated Engagement**:
+   - Likes: unique per `(post_id, uid)` in SQLite `post_likes` and `/videos/{videoId}/likes/{uid}` in Firestore.
+   - Reposts: unique per `(post_id, uid)` in SQLite `post_reposts`.
+   - Views: unique per `(post_id, viewer_key)` in SQLite `post_views` and `/videos/{videoId}/views/{uid}` in Firestore; qualified views require `watchMs >= 2000` and non-self viewing.
+   - Follows: directed unique pair, self-follow forbidden, target account must exist.
+   - Comments: authenticated only, `author_uid` bound server-side, authoritative handle pulled from account record.
+4. **No Arbitrary Counter Overwrites**: Clients cannot directly mutate `likesCount`, `viewsCount`, `sharesCount`, `savesCount`, `commentsCount`, `membersCount`, `viewerCount`, `diamondsTotal`, or `followingCount` in Firestore.
+5. **Anti-Bot Risk Scoring & Human Verification**:
+   - Device ID + hashed IP + UID velocity tracking detects registration abuse, rapid logins, and automated interaction bursts/comment spam.
+   - A single suspicious signal **never** auto-bans an account; it triggers a server-verified challenge (`HUMAN_CHALLENGE_REQUIRED`) and flags accounts for admin review.
+   - Suspended accounts are blocked across write endpoints (while allowed to view status, solve challenges, and export privacy data).
+6. **Authentic Creator Earnings**:
+   - `claimCreatorRewardsFromViews` strictly ignores client-supplied view counts and pays out exclusively from server-verified qualified non-self views owned by the caller.
+   - `promoteVideoPost` adds zero synthetic views.
+   - Brand campaign submissions verify post ownership and server-verified minimum qualified views.
+   - Self-purchases in Creator Shop are blocked.

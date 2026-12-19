@@ -1560,7 +1560,7 @@ export function ensureOfficialVybeAccountSeeded(): void {
       `INSERT INTO user_accounts (
         uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count,
         avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'admin', 'active', 1, 250000, 12, '', '', ?, 'Nairobi, KE', '', '', ?, 1, ?, ?)`
+      ) VALUES (?, ?, ?, ?, 'admin', 'active', 1, 0, 0, '', '', ?, 'Nairobi, KE', '', '', ?, 1, ?, ?)`
     ).run(
       OFFICIAL_VYBE_UID,
       OFFICIAL_VYBE_HANDLE,
@@ -1589,11 +1589,130 @@ export function ensureOfficialVybeAccountSeeded(): void {
   });
 }
 
+const KNOWN_SEEDED_DUMMY_UIDS = [
+  'creator-zuri',
+  'creator-nbo',
+  'creator-tobi',
+  'creator-mila',
+  'creator-amina',
+  'creator-kofi',
+  'creator_zuri',
+  'creator_mila',
+  'creator_zuri_decks',
+  'creator_dj_kairo',
+  'creator_amina_ke',
+  'creator_tobiwaves',
+  'creator_milasolaire',
+  'creator_tasha_v',
+  'creator_dev_sam',
+  'creator_nia_glow',
+  'creator_kofi_builds',
+  'guest-preview',
+];
+
+const KNOWN_SEEDED_POST_IDS = ['v1', 'v2', 'v3', 'v4'];
+const KNOWN_SEEDED_SHOP_IDS = ['shop_lut_pack', 'shop_ringlight_kit'];
+
+/**
+ * Idempotent, non-destructive purge of legacy seeded/dummy records.
+ * Strictly preserves all legitimate user accounts, real posts, real messages,
+ * media assets, and all financial/wallet/payment/gift/payout records.
+ */
+export function purgeSeededAndFakeDataIfNeeded(): {
+  removedDummyUsers: number;
+  removedSeededPosts: number;
+  removedSeededFriendships: number;
+  removedSeededShopItems: number;
+} {
+  const db = getSqlDb();
+  const uidPlaceholders = KNOWN_SEEDED_DUMMY_UIDS.map(() => '?').join(',');
+  const postPlaceholders = KNOWN_SEEDED_POST_IDS.map(() => '?').join(',');
+  const shopPlaceholders = KNOWN_SEEDED_SHOP_IDS.map(() => '?').join(',');
+
+  return runInSqlTransaction(() => {
+    const uRes = db
+      .prepare(
+        `DELETE FROM user_accounts
+         WHERE uid IN (${uidPlaceholders})
+           AND email = ''
+           AND uid NOT IN (SELECT uid FROM wallets WHERE purchased_coins > 0 OR total_earnings_kes > 0)`
+      )
+      .run(...KNOWN_SEEDED_DUMMY_UIDS);
+
+    const pRes = db
+      .prepare(
+        `DELETE FROM social_posts
+         WHERE id IN (${postPlaceholders})
+           AND author_uid IN (${uidPlaceholders})`
+      )
+      .run(...KNOWN_SEEDED_POST_IDS, ...KNOWN_SEEDED_DUMMY_UIDS);
+
+    db.prepare(
+      `DELETE FROM post_comments
+       WHERE post_id IN (${postPlaceholders})
+         AND post_id NOT IN (SELECT id FROM social_posts)`
+    ).run(...KNOWN_SEEDED_POST_IDS);
+
+    const frRes = db
+      .prepare(
+        `DELETE FROM friendships
+         WHERE id LIKE 'fr_seed_%'
+            OR requester_uid IN (${uidPlaceholders})`
+      )
+      .run(...KNOWN_SEEDED_DUMMY_UIDS);
+
+    // Clean dummy follows referencing removed fake personas
+    db.prepare(
+      `DELETE FROM follows
+       WHERE follower_uid IN (${uidPlaceholders})`
+    ).run(...KNOWN_SEEDED_DUMMY_UIDS);
+
+    // Remove seeded dummy shop items with no real orders
+    const shRes = db
+      .prepare(
+        `DELETE FROM creator_shop_items
+         WHERE id IN (${shopPlaceholders})
+           AND id NOT IN (SELECT item_id FROM shop_orders)`
+      )
+      .run(...KNOWN_SEEDED_SHOP_IDS);
+
+    // Reconcile official account follower/following counts to REAL rows in follows table
+    const officialUid = getOfficialVybeAccountUid();
+    const realOfficialFollowers = asNum(
+      (
+        db
+          .prepare('SELECT COUNT(*) AS cnt FROM follows WHERE lower(target_handle) = ?')
+          .get(OFFICIAL_VYBE_HANDLE.toLowerCase()) as SqlRow | undefined
+      )?.cnt,
+      0
+    );
+    const realOfficialFollowing = asNum(
+      (
+        db
+          .prepare('SELECT COUNT(*) AS cnt FROM follows WHERE follower_uid = ?')
+          .get(officialUid) as SqlRow | undefined
+      )?.cnt,
+      0
+    );
+    db.prepare(
+      'UPDATE user_accounts SET followers_count = ?, following_count = ? WHERE uid = ?'
+    ).run(realOfficialFollowers, realOfficialFollowing, officialUid);
+
+    return {
+      removedDummyUsers: Number(uRes.changes ?? 0),
+      removedSeededPosts: Number(pRes.changes ?? 0),
+      removedSeededFriendships: Number(frRes.changes ?? 0),
+      removedSeededShopItems: Number(shRes.changes ?? 0),
+    };
+  });
+}
+
 function initializeSqlStore(): void {
   getSqlDb();
   migrateLegacyJsonIfNeeded();
   seedDefaultsIfMissing();
   ensureOfficialVybeAccountSeeded();
+  purgeSeededAndFakeDataIfNeeded();
 }
 
 initializeSqlStore();
@@ -2397,10 +2516,6 @@ export function listSuspiciousActivities(): ServerSuspiciousActivity[] {
 const RESERVED_CREATOR_HANDLES = new Set([
   '@vybeconnect01',
   '@vybeconnect',
-  '@zuri_decks',
-  '@dj_kairo_nbo',
-  '@tobiwaves',
-  '@milasolaire',
 ]);
 
 export function normalizeAndValidateHandle(rawHandle: string): {
@@ -2629,8 +2744,8 @@ export function upsertServerUserAccount(input: {
         role: isOfficial ? 'admin' : input.role === 'admin' ? 'user' : input.role || 'user',
         accountStatus: 'active',
         ageVerified: input.ageVerified ?? true,
-        followersCount: isOfficial ? 250000 : 0,
-        followingCount: isOfficial ? 12 : 0,
+        followersCount: 0,
+        followingCount: 0,
         avatarUrl: cleanAvatarUrl || undefined,
         coverUrl: cleanCoverUrl || undefined,
         bio:
@@ -6664,8 +6779,13 @@ export function interactServerSocialPost(
   postId: string,
   action: 'like' | 'view' | 'comment' | 'repost',
   userHandle?: string,
-  commentText?: string
-): ServerSocialPostRecord | null {
+  commentText?: string,
+  options?: {
+    actorUid?: string;
+    watchMs?: number;
+    desiredState?: boolean;
+  }
+): (ServerSocialPostRecord & { likedByMe?: boolean; repostedByMe?: boolean; duplicateIgnored?: boolean; qualifiedView?: boolean }) | null {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const existing = db
@@ -6673,22 +6793,119 @@ export function interactServerSocialPost(
       .get(postId) as SqlRow | undefined;
     if (!existing) return null;
 
+    const actorUid = String(options?.actorUid || '').trim();
+    const nowIso = new Date().toISOString();
+    let duplicateIgnored = false;
+    let qualifiedView = false;
+
     if (action === 'like') {
-      db.prepare('UPDATE social_posts SET likes = likes + 1 WHERE id = ?').run(postId);
-    } else if (action === 'view') {
-      db.prepare('UPDATE social_posts SET views = views + 1 WHERE id = ?').run(postId);
+      if (!actorUid) {
+        return null;
+      }
+      const already = db
+        .prepare('SELECT 1 FROM post_likes WHERE post_id = ? AND uid = ? LIMIT 1')
+        .get(postId, actorUid) as SqlRow | undefined;
+      const wantLike =
+        typeof options?.desiredState === 'boolean' ? options.desiredState : !already;
+      if (wantLike && !already) {
+        db.prepare('INSERT OR IGNORE INTO post_likes (post_id, uid, created_at) VALUES (?, ?, ?)').run(
+          postId,
+          actorUid,
+          nowIso
+        );
+      } else if (!wantLike && already) {
+        db.prepare('DELETE FROM post_likes WHERE post_id = ? AND uid = ?').run(postId, actorUid);
+      } else {
+        duplicateIgnored = true;
+      }
+      const likeCnt = asNum(
+        (db.prepare('SELECT COUNT(*) AS cnt FROM post_likes WHERE post_id = ?').get(postId) as SqlRow | undefined)?.cnt,
+        0
+      );
+      db.prepare('UPDATE social_posts SET likes = ? WHERE id = ?').run(likeCnt, postId);
     } else if (action === 'repost') {
-      db.prepare('UPDATE social_posts SET reposts = reposts + 1 WHERE id = ?').run(postId);
+      if (!actorUid) {
+        return null;
+      }
+      const already = db
+        .prepare('SELECT 1 FROM post_reposts WHERE post_id = ? AND uid = ? LIMIT 1')
+        .get(postId, actorUid) as SqlRow | undefined;
+      const wantRepost =
+        typeof options?.desiredState === 'boolean' ? options.desiredState : !already;
+      if (wantRepost && !already) {
+        db.prepare('INSERT OR IGNORE INTO post_reposts (post_id, uid, created_at) VALUES (?, ?, ?)').run(
+          postId,
+          actorUid,
+          nowIso
+        );
+      } else if (!wantRepost && already) {
+        db.prepare('DELETE FROM post_reposts WHERE post_id = ? AND uid = ?').run(postId, actorUid);
+      } else {
+        duplicateIgnored = true;
+      }
+      const repCnt = asNum(
+        (db.prepare('SELECT COUNT(*) AS cnt FROM post_reposts WHERE post_id = ?').get(postId) as SqlRow | undefined)?.cnt,
+        0
+      );
+      db.prepare('UPDATE social_posts SET reposts = ? WHERE id = ?').run(repCnt, postId);
+    } else if (action === 'view') {
+      if (!actorUid) {
+        return null;
+      }
+      const viewerKey = `uid:${actorUid}`;
+      const isAuthorSelfView = asStr(existing.author_uid) === actorUid;
+      const watchMs = Math.max(0, Math.min(600_000, Math.floor(Number(options?.watchMs ?? 0))));
+      // Qualified view requires genuine watch time >= 2000ms and non-self viewing
+      const meetsQualifiedThreshold = !isAuthorSelfView && watchMs >= 2000;
+      const existingView = db
+        .prepare('SELECT watch_ms, qualified FROM post_views WHERE post_id = ? AND viewer_key = ? LIMIT 1')
+        .get(postId, viewerKey) as SqlRow | undefined;
+      if (!existingView) {
+        db.prepare(
+          `INSERT INTO post_views (post_id, viewer_key, uid, watch_ms, qualified, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(postId, viewerKey, actorUid, watchMs, meetsQualifiedThreshold ? 1 : 0, nowIso, nowIso);
+        qualifiedView = meetsQualifiedThreshold;
+      } else {
+        const prevQualified = asNum(existingView.qualified, 0) === 1;
+        const maxWatch = Math.max(asNum(existingView.watch_ms, 0), watchMs);
+        const nextQualified = prevQualified || (!isAuthorSelfView && maxWatch >= 2000);
+        if (nextQualified !== prevQualified || maxWatch !== asNum(existingView.watch_ms, 0)) {
+          db.prepare(
+            'UPDATE post_views SET watch_ms = ?, qualified = ?, updated_at = ? WHERE post_id = ? AND viewer_key = ?'
+          ).run(maxWatch, nextQualified ? 1 : 0, nowIso, postId, viewerKey);
+        } else {
+          duplicateIgnored = true;
+        }
+        qualifiedView = nextQualified;
+      }
+      const viewCnt = asNum(
+        (
+          db
+            .prepare('SELECT COUNT(*) AS cnt FROM post_views WHERE post_id = ? AND qualified = 1')
+            .get(postId) as SqlRow | undefined
+        )?.cnt,
+        0
+      );
+      db.prepare('UPDATE social_posts SET views = ? WHERE id = ?').run(viewCnt, postId);
     } else if (action === 'comment' && commentText?.trim()) {
+      if (!actorUid) {
+        return null;
+      }
+      const acctRow = db
+        .prepare('SELECT handle FROM user_accounts WHERE uid = ? LIMIT 1')
+        .get(actorUid) as SqlRow | undefined;
+      const authoritativeHandle = acctRow ? asStr(acctRow.handle) : (userHandle || `@user_${actorUid.slice(0, 6)}`);
       db.prepare(
-        `INSERT INTO post_comments (id, post_id, user_handle, text, created_at)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO post_comments (id, post_id, author_uid, user_handle, text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
       ).run(
-        `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         postId,
-        userHandle || '@member',
+        actorUid,
+        authoritativeHandle,
         commentText.trim().slice(0, 500),
-        new Date().toISOString()
+        nowIso
       );
     }
 
@@ -6712,7 +6929,28 @@ export function interactServerSocialPost(
       createdAt: asStr(c.created_at),
     }));
 
-    return rowToSocialPost(updatedRow, comments);
+    const likedByMe = actorUid
+      ? Boolean(
+          db
+            .prepare('SELECT 1 FROM post_likes WHERE post_id = ? AND uid = ? LIMIT 1')
+            .get(postId, actorUid)
+        )
+      : undefined;
+    const repostedByMe = actorUid
+      ? Boolean(
+          db
+            .prepare('SELECT 1 FROM post_reposts WHERE post_id = ? AND uid = ? LIMIT 1')
+            .get(postId, actorUid)
+        )
+      : undefined;
+
+    return {
+      ...rowToSocialPost(updatedRow, comments),
+      likedByMe,
+      repostedByMe,
+      duplicateIgnored,
+      qualifiedView,
+    };
   });
 }
 
@@ -7574,12 +7812,11 @@ export function getServerFollowStats(
         .filter(Boolean)
     )
   );
-  const storedFollowers = asNum(acctRow?.followers_count, 0);
   return {
     followedHandles,
     followerHandles,
     followingCount: followedHandles.length,
-    followersCount: Math.max(followerHandles.length, storedFollowers),
+    followersCount: followerHandles.length,
   };
 }
 
@@ -7588,6 +7825,8 @@ export function toggleServerFollow(
   targetHandle: string,
   desiredFollowing?: boolean
 ): {
+  ok: boolean;
+  error?: string;
   following: boolean;
   followedHandles: string[];
   followingCount: number;
@@ -7596,8 +7835,51 @@ export function toggleServerFollow(
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const cleanHandle = targetHandle.trim().slice(0, 60);
-    const norm = cleanHandle.toLowerCase();
+    const norm = (cleanHandle.startsWith('@') ? cleanHandle : `@${cleanHandle}`).toLowerCase();
+    const canonicalHandle = cleanHandle.startsWith('@') ? cleanHandle : `@${cleanHandle}`;
     const nowIso = new Date().toISOString();
+
+    const followerRow = db
+      .prepare('SELECT uid, handle FROM user_accounts WHERE uid = ? LIMIT 1')
+      .get(followerUid) as SqlRow | undefined;
+    const followerNorm = followerRow ? asStr(followerRow.handle).toLowerCase() : '';
+    if (followerNorm && followerNorm === norm) {
+      const followed = listServerFollows(followerUid);
+      return {
+        ok: false,
+        error: 'You cannot follow your own account.',
+        following: false,
+        followedHandles: followed,
+        followingCount: followed.length,
+        targetFollowersCount: 0,
+      };
+    }
+
+    const targetRow = db
+      .prepare("SELECT uid, handle, account_status FROM user_accounts WHERE lower(handle) = ? LIMIT 1")
+      .get(norm) as SqlRow | undefined;
+    if (!targetRow) {
+      const followed = listServerFollows(followerUid);
+      return {
+        ok: false,
+        error: 'Target account does not exist.',
+        following: false,
+        followedHandles: followed,
+        followingCount: followed.length,
+        targetFollowersCount: 0,
+      };
+    }
+    if (asStr(targetRow.uid) === followerUid) {
+      const followed = listServerFollows(followerUid);
+      return {
+        ok: false,
+        error: 'You cannot follow your own account.',
+        following: false,
+        followedHandles: followed,
+        followingCount: followed.length,
+        targetFollowersCount: 0,
+      };
+    }
 
     const existingRow = db
       .prepare(
@@ -7615,8 +7897,8 @@ export function toggleServerFollow(
       );
     } else if (shouldFollow && !isCurrentlyFollowing) {
       db.prepare(
-        'INSERT INTO follows (follower_uid, target_handle, created_at) VALUES (?, ?, ?)'
-      ).run(followerUid, cleanHandle, nowIso);
+        'INSERT OR IGNORE INTO follows (follower_uid, target_handle, created_at) VALUES (?, ?, ?)'
+      ).run(followerUid, asStr(targetRow.handle, canonicalHandle), nowIso);
     }
 
     const cntRow = db
@@ -7638,6 +7920,7 @@ export function toggleServerFollow(
     ).run(targetFollowersCount, nowIso, norm);
 
     return {
+      ok: true,
       following: shouldFollow,
       followedHandles: listServerFollows(followerUid),
       followingCount,
@@ -9229,6 +9512,7 @@ const DEFAULT_BRAND_CAMPAIGNS: BrandCampaign[] = [
   },
 ];
 
+// ZERO BOTS POLICY: No dummy creator shop items with fabricated sales counts.
 const DEFAULT_SHOP_ITEMS: Array<{
   id: string;
   creatorUid: string;
@@ -9238,28 +9522,7 @@ const DEFAULT_SHOP_ITEMS: Array<{
   priceUsd: number;
   commissionPct: number;
   mediaEmoji: string;
-}> = [
-  {
-    id: 'shop_lut_pack',
-    creatorUid: 'creator_zuri',
-    creatorHandle: '@zuri_decks',
-    title: 'Amapiano Rooftop Color LUTs + Stem Pack',
-    category: 'Audio & Video Pack',
-    priceUsd: 4.99,
-    commissionPct: 80,
-    mediaEmoji: '🎧',
-  },
-  {
-    id: 'shop_ringlight_kit',
-    creatorUid: 'creator_mila',
-    creatorHandle: '@milasolaire',
-    title: 'Studio Glow Portrait Brushes & Presets',
-    category: 'Creator Digital Kit',
-    priceUsd: 7.99,
-    commissionPct: 80,
-    mediaEmoji: '🎨',
-  },
-];
+}> = [];
 
 let monetizationSeeded = false;
 
@@ -9277,34 +9540,6 @@ function ensureMonetizationCatalogSeeded() {
     );
     for (const c of DEFAULT_BRAND_CAMPAIGNS) {
       stmt.run(c.id, c.brandName, c.title, c.category, c.payoutUsd, c.minViews, c.status);
-    }
-  }
-
-  const shopCount = asNum(
-    (db.prepare('SELECT COUNT(*) AS cnt FROM creator_shop_items').get() as SqlRow | undefined)?.cnt,
-    0
-  );
-  if (shopCount === 0) {
-    const stmt = db.prepare(
-      `INSERT OR IGNORE INTO creator_shop_items (
-        id, creator_uid, creator_handle, title, category, price_usd, commission_pct, sales_count, media_emoji, active, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const now = new Date().toISOString();
-    for (const item of DEFAULT_SHOP_ITEMS) {
-      stmt.run(
-        item.id,
-        item.creatorUid,
-        item.creatorHandle,
-        item.title,
-        item.category,
-        item.priceUsd,
-        item.commissionPct,
-        14,
-        item.mediaEmoji,
-        1,
-        now
-      );
     }
   }
   monetizationSeeded = true;
@@ -9426,12 +9661,17 @@ export function getMonetizationOverview(uid?: string, handle?: string): Monetiza
   const kesPerUsd = Math.max(1, cfg.kesPerUsd || 130);
   const normHandle = normalizeHandle(handle || '');
 
-  // Views from user's server posts
+  // Views strictly from server-verified qualified unique views on this creator's own posts
   let totalViews = 0;
   if (uid) {
     const viewRow = db
-      .prepare('SELECT COALESCE(SUM(views), 0) AS v FROM social_posts WHERE author_uid = ? OR lower(author_handle) = ?')
-      .get(uid, normHandle) as SqlRow | undefined;
+      .prepare(
+        `SELECT COUNT(*) AS v
+         FROM post_views pv
+         INNER JOIN social_posts sp ON sp.id = pv.post_id
+         WHERE sp.author_uid = ? AND pv.qualified = 1 AND (pv.uid IS NULL OR pv.uid != sp.author_uid)`
+      )
+      .get(uid) as SqlRow | undefined;
     totalViews = asNum(viewRow?.v, 0);
   }
 
@@ -9614,24 +9854,45 @@ export function claimCreatorRewardsFromViews(params: {
 }): { ok: boolean; error?: string; earnedUsd?: number; qualifiedViews?: number; wallet?: ServerWalletAccount } {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
+    const acctRow = db
+      .prepare('SELECT account_status FROM user_accounts WHERE uid = ? LIMIT 1')
+      .get(params.uid) as SqlRow | undefined;
+    if (acctRow && asStr(acctRow.account_status) === 'suspended') {
+      return { ok: false, error: 'Suspended accounts cannot claim Creator Rewards.' };
+    }
+    const secRow = db
+      .prepare('SELECT review_status FROM account_security_state WHERE uid = ? LIMIT 1')
+      .get(params.uid) as SqlRow | undefined;
+    if (secRow && (asStr(secRow.review_status) === 'flagged' || asStr(secRow.review_status) === 'suspended')) {
+      return {
+        ok: false,
+        error: 'Creator Rewards claims are paused while your account is under authenticity review.',
+      };
+    }
+
     const normHandle = normalizeHandle(params.handle);
+    // STRICTLY ignore client-supplied clientTotalViews.
+    // Count only server-verified, deduplicated, qualified non-self views on posts owned by params.uid.
     const viewRow = db
-      .prepare('SELECT COALESCE(SUM(views), 0) AS v FROM social_posts WHERE author_uid = ? OR lower(author_handle) = ?')
-      .get(params.uid, normHandle) as SqlRow | undefined;
-    const dbViews = asNum(viewRow?.v, 0);
-    // Allow bounded sync of client session views alongside server views (capped safely per claim)
-    const effectiveTotalViews = Math.max(dbViews, Math.min(dbViews + 50000, Math.max(0, Math.floor(params.clientTotalViews ?? 0))));
+      .prepare(
+        `SELECT COUNT(*) AS v
+         FROM post_views pv
+         INNER JOIN social_posts sp ON sp.id = pv.post_id
+         WHERE sp.author_uid = ? AND pv.qualified = 1 AND (pv.uid IS NULL OR pv.uid != sp.author_uid)`
+      )
+      .get(params.uid) as SqlRow | undefined;
+    const verifiedViews = asNum(viewRow?.v, 0);
 
     const claimedRow = db
       .prepare('SELECT COALESCE(SUM(qualified_views), 0) AS qv FROM creator_rewards_claims WHERE uid = ?')
       .get(params.uid) as SqlRow | undefined;
     const alreadyClaimed = asNum(claimedRow?.qv, 0);
-    const newlyQualified = Math.max(0, effectiveTotalViews - alreadyClaimed);
+    const newlyQualified = Math.max(0, verifiedViews - alreadyClaimed);
 
     if (newlyQualified < 100) {
       return {
         ok: false,
-        error: 'Accumulate at least 100 new qualified video views before claiming Creator Rewards.',
+        error: 'Accumulate at least 100 new server-verified qualified video views before claiming Creator Rewards.',
       };
     }
 
@@ -9671,6 +9932,16 @@ export function promoteVideoPost(params: {
   }
   return runInSqlTransaction(() => {
     const db = getSqlDb();
+    const postRow = db
+      .prepare('SELECT id, author_uid FROM social_posts WHERE id = ? LIMIT 1')
+      .get(params.postId) as SqlRow | undefined;
+    if (!postRow) {
+      return { ok: false, error: 'Post not found.' };
+    }
+    if (asStr(postRow.author_uid) !== params.uid) {
+      return { ok: false, error: 'You can only promote your own posts.' };
+    }
+
     const normHandle = normalizeHandle(params.handle);
     const debit = debitUserPaidVc(params.uid, normHandle, tier.coinsVc);
     if (!debit.ok) {
@@ -9679,7 +9950,9 @@ export function promoteVideoPost(params: {
 
     const id = `promo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const now = new Date().toISOString();
-    const initialBoostViews = Math.round(tier.estViews * 0.25);
+    // ZERO FAKE ENGAGEMENT: Never inject synthetic views into social_posts.views.
+    // Promotion tracks organic distribution only (starts at 0 impressions added).
+    const initialBoostViews = 0;
 
     db.prepare(
       `INSERT INTO promoted_posts (
@@ -9697,11 +9970,6 @@ export function promoteVideoPost(params: {
       initialBoostViews,
       'active',
       now
-    );
-
-    db.prepare('UPDATE social_posts SET views = views + ? WHERE id = ?').run(
-      initialBoostViews,
-      params.postId
     );
 
     return {
@@ -9786,6 +10054,9 @@ export function purchaseCreatorShopItem(params: {
       .get(params.itemId) as SqlRow | undefined;
     if (!row) {
       return { ok: false, error: 'Showcase item not found.' };
+    }
+    if (asStr(row.creator_uid) === params.buyerUid) {
+      return { ok: false, error: 'You cannot purchase your own showcase item.' };
     }
     const priceUsd = roundCurrency2(asNum(row.price_usd, 4.99));
     const cfg = getEconomyConfig();
@@ -9925,6 +10196,34 @@ export function submitBrandCampaignDeal(params: {
       return { ok: false, error: 'You have already claimed this brand partnership campaign.' };
     }
 
+    const postRow = db
+      .prepare('SELECT id, author_uid FROM social_posts WHERE id = ? LIMIT 1')
+      .get(params.postId) as SqlRow | undefined;
+    if (!postRow) {
+      return { ok: false, error: 'Submitted post does not exist.' };
+    }
+    if (asStr(postRow.author_uid) !== params.uid) {
+      return { ok: false, error: 'You can only submit your own posts to a brand campaign.' };
+    }
+    const minViews = asNum(camp.min_views, 100);
+    const verifiedViews = asNum(
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM post_views
+             WHERE post_id = ? AND qualified = 1 AND (uid IS NULL OR uid != ?)`
+          )
+          .get(params.postId, params.uid) as SqlRow | undefined
+      )?.cnt,
+      0
+    );
+    if (verifiedViews < minViews) {
+      return {
+        ok: false,
+        error: `This post has ${verifiedViews} server-verified qualified views (requires at least ${minViews}).`,
+      };
+    }
+
     const grossUsd = roundCurrency2(asNum(camp.payout_usd, 25));
     const platformFeeUsd = roundCurrency2(grossUsd * 0.15); // 15% Creator Marketplace fee
     const creatorPayoutUsd = roundCurrency2(grossUsd - platformFeeUsd);
@@ -9979,118 +10278,8 @@ interface DirectoryProfileSeed {
   category: 'suggested' | 'pymk';
 }
 
-const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
-  {
-    uid: OFFICIAL_VYBE_UID,
-    handle: OFFICIAL_VYBE_HANDLE,
-    name: OFFICIAL_VYBE_NAME,
-    city: 'Nairobi, KE',
-    bio: 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.',
-    interests: ['Music', 'Technology', 'Creativity', 'Entertainment', 'Business'],
-    mutualCount: 12,
-    followersCount: 250000,
-    verified: true,
-    isOfficialAccount: true,
-    reasonTag: 'Official Vybe Connect account',
-    category: 'suggested',
-  },
-  {
-    uid: 'creator_zuri_decks',
-    handle: '@zuri_decks',
-    name: 'Zuri Mbeki',
-    city: 'Johannesburg',
-    bio: 'Amapiano & Afro-house DJ · Rooftop live vinyl streams',
-    interests: ['Music', 'Dance', 'Live'],
-    mutualCount: 6,
-    verified: false,
-    reasonTag: 'Suggested creator · Amapiano & Live',
-    category: 'suggested',
-  },
-  {
-    uid: 'creator_dj_kairo',
-    handle: '@dj_kairo_nbo',
-    name: 'DJ Kairo',
-    city: 'Nairobi',
-    bio: 'Afro-Tech producer & Westlands rooftop host',
-    interests: ['Music', 'Nightlife', 'Tech'],
-    mutualCount: 9,
-    verified: false,
-    reasonTag: '9 mutual friends in Nairobi',
-    category: 'pymk',
-  },
-  {
-    uid: 'creator_amina_ke',
-    handle: '@amina.ke',
-    name: 'Amina Hassan',
-    city: 'Nairobi',
-    bio: 'Nairobi Builders host · Indie maker & creator ops',
-    interests: ['Tech', 'Communities', 'Design'],
-    mutualCount: 5,
-    verified: false,
-    reasonTag: 'Sent you a friend request',
-    category: 'pymk',
-  },
-  {
-    uid: 'creator_tobiwaves',
-    handle: '@tobiwaves',
-    name: 'Tobi Waves',
-    city: 'Lagos',
-    bio: 'Afrobeats synth designer · Sound pack collaborations',
-    interests: ['Music', 'Sounds', 'Tech'],
-    mutualCount: 4,
-    verified: false,
-    reasonTag: 'Shares Music & Sounds interests',
-    category: 'suggested',
-  },
-  {
-    uid: 'creator_milasolaire',
-    handle: '@milasolaire',
-    name: 'Mila Solaire',
-    city: 'Cape Town',
-    bio: '3D neon visual artist & portrait glow creator',
-    interests: ['Art', 'Motion', 'Fashion'],
-    mutualCount: 3,
-    verified: false,
-    reasonTag: 'Popular in Visual Creators',
-    category: 'suggested',
-  },
-  {
-    uid: 'creator_tasha_v',
-    handle: '@tasha_v',
-    name: 'Tasha V',
-    city: 'Mombasa',
-    bio: 'Travel stories, coastal sunsets & live acoustic sets',
-    interests: ['Travel', 'Music', 'Food'],
-    mutualCount: 7,
-    verified: false,
-    reasonTag: '7 mutual connections',
-    category: 'pymk',
-  },
-  {
-    uid: 'creator_dev_sam',
-    handle: '@dev_sam',
-    name: 'Sam Ochieng',
-    city: 'Nairobi',
-    bio: 'Full-stack creator tooling & weekend hackathons',
-    interests: ['Tech', 'Startups', 'Gaming'],
-    mutualCount: 4,
-    verified: false,
-    reasonTag: 'Member in Nairobi Creators Hub',
-    category: 'pymk',
-  },
-  {
-    uid: 'creator_nia_glow',
-    handle: '@niaglow',
-    name: 'Nia Wanjiku',
-    city: 'Kisumu',
-    bio: 'Dance choreography challenges & fitness sessions',
-    interests: ['Dance', 'Fitness', 'Fashion'],
-    mutualCount: 2,
-    verified: false,
-    reasonTag: 'Suggested for your interests',
-    category: 'suggested',
-  },
-];
+// ZERO BOTS POLICY: Only the real official platform account is listed here (no dummy creator seeds).
+const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [];
 
 function computeInitials(nameOrHandle: string): string {
   const cleaned = String(nameOrHandle || '').replace(/^@/, '').trim();
@@ -10102,56 +10291,8 @@ function computeInitials(nameOrHandle: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
-function ensureInitialFriendRequestsSeeded(uid: string, normHandle: string): void {
-  const seedKey = `seeded_friends_v1_${uid}`;
-  const already = getPlatformSetting<{ seeded?: boolean } | null>(seedKey, null);
-  if (already?.seeded) return;
-
-  const db = getSqlDb();
-  const countRow = db
-    .prepare(
-      'SELECT COUNT(*) AS cnt FROM friendships WHERE requester_uid = ? OR target_uid = ? OR lower(target_handle) = ?'
-    )
-    .get(uid, uid, normHandle) as SqlRow | undefined;
-
-  if (asNum(countRow?.cnt, 0) === 0) {
-    const now = new Date().toISOString();
-    const earlier = new Date(Date.now() - 45 * 60 * 1000).toISOString();
-    const stmt = db.prepare(
-      `INSERT OR IGNORE INTO friendships (
-        id, requester_uid, requester_handle, requester_name, target_uid, target_handle, target_name, target_city, target_bio, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    stmt.run(
-      `fr_seed_amina_${uid.slice(0, 12)}`,
-      'creator_amina_ke',
-      '@amina.ke',
-      'Amina Hassan',
-      uid,
-      normHandle,
-      '',
-      'Nairobi',
-      'Nairobi Builders host · Indie maker & creator ops',
-      'pending',
-      now,
-      now
-    );
-    stmt.run(
-      `fr_seed_tobi_${uid.slice(0, 12)}`,
-      'creator_tobiwaves',
-      '@tobiwaves',
-      'Tobi Waves',
-      uid,
-      normHandle,
-      '',
-      'Lagos',
-      'Afrobeats synth designer · Sound pack collaborations',
-      'pending',
-      earlier,
-      earlier
-    );
-  }
-  setPlatformSetting(seedKey, { seeded: true, seededAt: new Date().toISOString() });
+function ensureInitialFriendRequestsSeeded(_uid: string, _normHandle: string): void {
+  // ZERO BOTS POLICY: Never auto-generate synthetic friend requests for real users.
 }
 
 function normalizePhoneVariantsForHash(rawPhone: string): string[] {
@@ -10251,7 +10392,7 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
     } catch {
       // keep fallback interests
     }
-    const followersCount = asNum(row.followers_count, matchesExistingUid ? existing?.followersCount ?? 0 : 0);
+    const followersCount = asNum(row.followers_count, 0);
     byHandle.set(rHandle, {
       uid: rUid,
       handle: rHandle,
@@ -10260,12 +10401,12 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
       city,
       bio,
       interests: parsedInterests,
-      mutualCount: matchesExistingUid ? existing?.mutualCount ?? Math.max(1, Math.min(8, followersCount || 1)) : Math.max(1, Math.min(8, followersCount || 1)),
+      mutualCount: 0,
       followersCount,
       verified: rIsOfficial,
       isOfficialAccount: rIsOfficial,
-      reasonTag: rIsOfficial ? 'Official Vybe Connect account' : (matchesExistingUid ? existing?.reasonTag : undefined) || 'Registered on Vybe Connect',
-      category: (matchesExistingUid ? existing?.category : undefined) || 'suggested',
+      reasonTag: rIsOfficial ? 'Official Vybe Connect account' : 'Registered on Vybe Connect',
+      category: 'suggested',
     });
   }
 

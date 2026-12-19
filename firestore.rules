@@ -44,6 +44,52 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.token.email == 'vybeconnect01@gmail.com';
     }
 
+    function isAccountActive() {
+      return isVerifiedUser() && (
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'active'
+      );
+    }
+
+    function isValidPostLike(data, videoId, userId) {
+      return data.keys().hasAll(['videoId', 'uid', 'createdAt']) &&
+        data.keys().hasOnly(['videoId', 'uid', 'createdAt']) &&
+        data.videoId == videoId &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.createdAt == request.time;
+    }
+
+    function isValidPostView(data, videoId, userId) {
+      return data.keys().hasAll(['videoId', 'uid', 'watchMs', 'createdAt']) &&
+        data.keys().hasOnly(['videoId', 'uid', 'watchMs', 'createdAt']) &&
+        data.videoId == videoId &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.watchMs is int && data.watchMs >= 2000 && data.watchMs <= 600000 &&
+        data.createdAt == request.time;
+    }
+
+    function isValidFollowRelation(data, followId) {
+      return data.keys().hasAll(['followerUid', 'targetUid', 'targetHandle', 'createdAt']) &&
+        data.keys().hasOnly(['followerUid', 'targetUid', 'targetHandle', 'createdAt']) &&
+        data.followerUid == request.auth.uid &&
+        data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+        data.targetUid != request.auth.uid &&
+        followId == data.followerUid + '_' + data.targetUid &&
+        data.targetHandle is string && data.targetHandle.size() >= 2 && data.targetHandle.size() <= 40 &&
+        data.createdAt == request.time;
+    }
+
+    function isValidCommunityMember(data, communityId, userId) {
+      return data.keys().hasAll(['communityId', 'uid', 'createdAt']) &&
+        data.keys().hasOnly(['communityId', 'uid', 'createdAt']) &&
+        data.communityId == communityId &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.createdAt == request.time;
+    }
+
     // Validation Blueprints
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'username', 'displayName', 'subscriptionTier', 'accountStatus', 'createdAt']) &&
@@ -400,11 +446,12 @@ service cloud.firestore {
             incoming().get('isOfficialAccount', false) == (userId == request.auth.uid && isOfficialAuth())
           ) || (
             isOwner(userId) &&
+            isAccountActive() &&
             incoming().verified == existing().verified &&
             incoming().get('isOfficialAccount', false) == existing().get('isOfficialAccount', false) &&
             incoming().accountStatus == existing().accountStatus &&
             (isOfficialAuth() || !incoming().username.lower().matches('^@?vybeconnect(01)?$')) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'avatarUrl', 'coverUrl', 'followingCount', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'avatarUrl', 'coverUrl', 'updatedAt']) &&
             incoming().updatedAt == request.time
           )
         );
@@ -450,11 +497,16 @@ service cloud.firestore {
     match /videos/{videoId} {
       allow get: if isValidId(videoId) && (existing().status == 'published' || (isSignedIn() && existing().authorUid == request.auth.uid) || isAdmin());
       allow list: if existing().status == 'published' || (isSignedIn() && existing().authorUid == request.auth.uid) || isAdmin();
-      allow create: if isValidId(videoId) && isVerifiedUser() &&
+      allow create: if isValidId(videoId) && isAccountActive() &&
         isValidVideo(incoming()) &&
         incoming().authorUid == request.auth.uid &&
         incoming().get('verified', false) == isOfficialAuth() &&
         incoming().get('isOfficialAccount', false) == isOfficialAuth() &&
+        incoming().get('likesCount', 0) == 0 &&
+        incoming().get('commentsCount', 0) == 0 &&
+        incoming().get('sharesCount', 0) == 0 &&
+        incoming().get('savesCount', 0) == 0 &&
+        incoming().get('viewsCount', 0) == 0 &&
         incoming().status == 'published' &&
         incoming().createdAt == request.time;
       allow update: if isValidId(videoId) && isVerifiedUser() &&
@@ -464,26 +516,46 @@ service cloud.firestore {
         incoming().get('verified', false) == existing().get('verified', false) &&
         incoming().get('isOfficialAccount', false) == existing().get('isOfficialAccount', false) && (
           isAdmin() || (
-            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'sharesCount', 'savesCount', 'viewsCount', 'updatedAt']) &&
-            incoming().updatedAt == request.time
-          ) || (
+            isAccountActive() &&
             existing().authorUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'hashtags', 'sound', 'authorAvatarUrl', 'updatedAt']) &&
             incoming().updatedAt == request.time
           )
         );
-      allow delete: if isValidId(videoId) && (isAdmin() || (isVerifiedUser() && existing().authorUid == request.auth.uid));
+      allow delete: if isValidId(videoId) && (isAdmin() || (isAccountActive() && existing().authorUid == request.auth.uid));
 
       match /comments/{commentId} {
         allow get: if isValidId(videoId) && isValidId(commentId) && (get(/databases/$(database)/documents/videos/$(videoId)).data.status == 'published' || isAdmin());
         allow list: if get(/databases/$(database)/documents/videos/$(videoId)).data.status == 'published' || isAdmin();
-        allow create: if isValidId(videoId) && isValidId(commentId) && isVerifiedUser() &&
+        allow create: if isValidId(videoId) && isValidId(commentId) && isAccountActive() &&
           isValidComment(incoming()) &&
           incoming().videoId == videoId &&
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/videos/$(videoId));
         allow update: if false;
         allow delete: if isValidId(videoId) && isValidId(commentId) && (isAdmin() || (isVerifiedUser() && existing().authorUid == request.auth.uid));
+      }
+
+      match /likes/{userId} {
+        allow get: if isValidId(videoId) && isValidId(userId) && isSignedIn();
+        allow list: if isSignedIn();
+        allow create: if isValidId(videoId) && isValidId(userId) && isAccountActive() &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/videos/$(videoId)) &&
+          isValidPostLike(incoming(), videoId, userId);
+        allow update: if false;
+        allow delete: if isValidId(videoId) && isValidId(userId) && isOwner(userId);
+      }
+
+      match /views/{userId} {
+        allow get: if isValidId(videoId) && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isAdmin();
+        allow create: if isValidId(videoId) && isValidId(userId) && isAccountActive() &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/videos/$(videoId)) &&
+          get(/databases/$(database)/documents/videos/$(videoId)).data.authorUid != request.auth.uid &&
+          isValidPostView(incoming(), videoId, userId);
+        allow update, delete: if false;
       }
     }
 
@@ -586,22 +658,47 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 7. Communities
+    // 7. Communities (no arbitrary client membersCount edits; deduplicated members subcollection)
     match /communities/{communityId} {
       allow get: if isValidId(communityId) && (existing().visibility == 'public' || (isSignedIn() && existing().ownerUid == request.auth.uid) || isAdmin());
       allow list: if existing().visibility == 'public' || (isSignedIn() && existing().ownerUid == request.auth.uid) || isAdmin();
-      allow create: if isValidId(communityId) && isVerifiedUser() &&
+      allow create: if isValidId(communityId) && isAccountActive() &&
         isValidCommunity(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
+        incoming().get('membersCount', 1) == 1 &&
         incoming().createdAt == request.time;
       allow update: if isValidId(communityId) && isVerifiedUser() &&
         isValidCommunity(incoming()) &&
         incoming().ownerUid == existing().ownerUid && (
-          isAdmin() ||
-          existing().ownerUid == request.auth.uid ||
-          (existing().visibility == 'public' && incoming().diff(existing()).affectedKeys().hasOnly(['membersCount']))
+          isAdmin() || (
+            isAccountActive() &&
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'description', 'visibility'])
+          )
         );
-      allow delete: if isValidId(communityId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
+      allow delete: if isValidId(communityId) && (isAdmin() || (isAccountActive() && existing().ownerUid == request.auth.uid));
+
+      match /members/{userId} {
+        allow get: if isValidId(communityId) && isValidId(userId) && isSignedIn();
+        allow list: if isSignedIn();
+        allow create: if isValidId(communityId) && isValidId(userId) && isAccountActive() &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/communities/$(communityId)) &&
+          isValidCommunityMember(incoming(), communityId, userId);
+        allow update: if false;
+        allow delete: if isValidId(communityId) && isValidId(userId) && isOwner(userId);
+      }
+    }
+
+    // 7b. Deduplicated Follow Relations (no self-follow; target user must exist)
+    match /follows/{followId} {
+      allow get: if isValidId(followId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(followId) && isAccountActive() &&
+        isValidFollowRelation(incoming(), followId) &&
+        exists(/databases/$(database)/documents/users/$(incoming().targetUid));
+      allow update: if false;
+      allow delete: if isValidId(followId) && isVerifiedUser() && existing().followerUid == request.auth.uid;
     }
 
     // 8. Matches (Mutual Consent Connections)
@@ -654,19 +751,24 @@ service cloud.firestore {
       allow delete: if isValidId(messageId) && isVerifiedUser() && existing().senderUid == request.auth.uid;
     }
 
-    // 10. Live Streams
+    // 10. Live Streams (no arbitrary viewer/diamond counter edits from non-hosts)
     match /liveStreams/{streamId} {
       allow get: if isValidId(streamId);
       allow list: if existing().status != 'ended' || isAdmin();
-      allow create: if isValidId(streamId) && isVerifiedUser() &&
+      allow create: if isValidId(streamId) && isAccountActive() &&
         isValidLiveStream(incoming()) &&
         incoming().hostUid == request.auth.uid &&
+        incoming().get('viewerCount', 0) == 0 &&
+        incoming().get('diamondsTotal', 0) == 0 &&
         incoming().createdAt == request.time;
       allow update: if isValidId(streamId) && isVerifiedUser() &&
         isValidLiveStream(incoming()) && (
-          isAdmin() ||
-          existing().hostUid == request.auth.uid ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['viewerCount', 'diamondsTotal', 'updatedAt'])
+          isAdmin() || (
+            isAccountActive() &&
+            existing().hostUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'updatedAt']) &&
+            incoming().updatedAt == request.time
+          )
         );
       allow delete: if isValidId(streamId) && isAdmin();
     }

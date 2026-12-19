@@ -354,6 +354,52 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "token", "platform", "updatedAt"]
+    },
+    "PostLike": {
+      "title": "PostLike",
+      "description": "Deduplicated per-user like record keyed by authenticated UID.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["videoId", "uid", "createdAt"]
+    },
+    "PostView": {
+      "title": "PostView",
+      "description": "Deduplicated per-user view record with watch duration qualification.",
+      "type": "object",
+      "properties": {
+        "videoId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "watchMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["videoId", "uid", "watchMs", "createdAt"]
+    },
+    "FollowRelation": {
+      "title": "FollowRelation",
+      "description": "Deduplicated directed follow relationship between two genuine accounts.",
+      "type": "object",
+      "properties": {
+        "followerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["followerUid", "targetUid", "targetHandle", "createdAt"]
+    },
+    "CommunityMember": {
+      "title": "CommunityMember",
+      "description": "Deduplicated community membership record keyed by authenticated UID.",
+      "type": "object",
+      "properties": {
+        "communityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["communityId", "uid", "createdAt"]
     }
   },
   "firestore": {
@@ -432,6 +478,22 @@
     "/users/{userId}/fcmTokens/{tokenId}": {
       "schema": { "$ref": "#/entities/UserPushToken" },
       "description": "Private per-user FCM device push tokens."
+    },
+    "/videos/{videoId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/PostLike" },
+      "description": "One deduplicated like document per authenticated user per video."
+    },
+    "/videos/{videoId}/views/{userId}": {
+      "schema": { "$ref": "#/entities/PostView" },
+      "description": "One deduplicated view document per authenticated user per video."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/FollowRelation" },
+      "description": "Deduplicated directed follow relationships with self-follow prohibition."
+    },
+    "/communities/{communityId}/members/{userId}": {
+      "schema": { "$ref": "#/entities/CommunityMember" },
+      "description": "Deduplicated community membership records."
     }
   }
 }

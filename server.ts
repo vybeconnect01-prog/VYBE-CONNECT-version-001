@@ -21,6 +21,18 @@ import {
 } from './server/crypto';
 import { getSqlDb, getSqlDbPath } from './server/sqlDb';
 import {
+  applyAdminAntiBotReview,
+  assessRegistrationAttempt,
+  checkAndScoreInteractionRisk,
+  getAntiBotAdminOverview,
+  hashIpAddress,
+  isAccountSuspended,
+  issueVerificationChallenge,
+  recordAuthLifecycleEvent,
+  sanitizeDeviceId,
+  verifyChallengeAnswer,
+} from './server/antiBot';
+import {
   processPrivateVideo,
   processUploadedVideo,
   resolveInsideDirectory,
@@ -336,6 +348,14 @@ function checkSafetyFilter(text: string): { allowed: boolean; reason?: string } 
   return { allowed: true };
 }
 
+const SUSPENDED_ALLOWED_PATHS = new Set([
+  '/api/economy/wallet',
+  '/api/account/privacy-export',
+  '/api/security/challenge',
+  '/api/security/challenge/verify',
+  '/api/auth/login-event',
+]);
+
 async function requireFirebaseAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -350,6 +370,18 @@ async function requireFirebaseAuth(
   try {
     const decoded = await verifyFirebaseIdToken(token);
     req.authUser = decoded;
+    if (
+      !isVerifiedAdmin(decoded) &&
+      !SUSPENDED_ALLOWED_PATHS.has(req.path) &&
+      !req.path.startsWith('/api/admin/') &&
+      isAccountSuspended(decoded.uid)
+    ) {
+      res.status(403).json({
+        code: 'ACCOUNT_SUSPENDED',
+        error: 'Your account is currently suspended pending safety review.',
+      });
+      return;
+    }
     next();
   } catch (err) {
     console.error('Token verification failed:', err);
@@ -1976,8 +2008,8 @@ export async function startServer(options?: StartServerOptions) {
         }
       }
       if (!listenerKey) {
-        const ip = String(req.headers['x-forwarded-for'] || req.ip || 'anon').split(',')[0].trim();
-        listenerKey = `anon:${crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16)}`;
+        const ip = String(req.ip || 'anon').trim();
+        listenerKey = `anon:${hashIpAddress(ip)}`;
       }
       const result = recordStoredSoundPlay(soundId, listenerKey);
       if (!result) {
@@ -2008,15 +2040,39 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
-  app.post('/api/sounds/:id/use', (req, res) => {
-    const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    const result = incrementStoredSoundUses(soundId);
-    if (result.ok === false) {
-      res.status(result.status).json({ error: result.error });
-      return;
+  app.post(
+    '/api/sounds/:id/use',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const risk = checkAndScoreInteractionRisk({
+        uid,
+        action: 'sound_use',
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id')),
+        ipHash: hashIpAddress(req.ip),
+      });
+      if (!risk.allowed) {
+        res.status(risk.code === 'ACCOUNT_SUSPENDED' ? 403 : 429).json({
+          code: risk.code,
+          error: risk.error,
+          challenge: risk.challenge,
+        });
+        return;
+      }
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const result = incrementStoredSoundUses(soundId);
+      if (result.ok === false) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, id: soundId, usesCount: result.usesCount });
     }
-    res.json({ ok: true, id: soundId, usesCount: result.usesCount });
-  });
+  );
 
   app.post(
     '/api/sounds/:id/report',
@@ -2479,13 +2535,15 @@ export async function startServer(options?: StartServerOptions) {
           id: typeof body.id === 'string' && body.id ? body.id.slice(0, 64) : undefined,
           authorUid: uid,
           authorHandle:
-            typeof body.authorHandle === 'string' && body.authorHandle.trim()
+            acctRecord?.handle ||
+            (typeof body.authorHandle === 'string' && body.authorHandle.trim()
               ? body.authorHandle.trim().slice(0, 40)
-              : acct.handle,
+              : acct.handle),
           authorName:
-            typeof body.authorName === 'string' && body.authorName.trim()
+            acctRecord?.displayName ||
+            (typeof body.authorName === 'string' && body.authorName.trim()
               ? body.authorName.trim().slice(0, 50)
-              : 'Vybe Creator',
+              : 'Vybe Creator'),
           authorAvatarUrl:
             isSafeMediaRef(body.authorAvatarUrl, 250_000, false) ?? acctRecord?.avatarUrl,
           caption,
@@ -2572,26 +2630,54 @@ export async function startServer(options?: StartServerOptions) {
   app.post(
     '/api/social/posts/:id/interact',
     createRateLimiter(60, 60_000),
-    (req: Request, res: Response) => {
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
       const postId = String(req.params.id || '').trim();
       const action = req.body?.action;
       if (action !== 'like' && action !== 'view' && action !== 'comment' && action !== 'repost') {
         res.status(400).json({ error: 'Valid action (like, view, comment, repost) required.' });
         return;
       }
+      const commentText =
+        action === 'comment' && typeof req.body?.text === 'string' ? req.body.text.trim() : undefined;
       if (action === 'comment') {
-        const commentText = String(req.body?.text || '').trim();
-        const safety = checkSafetyFilter(commentText);
+        const safety = checkSafetyFilter(commentText || '');
         if (!safety.allowed) {
           res.status(400).json({ error: safety.reason });
           return;
         }
       }
+      const risk = checkAndScoreInteractionRisk({
+        uid,
+        action,
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id')),
+        ipHash: hashIpAddress(req.ip),
+        commentText,
+      });
+      if (!risk.allowed) {
+        res.status(risk.code === 'ACCOUNT_SUSPENDED' ? 403 : 429).json({
+          code: risk.code,
+          error: risk.error,
+          challenge: risk.challenge,
+        });
+        return;
+      }
+      const acctRecord = getUserAccountByUid(uid);
       const updated = interactServerSocialPost(
         postId,
         action,
-        typeof req.body?.userHandle === 'string' ? req.body.userHandle.slice(0, 40) : undefined,
-        typeof req.body?.text === 'string' ? req.body.text : undefined
+        acctRecord?.handle,
+        commentText,
+        {
+          actorUid: uid,
+          watchMs: typeof req.body?.watchMs === 'number' ? req.body.watchMs : undefined,
+          desiredState: typeof req.body?.desiredState === 'boolean' ? req.body.desiredState : undefined,
+        }
       );
       if (!updated) {
         res.status(404).json({ error: 'Post not found on server feed.' });
@@ -2625,6 +2711,20 @@ export async function startServer(options?: StartServerOptions) {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
+      const risk = checkAndScoreInteractionRisk({
+        uid,
+        action: 'follow',
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id')),
+        ipHash: hashIpAddress(req.ip),
+      });
+      if (!risk.allowed) {
+        res.status(risk.code === 'ACCOUNT_SUSPENDED' ? 403 : 429).json({
+          code: risk.code,
+          error: risk.error,
+          challenge: risk.challenge,
+        });
+        return;
+      }
       const targetHandle = String(req.body?.targetHandle || '').trim();
       if (!targetHandle || targetHandle.length > 60) {
         res.status(400).json({ error: 'Valid targetHandle is required.' });
@@ -2635,8 +2735,12 @@ export async function startServer(options?: StartServerOptions) {
           ? req.body.desiredFollowing
           : undefined;
       const result = toggleServerFollow(uid, targetHandle, desiredFollowing);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Could not update follow status.' });
+        return;
+      }
       invalidateUserRecommendationCache(uid);
-      res.json({ ok: true, ...result });
+      res.json(result);
     }
   );
 
@@ -3974,39 +4078,11 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
-  // Live System Notifications feed for Bell icon subscribers
+  // System Notifications feed — Zero fake/static alerts per authentic activity policy
   app.get('/api/system-notifications', (_req, res) => {
-    const serverTime = new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
     res.json({
       serverTimestamp: Date.now(),
-      notifications: [
-        {
-          id: Math.floor(Date.now() / 60000),
-          text: `System Alert: Real-time WebRTC live stream & safety monitor connected (${serverTime}).`,
-          time: 'Just now',
-          unread: true,
-          category: 'system',
-        },
-        {
-          id: 900002,
-          text: getPaystackSecretKey() || inspectPayPalConfig().configured
-            ? 'System Billing: Paystack & PayPal USD checkout and creator payout guard online.'
-            : 'System Account: Creator insights & multi-signal For You engine synced.',
-          time: 'Today',
-          unread: true,
-          category: 'system',
-        },
-        {
-          id: 900003,
-          text: 'System Security: Account session verified with TLS & Firebase Auth protection.',
-          time: 'Today',
-          unread: false,
-          category: 'system',
-        },
-      ],
+      notifications: [],
     });
   });
 
@@ -4998,6 +5074,140 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       res.json(verifyLedgerAndAuditIntegrity());
+    }
+  );
+
+  // ---- Zero-Bots Security Challenge & Auth Risk Endpoints ----
+  app.post(
+    '/api/security/challenge',
+    createRateLimiter(20, 60_000),
+    async (req: Request, res: Response) => {
+      const uid = await resolveOptionalAuthUid(req);
+      const challenge = issueVerificationChallenge({
+        uid,
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id')),
+        ipHash: hashIpAddress(req.ip),
+      });
+      res.json({ ok: true, challenge });
+    }
+  );
+
+  app.post(
+    '/api/security/challenge/verify',
+    createRateLimiter(25, 60_000),
+    async (req: Request, res: Response) => {
+      const uid = await resolveOptionalAuthUid(req);
+      const challengeId = String(req.body?.challengeId || '').trim();
+      const answer = String(req.body?.answer || '').trim();
+      if (!challengeId || !answer) {
+        res.status(400).json({ error: 'challengeId and answer are required.' });
+        return;
+      }
+      const result = verifyChallengeAnswer({
+        challengeId,
+        answer,
+        uid,
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id')),
+      });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json({ ok: true, verified: true });
+    }
+  );
+
+  app.post(
+    '/api/auth/register-check',
+    createRateLimiter(20, 60_000),
+    (req: Request, res: Response) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const assessment = assessRegistrationAttempt({
+        email,
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id') || req.body?.deviceId),
+        ipHash: hashIpAddress(req.ip),
+      });
+      if (!assessment.allowed) {
+        res.status(429).json({
+          allowed: false,
+          code: 'HUMAN_CHALLENGE_REQUIRED',
+          reasons: assessment.reasons,
+          challenge: assessment.challenge,
+          error: 'Please complete the quick human verification check before registering.',
+        });
+        return;
+      }
+      res.json({ allowed: true, challengeRequired: false });
+    }
+  );
+
+  app.post(
+    '/api/auth/login-event',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const eventType = req.body?.eventType === 'register' ? 'register' : 'login';
+      const outcome = recordAuthLifecycleEvent({
+        uid,
+        email: req.authUser?.email,
+        deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id') || req.body?.deviceId),
+        ipHash: hashIpAddress(req.ip),
+        eventType,
+      });
+      res.json({ ok: true, ...outcome });
+    }
+  );
+
+  app.get(
+    '/api/admin/anti-bot/overview',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json(getAntiBotAdminOverview());
+    }
+  );
+
+  app.post(
+    '/api/admin/anti-bot/review',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const targetUid = String(req.body?.targetUid || '').trim();
+      const action = req.body?.action;
+      if (
+        !targetUid ||
+        !['clear', 'challenge', 'flag', 'suspend', 'restore'].includes(String(action))
+      ) {
+        res.status(400).json({ error: 'Valid targetUid and review action required.' });
+        return;
+      }
+      const result = applyAdminAntiBotReview({
+        adminUid: req.authUser?.uid || 'admin',
+        targetUid,
+        action: action as 'clear' | 'challenge' | 'flag' | 'suspend' | 'restore',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      });
+      if (!result.ok) {
+        res.status(404).json({ error: result.error });
+        return;
+      }
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybeconnect01',
+        action: `anti_bot_${action}`,
+        targetType: 'user_account',
+        targetId: targetUid,
+        details: { reason: typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 180) : '' },
+      });
+      res.json({ ok: true, state: result.state, overview: getAntiBotAdminOverview() });
     }
   );
 
