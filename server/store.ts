@@ -1377,6 +1377,20 @@ function seedDefaultsIfMissing(): void {
     setPlatformSetting('migrated_blueprint_economy_v2', { migratedAt: new Date().toISOString() });
   }
 
+  const discoverFreeMigration = db
+    .prepare('SELECT key FROM platform_settings WHERE key = ?')
+    .get('migrated_discover_free_v1') as SqlRow | undefined;
+  if (!discoverFreeMigration) {
+    const existingEcon = getPlatformSetting<Partial<EconomyConfig>>('economy_config', {});
+    setPlatformSetting('economy_config', {
+      ...DEFAULT_ECONOMY_CONFIG,
+      ...existingEcon,
+      discoverVideoRateVcPerMin: 0,
+      discoverFreeSeconds: 0,
+    });
+    setPlatformSetting('migrated_discover_free_v1', { migratedAt: new Date().toISOString() });
+  }
+
   const commRow = db
     .prepare('SELECT key FROM platform_settings WHERE key = ?')
     .get('platform_commission_total_kes') as SqlRow | undefined;
@@ -2323,8 +2337,8 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
         ? patch.requireKycForWithdrawal
         : current.requireKycForWithdrawal ?? true,
     voiceCallRateVcPerMin: Math.max(0.1, roundVc(Number(patch.voiceCallRateVcPerMin ?? current.voiceCallRateVcPerMin ?? 0.5))),
-    discoverVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.discoverVideoRateVcPerMin ?? current.discoverVideoRateVcPerMin ?? 2))),
-    discoverFreeSeconds: Math.max(0, Math.min(300, Math.round(Number(patch.discoverFreeSeconds ?? current.discoverFreeSeconds ?? 30)))),
+    discoverVideoRateVcPerMin: Math.max(0, roundVc(Number(patch.discoverVideoRateVcPerMin ?? current.discoverVideoRateVcPerMin ?? 0))),
+    discoverFreeSeconds: Math.max(0, Math.min(300, Math.round(Number(patch.discoverFreeSeconds ?? current.discoverFreeSeconds ?? 0)))),
     standardVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.standardVideoRateVcPerMin ?? current.standardVideoRateVcPerMin ?? 2))),
     premiumVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.premiumVideoRateVcPerMin ?? current.premiumVideoRateVcPerMin ?? 3))),
     vipVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.vipVideoRateVcPerMin ?? current.vipVideoRateVcPerMin ?? 5))),
@@ -3207,8 +3221,8 @@ export function getCallRatesSummary(cfg: EconomyConfig = getEconomyConfig()) {
   return {
     vcPerUsd: getVcPerUsd(cfg),
     kesPerUsd: Math.max(1, cfg.kesPerUsd || 130),
-    discoverFreeSeconds: Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 30)),
-    discoverVideoRateVcPerMin: roundVc(cfg.discoverVideoRateVcPerMin ?? 2),
+    discoverFreeSeconds: Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 0)),
+    discoverVideoRateVcPerMin: roundVc(Math.max(0, cfg.discoverVideoRateVcPerMin ?? 0)),
     voiceCallRateVcPerMin: roundVc(cfg.voiceCallRateVcPerMin ?? 0.5),
     standardVideoRateVcPerMin: roundVc(cfg.standardVideoRateVcPerMin ?? 2),
     premiumVideoRateVcPerMin: roundVc(cfg.premiumVideoRateVcPerMin ?? 3),
@@ -3223,7 +3237,7 @@ function getRateForCallMode(mode: CallMode, cfg: EconomyConfig = getEconomyConfi
     case 'voice':
       return roundVc(Math.max(0.1, cfg.voiceCallRateVcPerMin ?? 0.5));
     case 'discover_video':
-      return roundVc(Math.max(0.1, cfg.discoverVideoRateVcPerMin ?? 2));
+      return roundVc(Math.max(0, cfg.discoverVideoRateVcPerMin ?? 0));
     case 'video_premium':
       return roundVc(Math.max(0.1, cfg.premiumVideoRateVcPerMin ?? 3));
     case 'video_vip':
@@ -3308,13 +3322,14 @@ export function startCallSession(params: {
     ensureServerWallet(recipientUid, normRecipient);
 
     const rateVcPerMin = getRateForCallMode(params.callType, cfg);
+    const isFreeSession = rateVcPerMin <= 0;
     const freeTrialSec =
-      params.callType === 'discover_video'
-        ? Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 30))
+      !isFreeSession && params.callType === 'discover_video'
+        ? Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 0))
         : 0;
     const totalAvailable = roundVc(callerWallet.purchasedCoins + callerWallet.bonusCoins);
-    // Paid non-discover calls require enough balance for at least 1 second of billing (or > 0 VC).
-    if (freeTrialSec === 0 && totalAvailable <= 0) {
+    // Paid sessions without a free intro require enough balance for > 0 VC.
+    if (!isFreeSession && freeTrialSec === 0 && totalAvailable <= 0) {
       return {
         ok: false,
         statusCode: 400,
@@ -3333,7 +3348,7 @@ export function startCallSession(params: {
       callType: params.callType,
       rateVcPerMin,
       freeTrialSec,
-      consentConfirmed: Boolean(params.consentConfirmed),
+      consentConfirmed: isFreeSession ? true : Boolean(params.consentConfirmed),
       status: params.autoConnect ? 'active' : 'ringing',
       startedAt: nowIso,
       connectedAt: params.autoConnect ? nowIso : undefined,
@@ -3479,6 +3494,21 @@ export function billCallHeartbeat(params: {
 
     if (requestedElapsed <= session.billedSeconds) {
       return { ok: true, vcChargedNow: 0, session, wallet: callerWallet };
+    }
+
+    // Free sessions (e.g. Discover at 0 VC/min) track elapsed duration with zero billing
+    if (session.rateVcPerMin <= 0) {
+      db.prepare('UPDATE call_sessions SET billed_seconds = ?, last_billed_at = ? WHERE id = ?').run(
+        requestedElapsed,
+        nowIso,
+        session.id
+      );
+      return {
+        ok: true,
+        vcChargedNow: 0,
+        session: getCallSessionById(session.id)!,
+        wallet: callerWallet,
+      };
     }
 
     // Check Discover free introduction period (e.g. 30 seconds)

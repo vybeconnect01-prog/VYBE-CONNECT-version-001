@@ -7743,10 +7743,11 @@ export default function App() {
     costVc: number,
     meta?: { callSeconds?: number; sessionId?: string }
   ): Promise<boolean> => {
+    if (costVc <= 0) return true;
     if (!fbUser) {
       setAuthModalOpen(true);
       showToast(
-        `Sign in and top up coins for Discovery video calls (${economyConfig.discoverVideoRateVcPerMin ?? 2} VC/min after 30s free).`,
+        `Sign in and top up coins for paid Discovery video calls (${economyConfig.discoverVideoRateVcPerMin ?? 0} VC/min).`,
         '🔐'
       );
       return false;

@@ -18,6 +18,7 @@ import {
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   User,
   UserCheck,
   UserPlus,
@@ -200,10 +201,15 @@ export function DiscoverVideoLounge({
   const [consentConfirmed, setConsentConfirmed] = useState<boolean>(false);
   const [consentBusy, setConsentBusy] = useState<boolean>(false);
 
+  const rawDiscoverRate = economyConfig?.discoverVideoRateVcPerMin;
   const discoverRateVcPerMin =
-    Number(economyConfig?.discoverVideoRateVcPerMin ?? CALL_RATE_VC_PER_MIN) || CALL_RATE_VC_PER_MIN;
-  const discoverFreeSeconds =
-    Math.max(0, Number(economyConfig?.discoverFreeSeconds ?? DISCOVER_FREE_TRIAL_SECONDS) || DISCOVER_FREE_TRIAL_SECONDS);
+    typeof rawDiscoverRate === 'number' && Number.isFinite(rawDiscoverRate)
+      ? Math.max(0, rawDiscoverRate)
+      : 0;
+  const isDiscoverFree = discoverRateVcPerMin <= 0;
+  const discoverFreeSeconds = isDiscoverFree
+    ? 0
+    : Math.max(0, Number(economyConfig?.discoverFreeSeconds ?? DISCOVER_FREE_TRIAL_SECONDS) || DISCOVER_FREE_TRIAL_SECONDS);
   const discoverRateUsdPerMin = vcToUsd(discoverRateVcPerMin, economyConfig);
 
   const isDiscoverPremium = Boolean(premiumState?.entitlements?.discoverPremium);
@@ -226,12 +232,11 @@ export function DiscoverVideoLounge({
   const [discoverEndedNotice, setDiscoverEndedNotice] = useState<string | null>(null);
   const [topUpOverlayDismissed, setTopUpOverlayDismissed] = useState<boolean>(false);
 
-  const hasCoinsForDiscover =
-    Boolean(isSignedIn) && availableCoins > 0;
+  const hasCoinsForDiscover = isDiscoverFree || (Boolean(isSignedIn) && availableCoins > 0);
   const discoverLockedNoCoins =
-    Boolean(isSignedIn) && availableCoins <= 0 && !sessionPaid && trialSecondsLeft <= 0;
+    !isDiscoverFree && Boolean(isSignedIn) && availableCoins <= 0 && !sessionPaid && trialSecondsLeft <= 0;
   const isLowBalanceWarning =
-    Boolean(isSignedIn) && sessionPaid && availableCoins < Math.max(LOW_BALANCE_WARNING_VC, discoverRateVcPerMin);
+    !isDiscoverFree && Boolean(isSignedIn) && sessionPaid && availableCoins < Math.max(LOW_BALANCE_WARNING_VC, discoverRateVcPerMin);
   const openWallet = onOpenWallet ?? (() => onOpenSection('wallet'));
 
   const [historyEntries, setHistoryEntries] = useState<LoungeHistoryEntry[]>([]);
@@ -478,12 +483,13 @@ export function DiscoverVideoLounge({
     }
   };
 
-  // Explicit 30-second free intro boundary + progressive server-authoritative billing
+  // Explicit free intro boundary + progressive server-authoritative billing (skipped when Discover is free)
   useEffect(() => {
+    if (isDiscoverFree) return;
     if (sessionState !== 'connected') return;
     if (consentPromptOpen) return;
 
-    // Gate right at end of 30s free intro before any paid billing occurs
+    // Gate right at end of free intro before any paid billing occurs
     if (!consentConfirmed && connectedSeconds >= discoverFreeSeconds) {
       if (!isSignedIn) {
         setSessionState('idle');
@@ -607,6 +613,7 @@ export function DiscoverVideoLounge({
         });
     }
   }, [
+    isDiscoverFree,
     sessionState,
     connectedSeconds,
     consentConfirmed,
@@ -621,8 +628,9 @@ export function DiscoverVideoLounge({
     onSpendDiscoverCoins,
   ]);
 
-  // Guest / 0-balance local preview countdown during free 30s intro
+  // Guest / 0-balance local preview countdown during free intro (disabled when Discover is free)
   useEffect(() => {
+    if (isDiscoverFree) return;
     if (sessionState !== 'connected' || consentConfirmed || connectedSeconds >= discoverFreeSeconds) return;
     if (availableCoins > 0) return;
     const rem = Math.max(0, discoverFreeSeconds - connectedSeconds);
@@ -632,7 +640,7 @@ export function DiscoverVideoLounge({
     } catch {
       // ignore
     }
-  }, [sessionState, consentConfirmed, connectedSeconds, discoverFreeSeconds, availableCoins, trialStorageKey]);
+  }, [isDiscoverFree, sessionState, consentConfirmed, connectedSeconds, discoverFreeSeconds, availableCoins, trialStorageKey]);
 
   const handleToggleCamera = async () => {
     setCameraError(null);
@@ -752,7 +760,7 @@ export function DiscoverVideoLounge({
 
   const launchMatchSearch = async (nextOffset = 0) => {
     setDiscoverEndedNotice(null);
-    if (!hasCoinsForDiscover && trialSecondsLeft <= 0 && isSignedIn) {
+    if (!isDiscoverFree && !hasCoinsForDiscover && trialSecondsLeft <= 0 && isSignedIn) {
       setDiscoverEndedNotice(
         `Your ${discoverFreeSeconds}s free Discover intro ended. Deposit Vybe Coins in Wallet to continue at ${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/min).`
       );
@@ -910,8 +918,13 @@ export function DiscoverVideoLounge({
         </button>
 
         <div className="flex items-center gap-2">
-          {/* Live Balance & 2 VC/min ($0.02/min) Connected Rate Indicator */}
-          {sessionState === 'connected' && !consentConfirmed ? (
+          {/* Live Free / Rate Indicator */}
+          {isDiscoverFree ? (
+            <div className="min-h-[36px] px-3 py-1 rounded-xl bg-surface/90 border border-vybeCyan/35 text-vybeCyan font-mono font-bold text-xs inline-flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Free to Connect</span>
+            </div>
+          ) : sessionState === 'connected' && !consentConfirmed ? (
             <div className="min-h-[36px] px-3 py-1 rounded-xl bg-vybePurple text-white font-mono tabular-nums font-extrabold text-xs inline-flex items-center gap-1.5 shadow-lg">
               <Clock className="w-3.5 h-3.5" />
               <span>
@@ -1104,7 +1117,9 @@ export function DiscoverVideoLounge({
                       {formatDuration(callSeconds)}
                     </div>
                     <div className="text-[10px] font-mono text-zinc-400">
-                      {consentConfirmed
+                      {isDiscoverFree
+                        ? 'Free connection'
+                        : consentConfirmed
                         ? `${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/m) · ${formatVc(availableCoins)} VC left`
                         : `Free Intro (${Math.max(0, discoverFreeSeconds - connectedSeconds)}s left)`}
                     </div>
@@ -1297,8 +1312,10 @@ export function DiscoverVideoLounge({
                   {interestFilter !== 'All' ? ` · ${interestFilter}` : ''}
                   {vibeFilter !== 'Any Vibe' ? ` · ${vibeFilter}` : ''}
                 </p>
-                <div className="px-3 py-1 rounded-xl bg-surface border border-white/10 text-[11px] font-semibold text-zinc-300">
-                  {discoverFreeSeconds}s free intro, then {discoverRateVcPerMin} VC/min (${discoverRateUsdPerMin.toFixed(2)}/min) · Charged only when connected &amp; confirmed
+                <div className="px-3 py-1 rounded-xl bg-surface border border-white/10 text-[11px] font-semibold text-vybeCyan">
+                  {isDiscoverFree
+                    ? 'Free to connect · Meet creators worldwide'
+                    : `${discoverFreeSeconds}s free intro, then ${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/min) · Charged only when connected & confirmed`}
                 </div>
               </div>
             )}
@@ -1749,7 +1766,7 @@ export function DiscoverVideoLounge({
               >
                 <RefreshCw className="w-4 h-4 stroke-[2.5]" />
                 <span>
-                  {consentConfirmed
+                  {isDiscoverFree || consentConfirmed
                     ? 'Next Video Match'
                     : `Next Match (${Math.max(0, discoverFreeSeconds - connectedSeconds)}s free left)`}
                 </span>
@@ -1776,7 +1793,9 @@ export function DiscoverVideoLounge({
               <Video className="w-4 h-4 fill-white" />
               <span>
                 {sessionState === 'searching'
-                  ? 'Matching (0 VC until connected)...'
+                  ? 'Matching...'
+                  : isDiscoverFree
+                  ? 'Start Free Video Chat'
                   : `Start Video Chat (${discoverFreeSeconds}s free, then ${discoverRateVcPerMin} VC/min)`}
               </span>
             </button>

@@ -3095,17 +3095,17 @@ export function AdminDashboardView({
 
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Discover Video Rate (VC/min)
+                  Discover Video Rate (VC/min · 0 = Free)
                 </label>
                 <input
                   type="number"
                   step="0.5"
-                  min={0.5}
-                  value={draftConfig.discoverVideoRateVcPerMin ?? 2}
+                  min={0}
+                  value={draftConfig.discoverVideoRateVcPerMin ?? 0}
                   onChange={(e) =>
                     setDraftConfig((c) => ({
                       ...c,
-                      discoverVideoRateVcPerMin: Number(e.target.value),
+                      discoverVideoRateVcPerMin: Math.max(0, Number(e.target.value)),
                     }))
                   }
                   className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-vybeCyan font-mono"
@@ -3120,7 +3120,7 @@ export function AdminDashboardView({
                   type="number"
                   min={0}
                   max={300}
-                  value={draftConfig.discoverFreeSeconds ?? 30}
+                  value={draftConfig.discoverFreeSeconds ?? 0}
                   onChange={(e) =>
                     setDraftConfig((c) => ({
                       ...c,

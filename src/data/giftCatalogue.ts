@@ -31,8 +31,8 @@ export const DEFAULT_ECONOMY_CONFIG: EconomyConfig = {
   requireKycForWithdrawal: true,
   // Discover & Voice/Video Call Rates
   voiceCallRateVcPerMin: 0.5, // Voice Call: 0.5 VC / min ($0.005/min)
-  discoverVideoRateVcPerMin: 2, // Discover Connection Video: 2 VC / min ($0.02/min) after 30s free
-  discoverFreeSeconds: 30, // Discover Free Introduction: 30 seconds
+  discoverVideoRateVcPerMin: 0, // Discover Connection Video: Free to connect (0 VC/min)
+  discoverFreeSeconds: 0, // Not needed when Discover is free to connect
   standardVideoRateVcPerMin: 2,
   premiumVideoRateVcPerMin: 3,
   vipVideoRateVcPerMin: 5,
