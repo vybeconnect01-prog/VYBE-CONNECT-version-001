@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
@@ -1151,6 +1152,11 @@ export function InboxView({
     };
   }, [activeThread?.id, activeThread?.peerUid, activeThread?.handle, activeThread?.isGroup, uid, getAuthToken]);
 
+  useEffect(() => {
+    if (!activeThread || activeThread.isGroup || !activeThread.peerUid) return;
+    return subscribeLivePeerAvatar(activeThread.peerUid);
+  }, [activeThread?.id, activeThread?.peerUid, activeThread?.isGroup]);
+
   const socialActivity = notifications.filter(
     (n) => n.category === 'social' || (giftsVisible && n.category === 'gift')
   );
@@ -1906,72 +1912,65 @@ export function InboxView({
               </div>
             ) : (
               activeThread.messages.map((msg) => {
-                return (
-                  <div
-                    key={msg.id}
-                    className={`flex flex-col ${
-                      msg.isMe ? 'items-end' : 'items-start'
-                    }`}
-                  >
-                    <div
-                      className={`px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed ${
-                        msg.isMe
-                          ? 'bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]'
-                          : 'bg-card border border-white/10 text-zinc-100'
-                      }`}
-                    >
-                      {activeThread.isGroup && !msg.isMe && (
-                        <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
-                          <span>{msg.sender}</span>
-                          {isOfficialVybeAccount({ uid: msg.senderUid, handle: msg.sender }) && (
-                            <VerifiedBadge size="xs" isOfficial />
-                          )}
-                        </div>
-                      )}
+                const msgSenderUid =
+                  !msg.isMe
+                    ? msg.senderUid || (!activeThread.isGroup ? activeThread.peerUid : undefined)
+                    : undefined;
+                const msgSenderHandle =
+                  !msg.isMe
+                    ? msg.sender || (!activeThread.isGroup ? activeThread.handle : undefined)
+                    : undefined;
+                const msgSenderName = !activeThread.isGroup ? activeThread.name : msg.sender;
+                const msgSenderAvatarFallback = !activeThread.isGroup
+                  ? activeThread.avatarUrl
+                  : undefined;
 
-                      {isQuarantinedE2eeMessage(msg) &&
-                      msg.messageType !== 'voice' &&
-                      msg.messageType !== 'image' &&
-                      msg.messageType !== 'video' &&
-                      msg.messageType !== 'file' ? (
-                        <div className="space-y-2">
-                          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold opacity-90">
-                            <Lock className="w-3.5 h-3.5 shrink-0" />
-                            <span>{getE2eeErrorLabel(msg.e2eeErrorReason)}</span>
+                if (msg.isMe) {
+                  return (
+                    <div key={msg.id} className="flex flex-col items-end">
+                      <div className="px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]">
+                        {isQuarantinedE2eeMessage(msg) &&
+                        msg.messageType !== 'voice' &&
+                        msg.messageType !== 'image' &&
+                        msg.messageType !== 'video' &&
+                        msg.messageType !== 'file' ? (
+                          <div className="space-y-2">
+                            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold opacity-90">
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
+                              <span>{getE2eeErrorLabel(msg.e2eeErrorReason)}</span>
+                            </div>
+                            {onRetryDecryptThread && (
+                              <button
+                                type="button"
+                                onClick={() => void onRetryDecryptThread(activeThread.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[10px] font-bold text-white cursor-pointer transition"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Sync keys &amp; retry</span>
+                              </button>
+                            )}
                           </div>
-                          {onRetryDecryptThread && (
-                            <button
-                              type="button"
-                              onClick={() => void onRetryDecryptThread(activeThread.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[10px] font-bold text-white cursor-pointer transition"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>Sync keys &amp; retry</span>
-                            </button>
-                          )}
-                        </div>
-                      ) : msg.messageType === 'voice' ||
-                      msg.messageType === 'image' ||
-                      msg.messageType === 'video' ||
-                      msg.messageType === 'file' ? (
-                        <ResolvedMediaContent
-                          msg={msg}
-                          uid={uid}
-                          peerPublicKeyJwk={peerKeyBundle?.publicKeyJwk}
-                          getAuthToken={getAuthToken}
-                          onOpenImage={setLightboxImage}
-                        />
-                      ) : (
-                        <span>{msg.text}</span>
-                      )}
-                    </div>
-                    <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1.5 flex-wrap">
-                      {msg.e2eeEncrypted && !isQuarantinedE2eeMessage(msg) && (
-                        <Lock className="w-2.5 h-2.5 text-emerald-400" />
-                      )}
-                      <span>{msg.time}</span>
-                      {msg.isMe && (
-                        msg.uploadStatus === 'uploading' ? (
+                        ) : msg.messageType === 'voice' ||
+                        msg.messageType === 'image' ||
+                        msg.messageType === 'video' ||
+                        msg.messageType === 'file' ? (
+                          <ResolvedMediaContent
+                            msg={msg}
+                            uid={uid}
+                            peerPublicKeyJwk={peerKeyBundle?.publicKeyJwk}
+                            getAuthToken={getAuthToken}
+                            onOpenImage={setLightboxImage}
+                          />
+                        ) : (
+                          <span>{msg.text}</span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1.5 flex-wrap">
+                        {msg.e2eeEncrypted && !isQuarantinedE2eeMessage(msg) && (
+                          <Lock className="w-2.5 h-2.5 text-emerald-400" />
+                        )}
+                        <span>{msg.time}</span>
+                        {msg.uploadStatus === 'uploading' ? (
                           <Loader2 className="w-3 h-3 animate-spin text-zinc-400" aria-label="Sending" />
                         ) : msg.uploadStatus === 'failed' ? (
                           <span className="inline-flex items-center gap-1.5 text-rose-400 font-semibold">
@@ -2010,9 +2009,76 @@ export function InboxView({
                             <Check className="w-3 h-3" />
                             <span>Sent</span>
                           </span>
-                        )
-                      )}
-                    </span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={msg.id} className="flex items-end gap-2 justify-start">
+                    <UserAvatar
+                      uid={msgSenderUid}
+                      handle={msgSenderHandle}
+                      name={msgSenderName}
+                      src={msgSenderAvatarFallback}
+                      sizeClass="w-7 h-7"
+                      className="mb-5 shrink-0"
+                    />
+                    <div className="flex flex-col items-start max-w-[78%] min-w-0">
+                      <div className="px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed bg-card border border-white/10 text-zinc-100 max-w-full">
+                        {activeThread.isGroup && (
+                          <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
+                            <span>{msg.sender}</span>
+                            {isOfficialVybeAccount({ uid: msg.senderUid, handle: msg.sender }) && (
+                              <VerifiedBadge size="xs" isOfficial />
+                            )}
+                          </div>
+                        )}
+
+                        {isQuarantinedE2eeMessage(msg) &&
+                        msg.messageType !== 'voice' &&
+                        msg.messageType !== 'image' &&
+                        msg.messageType !== 'video' &&
+                        msg.messageType !== 'file' ? (
+                          <div className="space-y-2">
+                            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold opacity-90">
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
+                              <span>{getE2eeErrorLabel(msg.e2eeErrorReason)}</span>
+                            </div>
+                            {onRetryDecryptThread && (
+                              <button
+                                type="button"
+                                onClick={() => void onRetryDecryptThread(activeThread.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[10px] font-bold text-white cursor-pointer transition"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Sync keys &amp; retry</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : msg.messageType === 'voice' ||
+                        msg.messageType === 'image' ||
+                        msg.messageType === 'video' ||
+                        msg.messageType === 'file' ? (
+                          <ResolvedMediaContent
+                            msg={msg}
+                            uid={uid}
+                            peerPublicKeyJwk={peerKeyBundle?.publicKeyJwk}
+                            getAuthToken={getAuthToken}
+                            onOpenImage={setLightboxImage}
+                          />
+                        ) : (
+                          <span>{msg.text}</span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1.5 flex-wrap">
+                        {msg.e2eeEncrypted && !isQuarantinedE2eeMessage(msg) && (
+                          <Lock className="w-2.5 h-2.5 text-emerald-400" />
+                        )}
+                        <span>{msg.time}</span>
+                      </span>
+                    </div>
                   </div>
                 );
               })
@@ -2654,17 +2720,14 @@ export function InboxView({
                     activeCall.status === 'calling' ? 'animate-pulse' : ''
                   }`}
                 >
-                  {activeCall.thread.avatarUrl ? (
-                    <img
-                      src={activeCall.thread.avatarUrl}
-                      alt={activeCall.thread.name}
-                      className="w-full h-full rounded-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full rounded-full bg-card flex items-center justify-center font-display font-extrabold text-2xl text-white">
-                      {activeCall.thread.initials}
-                    </div>
-                  )}
+                  <UserAvatar
+                    uid={activeCall.thread.peerUid}
+                    handle={activeCall.thread.handle}
+                    name={activeCall.thread.name}
+                    src={activeCall.thread.avatarUrl}
+                    sizeClass="w-full h-full"
+                    iconClassName="w-12 h-12"
+                  />
                 </div>
               </div>
 

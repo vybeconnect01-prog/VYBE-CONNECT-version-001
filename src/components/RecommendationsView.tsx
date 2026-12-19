@@ -29,6 +29,7 @@ import {
 } from '../types/vybe';
 import { formatNumber, getInitials } from '../utils/formatters';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface RecommendationsViewProps {
@@ -75,30 +76,26 @@ interface RankedVideoMeta {
 }
 
 function CreatorAvatarThumb({
+  uid,
+  handle,
   name,
-  initials,
   avatarUrl,
 }: {
+  uid?: string;
+  handle?: string;
   name: string;
-  initials: string;
+  initials?: string;
   avatarUrl?: string;
 }) {
-  const [failed, setFailed] = useState(false);
   return (
     <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-      <div className="w-full h-full rounded-full overflow-hidden bg-zinc-900 flex items-center justify-center font-bold text-xs text-white">
-        {avatarUrl && !failed ? (
-          <img
-            src={avatarUrl}
-            alt={name}
-            referrerPolicy="no-referrer"
-            onError={() => setFailed(true)}
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <span>{initials || getInitials(name)}</span>
-        )}
-      </div>
+      <UserAvatar
+        uid={uid}
+        handle={handle}
+        name={name}
+        src={avatarUrl}
+        sizeClass="w-full h-full"
+      />
     </div>
   );
 }
@@ -524,8 +521,9 @@ export function RecommendationsView({
           className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
         >
           <CreatorAvatarThumb
+            uid={creator.uid}
+            handle={creator.handle}
             name={creator.name}
-            initials={creator.initials}
             avatarUrl={creator.avatarUrl}
           />
           <div className="min-w-0">
@@ -924,9 +922,10 @@ export function RecommendationsView({
                       className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
                     >
                       <CreatorAvatarThumb
+                        uid={candidate.uid}
+                        handle={candidate.handle}
                         name={candidate.name}
-                        initials={candidate.initials}
-                        avatarUrl={(candidate as MatchCandidate & { avatarUrl?: string }).avatarUrl}
+                        avatarUrl={candidate.avatarUrl}
                       />
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white group-hover:text-vybeCyan truncate transition">

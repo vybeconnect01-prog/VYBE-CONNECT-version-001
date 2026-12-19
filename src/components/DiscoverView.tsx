@@ -157,6 +157,9 @@ export function DiscoverView({
           unreadCount={unreadCount}
           pendingFriendRequestsCount={pendingFriendRequestsCount}
           userInitials={userInitials}
+          userHandle={user.handle}
+          userName={user.name}
+          userAvatarUrl={user.avatarUrl}
           giftsVisible={giftsVisible}
           isSignedIn={isSignedIn}
           termsAccepted={termsAccepted}

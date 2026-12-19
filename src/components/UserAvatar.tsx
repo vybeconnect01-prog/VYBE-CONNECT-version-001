@@ -1,21 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { User } from 'lucide-react';
+import {
+  getResolvedAvatarFromRegistry,
+  requestUserAvatarFromFirestore,
+  sanitizeAvatarUrl,
+  setLocalAvatarOverrideByUid,
+  subscribeAvatarRegistry,
+} from '../lib/avatarRegistry';
 
 interface AvatarOverride {
   url: string;
   version: number;
 }
 
-const avatarOverrides = new Map<string, AvatarOverride>();
+const handleAvatarOverrides = new Map<string, AvatarOverride>();
 const listeners = new Set<() => void>();
 
 function normalizeHandleKey(handle?: string | null): string | null {
   const cleaned = String(handle || '').trim().replace(/^@+/, '').toLowerCase();
   return cleaned ? `handle:${cleaned}` : null;
-}
-
-function normalizeUidKey(uid?: string | null): string | null {
-  const cleaned = String(uid || '').trim();
-  return cleaned ? `uid:${cleaned}` : null;
 }
 
 export function appendAvatarCacheBuster(url: string, version?: number): string {
@@ -24,7 +27,6 @@ export function appendAvatarCacheBuster(url: string, version?: number): string {
   if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return trimmed;
   if (!version) return trimmed;
   try {
-    const hasQuery = trimmed.includes('?');
     const cleaned = trimmed.replace(/([?&])v=\d+(&|$)/, (_, sep, trail) => (trail === '&' ? sep : ''));
     const joiner = cleaned.includes('?') ? '&' : '?';
     return `${cleaned}${joiner}v=${version}`;
@@ -38,15 +40,19 @@ export function notifyAvatarUpdated(
   avatarUrl: string
 ): void {
   const trimmed = String(avatarUrl || '').trim();
-  if (!trimmed) return;
   const version = Date.now();
-  const bustedUrl = appendAvatarCacheBuster(trimmed, version);
-  const entry: AvatarOverride = { url: bustedUrl, version };
+  const bustedUrl = trimmed ? appendAvatarCacheBuster(trimmed, version) : '';
 
-  const uidKey = normalizeUidKey(identity.uid);
-  const handleKey = normalizeHandleKey(identity.handle);
-  if (uidKey) avatarOverrides.set(uidKey, entry);
-  if (handleKey) avatarOverrides.set(handleKey, entry);
+  const cleanUid = String(identity.uid || '').trim();
+  if (cleanUid) {
+    setLocalAvatarOverrideByUid(cleanUid, bustedUrl, version);
+  }
+
+  // Only keep handle override when no UID is provided so we never overwrite another UID's photo.
+  const handleKey = !cleanUid ? normalizeHandleKey(identity.handle) : null;
+  if (handleKey) {
+    handleAvatarOverrides.set(handleKey, { url: bustedUrl, version });
+  }
 
   listeners.forEach((fn) => {
     try {
@@ -61,21 +67,16 @@ export function getReactiveAvatarUrl(
   identity: { uid?: string | null; handle?: string | null },
   fallbackUrl?: string | null
 ): string {
-  const uidKey = normalizeUidKey(identity.uid);
-  const handleKey = normalizeHandleKey(identity.handle);
-  const override = (uidKey ? avatarOverrides.get(uidKey) : undefined) || (handleKey ? avatarOverrides.get(handleKey) : undefined);
-  if (override?.url) return override.url;
-  return String(fallbackUrl || '').trim();
-}
-
-function getInitials(name?: string | null, handle?: string | null): string {
-  const source = String(name || handle || 'VC').replace(/^@+/, '').trim();
-  if (!source) return 'VC';
-  const parts = source.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0][0] || ''}${parts[1][0] || ''}`.toUpperCase();
+  const cleanUid = String(identity.uid || '').trim();
+  if (cleanUid) {
+    return getResolvedAvatarFromRegistry(cleanUid, fallbackUrl).url;
   }
-  return source.slice(0, 2).toUpperCase();
+  const handleKey = normalizeHandleKey(identity.handle);
+  if (handleKey) {
+    const override = handleAvatarOverrides.get(handleKey);
+    if (override) return override.url;
+  }
+  return sanitizeAvatarUrl(fallbackUrl);
 }
 
 export interface UserAvatarProps {
@@ -87,6 +88,7 @@ export interface UserAvatarProps {
   sizeClass?: string;
   className?: string;
   imgClassName?: string;
+  iconClassName?: string;
   isOnline?: boolean;
   showOnlineDot?: boolean;
   onlineDotClassName?: string;
@@ -102,53 +104,77 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   sizeClass = 'w-10 h-10',
   className = '',
   imgClassName = '',
+  iconClassName = 'w-1/2 h-1/2',
   isOnline = false,
   showOnlineDot = false,
   onlineDotClassName = 'w-2.5 h-2.5 -bottom-0.5 -right-0.5',
   onClick,
 }) => {
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     const bump = () => setTick((t) => t + 1);
     listeners.add(bump);
+    const unsubRegistry = subscribeAvatarRegistry(bump);
     return () => {
       listeners.delete(bump);
+      unsubRegistry();
     };
   }, []);
 
-  const resolvedUrl = useMemo(
-    () => getReactiveAvatarUrl({ uid, handle }, src),
+  const resolution = useMemo(() => {
+    const cleanUid = String(uid || '').trim();
+    if (cleanUid) {
+      return getResolvedAvatarFromRegistry(cleanUid, src);
+    }
+    const handleKey = normalizeHandleKey(handle);
+    if (handleKey) {
+      const override = handleAvatarOverrides.get(handleKey);
+      if (override) {
+        return { url: override.url, shouldFetch: false };
+      }
+    }
+    return { url: sanitizeAvatarUrl(src), shouldFetch: false };
+    // `tick` triggers recomputation when Firestore or local uploads update an avatar.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [uid, handle, src, listeners.size]
-  );
+  }, [uid, handle, src, tick]);
+
+  useEffect(() => {
+    if (resolution.shouldFetch && uid) {
+      requestUserAvatarFromFirestore(uid);
+    }
+  }, [resolution.shouldFetch, uid]);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [resolvedUrl]);
+  }, [resolution.url]);
 
-  const initials = useMemo(() => getInitials(name, handle), [name, handle]);
   const displayAlt = alt || name || handle || 'User avatar';
+  const showImage = Boolean(resolution.url) && !imgFailed;
 
   return (
     <div
       onClick={onClick}
       className={`relative inline-flex shrink-0 items-center justify-center rounded-full select-none ${sizeClass} ${className}`}
     >
-      {resolvedUrl && !imgFailed ? (
+      {showImage ? (
         <img
-          src={resolvedUrl}
+          src={resolution.url}
           alt={displayAlt}
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
           className={`h-full w-full rounded-full object-cover ${imgClassName}`}
         />
       ) : (
         <div
+          role="img"
           aria-label={displayAlt}
-          className={`flex h-full w-full items-center justify-center rounded-full bg-gradient-to-br from-slate-800 via-slate-900 to-cyan-950 font-bold text-cyan-300 border border-white/10 text-[0.75em] ${imgClassName}`}
+          className={`flex h-full w-full items-center justify-center rounded-full bg-zinc-800/95 text-zinc-400 border border-white/10 ${imgClassName}`}
         >
-          {initials}
+          <User className={`${iconClassName} shrink-0`} aria-hidden="true" />
         </div>
       )}
       {showOnlineDot && (

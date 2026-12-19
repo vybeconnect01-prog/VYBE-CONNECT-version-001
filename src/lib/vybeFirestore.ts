@@ -341,9 +341,10 @@ export async function updatePublicProfileInFirestore(
       ...(patch.avatarUrl !== undefined
         ? {
             avatarUrl:
-              patch.avatarUrl &&
-              !patch.avatarUrl.startsWith('blob:') &&
-              !patch.avatarUrl.startsWith('data:')
+              patch.avatarUrl === ''
+                ? ''
+                : !patch.avatarUrl.startsWith('blob:') &&
+                  !patch.avatarUrl.startsWith('data:')
                 ? patch.avatarUrl.slice(0, 1000)
                 : undefined,
           }

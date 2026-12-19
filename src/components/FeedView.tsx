@@ -804,7 +804,6 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
   const resolvedCreatorAvatarUrl =
     post.authorAvatarUrl || (post.isMine ? currentUserAvatarUrl : undefined);
-  const showCreatorAvatar = Boolean(resolvedCreatorAvatarUrl) && !avatarFailed;
   const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
 
   return (
@@ -961,9 +960,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               uid={post.authorUid}
               handle={post.handle}
               name={post.authorName}
-              src={showCreatorAvatar ? resolvedCreatorAvatarUrl : undefined}
+              src={resolvedCreatorAvatarUrl}
               sizeClass="w-full h-full"
-              imgClassName="font-display font-extrabold text-[11px]"
             />
           </button>
           {!post.isMine && (

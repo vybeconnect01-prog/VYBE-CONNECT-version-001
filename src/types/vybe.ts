@@ -604,6 +604,7 @@ export interface MatchCandidate {
   name: string;
   handle: string;
   initials: string;
+  avatarUrl?: string;
   city: string;
   country?: string;
   gender?: 'Women' | 'Men' | 'Non-binary';

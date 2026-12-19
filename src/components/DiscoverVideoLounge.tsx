@@ -43,6 +43,7 @@ import {
   WalletState,
 } from '../types/vybe';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 export const CALL_RATE_VC_PER_MIN = 2;
@@ -55,6 +56,9 @@ interface DiscoverVideoLoungeProps {
   unreadCount?: number;
   pendingFriendRequestsCount?: number;
   userInitials: string;
+  userHandle?: string;
+  userName?: string;
+  userAvatarUrl?: string;
   giftsVisible?: boolean;
   isSignedIn?: boolean;
   termsAccepted?: boolean;
@@ -144,6 +148,9 @@ export function DiscoverVideoLounge({
   candidates,
   pendingFriendRequestsCount = 0,
   userInitials,
+  userHandle,
+  userName,
+  userAvatarUrl,
   giftsVisible = false,
   isSignedIn = false,
   termsAccepted = false,
@@ -910,11 +917,15 @@ export function DiscoverVideoLounge({
           onClick={() => onOpenSection('profile')}
           aria-label="Open Profile"
           title="My Profile"
-          className="w-9 h-9 rounded-full vybe-gradient-bg p-0.5 flex items-center justify-center transition cursor-pointer"
+          className="w-9 h-9 rounded-full vybe-gradient-bg p-0.5 flex items-center justify-center transition cursor-pointer shrink-0"
         >
-          <span className="w-full h-full rounded-full bg-surface flex items-center justify-center font-display font-bold text-[11px] text-white">
-            {userInitials || <User className="w-4 h-4" />}
-          </span>
+          <UserAvatar
+            uid={userUid}
+            handle={userHandle}
+            name={userName || userInitials}
+            src={userAvatarUrl}
+            sizeClass="w-full h-full"
+          />
         </button>
 
         <div className="flex items-center gap-2">
@@ -1093,9 +1104,13 @@ export function DiscoverVideoLounge({
                 <div className="flex items-center justify-between gap-2 mb-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-11 h-11 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                      <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-bold text-xs text-white">
-                        {activeMatch.initials}
-                      </div>
+                      <UserAvatar
+                        uid={activeMatch.uid}
+                        handle={activeMatch.handle}
+                        name={activeMatch.name}
+                        src={activeMatch.avatarUrl}
+                        sizeClass="w-full h-full"
+                      />
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1 min-w-0">
@@ -1350,9 +1365,13 @@ export function DiscoverVideoLounge({
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                    <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-bold text-xs text-white">
-                      {item.candidate.initials}
-                    </div>
+                    <UserAvatar
+                      uid={item.candidate.uid}
+                      handle={item.candidate.handle}
+                      name={item.candidate.name}
+                      src={item.candidate.avatarUrl}
+                      sizeClass="w-full h-full"
+                    />
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1 min-w-0">
