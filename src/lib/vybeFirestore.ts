@@ -681,7 +681,7 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
       hashtags: post.hashtags.slice(0, 10),
       ...(post.mediaUrl &&
       (post.mediaUrl.startsWith('https://') || post.mediaUrl.startsWith('/uploads/'))
-        ? { mediaUrl: post.mediaUrl.slice(0, 1000) }
+        ? { mediaUrl: post.mediaUrl.slice(0, 2000) }
         : {}),
       ...(post.posterUrl &&
       !post.posterUrl.startsWith('blob:') &&
@@ -735,6 +735,51 @@ export async function updateVideoMetricsIfRemote(
       ...metrics,
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `videos/${clean}`);
+  }
+}
+
+export async function updateVideoMediaUrlIfRemote(
+  videoId: string,
+  patch: {
+    mediaUrl?: string;
+    posterUrl?: string;
+    storagePath?: string;
+    videoStatus?: 'processing' | 'ready' | 'failed';
+  }
+) {
+  const clean = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!clean || isSeedPostId(clean)) return;
+  const update: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (
+    patch.mediaUrl &&
+    (patch.mediaUrl.startsWith('https://') || patch.mediaUrl.startsWith('/uploads/'))
+  ) {
+    update.mediaUrl = patch.mediaUrl.slice(0, 2000);
+  }
+  if (
+    patch.posterUrl &&
+    !patch.posterUrl.startsWith('blob:') &&
+    patch.posterUrl.length < 195000
+  ) {
+    update.posterUrl = patch.posterUrl;
+  }
+  if (patch.storagePath && patch.storagePath.length <= 500) {
+    update.storagePath = patch.storagePath;
+  }
+  if (patch.videoStatus) {
+    update.videoStatus = patch.videoStatus;
+  }
+  if (Object.keys(update).length <= 1) return;
+  try {
+    const refDoc = doc(db, 'videos', clean);
+    const snap = await getDoc(refDoc);
+    if (!snap.exists()) return;
+    await updateDoc(refDoc, update);
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
       return;

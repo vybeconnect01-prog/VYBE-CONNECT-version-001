@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { PREMIUM_PROFILE_THEMES } from '../data/premiumConfig';
@@ -814,39 +815,15 @@ export function ProfileView({
                     className="relative aspect-[3/4] rounded-xl overflow-hidden border border-white/10 hover:border-vybeCyan/60 p-2.5 flex flex-col justify-between text-left cursor-pointer group transition select-none"
                     style={{ background: theme.gradient }}
                   >
-                    {post.mediaUrl &&
-                      !post.mediaUrl.startsWith('/api/media/private/') &&
-                      !post.mediaUrl.startsWith('blob:') &&
-                      (post.mediaType === 'video' ? (
-                        post.posterUrl && !post.posterUrl.startsWith('/api/media/private/') ? (
-                          <img
-                            src={post.posterUrl}
-                            alt={post.visualTag}
-                            loading="lazy"
-                            decoding="async"
-                            draggable={false}
-                            className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
-                          />
-                        ) : (
-                          <video
-                            src={post.mediaUrl}
-                            muted
-                            playsInline
-                            preload="metadata"
-                            draggable={false}
-                            className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
-                          />
-                        )
-                      ) : (
-                        <img
-                          src={post.mediaUrl}
-                          alt={post.visualTag}
-                          loading="lazy"
-                          decoding="async"
-                          draggable={false}
-                          className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
-                        />
-                      ))}
+                    <ResilientPostMedia
+                      mediaUrl={post.mediaUrl}
+                      posterUrl={post.posterUrl}
+                      mediaType={post.mediaType}
+                      storagePath={post.storagePath}
+                      videoStatus={post.videoStatus}
+                      alt={post.visualTag}
+                      className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
+                    />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/25" />
 
                     <div className="relative z-10 flex items-start justify-between gap-1 w-full">

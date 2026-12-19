@@ -19,7 +19,11 @@ import {
   Sparkles,
   UserPlus,
 } from 'lucide-react';
-import { requestPrivateMediaStreamUrl } from '../lib/mediaUpload';
+import {
+  recoverPostMediaUrl,
+  requestPrivateMediaStreamUrl,
+  resolveFirebaseStorageDownloadUrl,
+} from '../lib/mediaUpload';
 import {
   claimAudioFocus,
   getPersistedVolume,
@@ -121,22 +125,35 @@ interface FeedViewProps {
   onRefreshNewVybes?: () => void;
   savedScrollTop?: number;
   onScrollPositionChange?: (scrollTop: number) => void;
+  onRecoveredMediaUrl?: (
+    postId: string,
+    patch: { mediaUrl?: string; posterUrl?: string; storagePath?: string; videoStatus?: 'ready' | 'failed' }
+  ) => void;
 }
 
 interface ManagedFeedVideoProps {
   postId: string;
   src: string;
   posterUrl?: string;
+  mediaId?: string;
+  storagePath?: string;
+  videoStatus?: 'processing' | 'ready' | 'failed';
   themeAccent?: string;
   isActive: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
   videoVolume?: number;
   dataSaverEnabled?: boolean;
+  isMarkedUnavailable?: boolean;
   getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
   onCompleteWatch?: (postId: string) => void;
   onMediaError: (postId: string) => void;
+  onMarkUnavailable: (postId: string, unavailable: boolean) => void;
+  onRecoveredMediaUrl?: (
+    postId: string,
+    patch: { mediaUrl?: string; posterUrl?: string; storagePath?: string; videoStatus?: 'ready' | 'failed' }
+  ) => void;
 }
 
 function pauseAllOtherFeedVideos(currentEl: HTMLVideoElement): void {
@@ -206,29 +223,45 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   postId,
   src,
   posterUrl,
+  mediaId,
+  storagePath,
+  videoStatus,
   themeAccent = '#A020F0',
   isActive,
   isPaused,
   soundEnabled,
   videoVolume = 1,
   dataSaverEnabled = false,
+  isMarkedUnavailable = false,
   getAuthToken,
   onTrackWatchSeconds,
   onCompleteWatch,
   onMediaError,
+  onMarkUnavailable,
+  onRecoveredMediaUrl,
 }: ManagedFeedVideoProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const errorSeqRef = useRef(0);
-  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() =>
-    src && !src.startsWith('/api/media/private/') ? src : null
-  );
+  const recoveryAttemptedRef = useRef(false);
+  const autoRetryDoneRef = useRef(false);
+  const autoRetryTimerRef = useRef<number | null>(null);
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
+    if (videoStatus === 'failed' || isMarkedUnavailable) return null;
+    return src && !src.startsWith('/api/media/private/') && !src.startsWith('blob:') ? src : null;
+  });
   const [resolvedPoster, setResolvedPoster] = useState<string | undefined>(() =>
-    posterUrl && !posterUrl.startsWith('/api/media/private/') ? posterUrl : undefined
+    posterUrl && !posterUrl.startsWith('/api/media/private/') && !posterUrl.startsWith('blob:')
+      ? posterUrl
+      : undefined
   );
   const [retryNonce, setRetryNonce] = useState(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState<string | null>(() =>
+    videoStatus === 'failed' || isMarkedUnavailable
+      ? 'Video file is unavailable or was removed from storage.'
+      : null
+  );
   const watchRef = useRef<{ lastTime: number; pendingSec: number; totalSec: number; completed: boolean }>({
     lastTime: 0,
     pendingSec: 0,
@@ -245,22 +278,89 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     el.setAttribute('x5-video-player-type', 'h5');
   }, []);
 
+  // Reset recovery state whenever the source post changes
+  useEffect(() => {
+    recoveryAttemptedRef.current = false;
+    autoRetryDoneRef.current = false;
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+  }, [postId, src]);
+
+  // Clear pending retry timer on unmount
+  useEffect(() => {
+    return () => {
+      if (autoRetryTimerRef.current !== null) {
+        window.clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Resolve playback URL (including short-lived signed stream tokens for private encrypted videos)
   useEffect(() => {
     let cancelled = false;
+
+    // Skip mounting/probing permanently unavailable videos while scrolling unless user explicitly hits Retry
+    if ((videoStatus === 'failed' || isMarkedUnavailable) && retryNonce === 0) {
+      setResolvedSrc(null);
+      setIsBuffering(false);
+      setVideoError('Video file is unavailable or was removed from storage.');
+      return;
+    }
+
     setVideoError(null);
     setHasFirstFrame(false);
     setIsBuffering(Boolean(isActive && !isPaused));
 
     if (!src) {
+      if (storagePath && storagePath.startsWith('vybe-uploads/')) {
+        void resolveFirebaseStorageDownloadUrl(storagePath).then((recoveredUrl) => {
+          if (cancelled) return;
+          if (recoveredUrl) {
+            setResolvedSrc(recoveredUrl);
+            onMarkUnavailable(postId, false);
+            onRecoveredMediaUrl?.(postId, { mediaUrl: recoveredUrl, storagePath, videoStatus: 'ready' });
+          } else {
+            setIsBuffering(false);
+            setVideoError('Video file is unavailable or was removed from storage.');
+            onMarkUnavailable(postId, true);
+          }
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
       setResolvedSrc(null);
       setIsBuffering(false);
+      setVideoError('Video file is unavailable or was removed from storage.');
+      onMarkUnavailable(postId, true);
       return;
     }
     if (src.startsWith('blob:')) {
+      if (storagePath && storagePath.startsWith('vybe-uploads/')) {
+        void resolveFirebaseStorageDownloadUrl(storagePath).then((recoveredUrl) => {
+          if (cancelled) return;
+          if (recoveredUrl) {
+            setResolvedSrc(recoveredUrl);
+            onMarkUnavailable(postId, false);
+            onRecoveredMediaUrl?.(postId, { mediaUrl: recoveredUrl, storagePath, videoStatus: 'ready' });
+          } else {
+            setResolvedSrc(null);
+            setIsBuffering(false);
+            setVideoError('This video was stored temporarily and is no longer available.');
+            onMarkUnavailable(postId, true);
+          }
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
       setResolvedSrc(null);
       setIsBuffering(false);
-      setVideoError('This video was stored temporarily and is no longer available. Please re-upload.');
+      setVideoError('This video was stored temporarily and is no longer available.');
+      onMarkUnavailable(postId, true);
       return;
     }
     if (src.startsWith('/api/media/private/')) {
@@ -290,7 +390,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     return () => {
       cancelled = true;
     };
-  }, [src, postId, retryNonce, getAuthToken]);
+  }, [src, postId, retryNonce, getAuthToken, storagePath, videoStatus, isMarkedUnavailable, onMarkUnavailable, onRecoveredMediaUrl]);
 
   // Resolve poster URL when private
   useEffect(() => {
@@ -477,9 +577,98 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             setIsBuffering(false);
             const code = e.currentTarget.error?.code;
             const seq = ++errorSeqRef.current;
+            const currentFailedSrc = resolvedSrc || src;
+
+            // Step 1: Attempt automatic recovery once before showing unavailable UI
+            if (!recoveryAttemptedRef.current) {
+              recoveryAttemptedRef.current = true;
+              const tryRecovery = async (): Promise<boolean> => {
+                // 1a) Refresh Firebase Storage download URL via storagePath
+                if (storagePath && storagePath.startsWith('vybe-uploads/')) {
+                  const freshUrl = await resolveFirebaseStorageDownloadUrl(storagePath);
+                  if (errorSeqRef.current !== seq) return true;
+                  if (freshUrl && freshUrl !== currentFailedSrc) {
+                    setVideoError(null);
+                    setIsBuffering(true);
+                    setResolvedSrc(freshUrl);
+                    onMarkUnavailable(postId, false);
+                    onRecoveredMediaUrl?.(postId, {
+                      mediaUrl: freshUrl,
+                      storagePath,
+                      videoStatus: 'ready',
+                    });
+                    return true;
+                  }
+                }
+                // 1b) Ask server to restore from SQLite durability mirror or relink media_assets
+                if (src.startsWith('/uploads/') || mediaId || storagePath) {
+                  const rec = await recoverPostMediaUrl({
+                    postId,
+                    mediaUrl: src,
+                    mediaId,
+                    storagePath,
+                  });
+                  if (errorSeqRef.current !== seq) return true;
+                  if (rec?.recovered && rec.mediaUrl) {
+                    const sep = rec.mediaUrl.includes('?') ? '&' : '?';
+                    const cacheSafe = rec.mediaUrl.startsWith('/uploads/')
+                      ? `${rec.mediaUrl}${sep}_rec=${Date.now()}`
+                      : rec.mediaUrl;
+                    setVideoError(null);
+                    setIsBuffering(true);
+                    setResolvedSrc(cacheSafe);
+                    if (rec.posterUrl) setResolvedPoster(rec.posterUrl);
+                    onMarkUnavailable(postId, false);
+                    onRecoveredMediaUrl?.(postId, {
+                      mediaUrl: rec.mediaUrl,
+                      posterUrl: rec.posterUrl,
+                      storagePath: rec.storagePath,
+                      videoStatus: 'ready',
+                    });
+                    return true;
+                  }
+                }
+                return false;
+              };
+
+              void tryRecovery().then((didRecover) => {
+                if (didRecover || errorSeqRef.current !== seq) return;
+                // Step 2: Diagnose exact failure reason
+                void diagnoseVideoLoadError(resolvedSrc, src, code).then((friendlyMsg) => {
+                  if (errorSeqRef.current !== seq) return;
+                  const isPermanent404 =
+                    friendlyMsg.includes('unavailable or was removed') ||
+                    friendlyMsg.includes('expired temporary link');
+                  // Step 3: 1 bounded auto-retry on transient network failure only
+                  if (!isPermanent404 && code === 2 && !autoRetryDoneRef.current && isActive) {
+                    autoRetryDoneRef.current = true;
+                    setIsBuffering(true);
+                    autoRetryTimerRef.current = window.setTimeout(() => {
+                      if (errorSeqRef.current === seq) {
+                        setRetryNonce((n) => n + 1);
+                      }
+                    }, 1200);
+                    return;
+                  }
+                  setVideoError(friendlyMsg);
+                  if (isPermanent404) {
+                    setResolvedSrc(null);
+                    onMarkUnavailable(postId, true);
+                  }
+                });
+              });
+              return;
+            }
+
             void diagnoseVideoLoadError(resolvedSrc, src, code).then((friendlyMsg) => {
-              if (errorSeqRef.current === seq) {
-                setVideoError(friendlyMsg);
+              if (errorSeqRef.current !== seq) return;
+              const isPermanent404 =
+                friendlyMsg.includes('unavailable or was removed') ||
+                friendlyMsg.includes('expired temporary link');
+              setVideoError(friendlyMsg);
+              if (isPermanent404) {
+                setResolvedSrc(null);
+                onMarkUnavailable(postId, true);
               }
             });
             if (!src) {
@@ -514,6 +703,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             onClick={(e) => {
               e.stopPropagation();
               errorSeqRef.current += 1;
+              recoveryAttemptedRef.current = false;
+              autoRetryDoneRef.current = false;
+              onMarkUnavailable(postId, false);
               setVideoError(null);
               setHasFirstFrame(false);
               setIsBuffering(true);
@@ -565,6 +757,12 @@ interface FeedPostSlideProps {
   onPromoteVideo?: (postId: string) => void;
   getAuthToken?: () => Promise<string | null>;
   showOwnPremiumBadge?: boolean;
+  isVideoUnavailable?: boolean;
+  onMarkVideoUnavailable: (postId: string, unavailable: boolean) => void;
+  onRecoveredMediaUrl?: (
+    postId: string,
+    patch: { mediaUrl?: string; posterUrl?: string; storagePath?: string; videoStatus?: 'ready' | 'failed' }
+  ) => void;
 }
 
 const FeedPostSlide = React.memo(function FeedPostSlide({
@@ -597,10 +795,13 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onPromoteVideo,
   getAuthToken,
   showOwnPremiumBadge = false,
+  isVideoUnavailable = false,
+  onMarkVideoUnavailable,
+  onRecoveredMediaUrl,
 }: FeedPostSlideProps) {
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
-  const showPhoto = Boolean(post.mediaUrl) && !imageFailed;
+  const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
   const resolvedCreatorAvatarUrl =
     post.authorAvatarUrl || (post.isMine ? currentUserAvatarUrl : undefined);
   const showCreatorAvatar = Boolean(resolvedCreatorAvatarUrl) && !avatarFailed;
@@ -616,21 +817,27 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       {/* Visual Backdrop: Windowed Video, Async-Decoded Image, or Windowed MotionCanvas */}
       {showPhoto ? (
         post.mediaType === 'video' ? (
-          inMediaWindow && post.mediaUrl ? (
+          inMediaWindow && (post.mediaUrl || post.storagePath) ? (
             <ManagedFeedVideo
               postId={post.id}
-              src={post.mediaUrl}
+              src={post.mediaUrl || ''}
               posterUrl={post.posterUrl}
+              mediaId={post.mediaId}
+              storagePath={post.storagePath}
+              videoStatus={post.videoStatus}
               themeAccent={theme.accent}
               isActive={isActive}
               isPaused={isPaused}
               soundEnabled={soundEnabled}
               videoVolume={post.videoVolume}
               dataSaverEnabled={dataSaverEnabled}
+              isMarkedUnavailable={isVideoUnavailable}
               getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
               onCompleteWatch={onCompleteWatch}
               onMediaError={onMediaError}
+              onMarkUnavailable={onMarkVideoUnavailable}
+              onRecoveredMediaUrl={onRecoveredMediaUrl}
             />
           ) : post.posterUrl && !post.posterUrl.startsWith('/api/media/private/') ? (
             <img
@@ -1038,6 +1245,7 @@ export function FeedView({
   onRefreshNewVybes,
   savedScrollTop = 0,
   onScrollPositionChange,
+  onRecoveredMediaUrl,
 }: FeedViewProps) {
   const showOwnPremiumBadge = Boolean(
     premiumState?.entitlements?.isActive && premiumState?.preferences?.showBadge !== false
@@ -1053,6 +1261,14 @@ export function FeedView({
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
+  const [unavailableVideos, setUnavailableVideos] = useState<Record<string, boolean>>({});
+
+  const handleMarkVideoUnavailable = useCallback((postId: string, unavailable: boolean) => {
+    setUnavailableVideos((prev) => {
+      if (Boolean(prev[postId]) === unavailable) return prev;
+      return { ...prev, [postId]: unavailable };
+    });
+  }, []);
 
   useEffect(() => {
     if (feedMode === 'live' || externalPaused) {
@@ -1574,6 +1790,9 @@ export function FeedView({
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
                   showOwnPremiumBadge={showOwnPremiumBadge}
+                  isVideoUnavailable={Boolean(unavailableVideos[post.id])}
+                  onMarkVideoUnavailable={handleMarkVideoUnavailable}
+                  onRecoveredMediaUrl={onRecoveredMediaUrl}
                 />
               ))
             )}

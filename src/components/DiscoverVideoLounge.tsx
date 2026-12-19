@@ -1037,11 +1037,10 @@ export function DiscoverVideoLounge({
 
                 <button
                   type="button"
-                  onClick={() =>
-                    onSendGiftToCreator(
-                      activeMatch?.handle || matchingPool[0]?.handle || '@zuri_decks'
-                    )
-                  }
+                  onClick={() => {
+                    const targetHandle = activeMatch?.handle || matchingPool[0]?.handle;
+                    if (targetHandle) onSendGiftToCreator(targetHandle);
+                  }}
                   aria-label="Open gift box"
                   title="Gifts & Rewards"
                   className="w-10 h-10 rounded-full flex items-center justify-center text-white hover:bg-white/15 hover:text-amber-300 transition cursor-pointer"

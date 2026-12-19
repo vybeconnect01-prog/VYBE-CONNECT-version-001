@@ -213,7 +213,7 @@ export function VybeLiveArcade({
     const sent = sendWs('game:start', {
       gameType: type,
       hostHandle,
-      opponentHandle: '@zuri_decks',
+      opponentHandle: 'Challenger',
     });
     if (!sent) {
       // Offline single-device fallback preview
@@ -241,7 +241,7 @@ export function VybeLiveArcade({
           type === 'pk'
             ? {
                 teamAName: hostHandle,
-                teamBName: '@zuri_decks',
+                teamBName: 'Challenger',
                 teamAScore: 0,
                 teamBScore: 0,
               }
@@ -571,7 +571,7 @@ export function VybeLiveArcade({
                       {gameState?.pkTeams?.teamAScore ?? 0}
                     </span>
                     <span className="text-zinc-300">
-                      {gameState?.pkTeams?.teamBName ?? '@zuri_decks'}:{' '}
+                      {gameState?.pkTeams?.teamBName ?? 'Challenger'}:{' '}
                       {gameState?.pkTeams?.teamBScore ?? 0}
                     </span>
                   </div>

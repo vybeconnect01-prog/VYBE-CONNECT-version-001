@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ResilientPostMedia } from './ResilientMedia';
 import {
   ArrowLeft,
   BarChart3,
@@ -27,7 +28,6 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { CREATOR_MEDIA } from '../assets/creatorMedia';
 import { TOP_CREATORS, TRENDING_SOUNDS, VIBE_THEMES } from '../data/seedData';
 import {
   claimAudioFocus,
@@ -122,12 +122,7 @@ const MUSIC_GENRES = [
   'Electronic',
 ];
 
-const CREATOR_AVATAR_BY_HANDLE: Record<string, string> = {
-  '@zuri_decks': CREATOR_MEDIA.zuriRooftop,
-  '@dj_kairo_nbo': CREATOR_MEDIA.nairobiSkyline,
-  '@tobiwaves': CREATOR_MEDIA.tobiStudio,
-  '@milasolaire': CREATOR_MEDIA.milaArtStudio,
-};
+const CREATOR_AVATAR_BY_HANDLE: Record<string, string> = {};
 
 function formatDuration(sec: number): string {
   const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
@@ -329,7 +324,7 @@ export function SoundsDiscoverView({
         };
       });
 
-    const curatedMapped: UnifiedMusicTrack[] = TRENDING_SOUNDS.map((s, idx) => {
+    const curatedMapped: UnifiedMusicTrack[] = TRENDING_SOUNDS.map((s) => {
       const ov = trackOverrides[s.id];
       const numericUses = parseInt(s.uses.replace(/[^0-9]/g, ''), 10) || 10;
       const estimatedUses = s.uses.includes('K') ? numericUses * 1000 : numericUses;
@@ -351,7 +346,7 @@ export function SoundsDiscoverView({
         isSavedByMe: Boolean(localSavedIds[s.id]),
         usesCount: estimatedUses,
         usesDisplay: s.uses,
-        uploaderHandle: idx % 2 === 0 ? '@zuri_decks' : '@dj_kairo_nbo',
+        uploaderHandle: '@vybeconnect01',
         audioUrl: undefined,
         themeIndex: s.themeIndex,
         isServerTrack: false,
@@ -712,6 +707,8 @@ export function SoundsDiscoverView({
               mediaUrl?: string;
               posterUrl?: string;
               mediaType?: 'image' | 'video';
+              storagePath?: string;
+              videoStatus?: 'processing' | 'ready' | 'failed';
               category: string;
               hashtags: string[];
               likes: number;
@@ -751,6 +748,8 @@ export function SoundsDiscoverView({
                 mediaUrl: v.mediaUrl,
                 posterUrl: v.posterUrl,
                 mediaType: v.mediaType,
+                storagePath: v.storagePath,
+                videoStatus: v.videoStatus,
                 visualTag: v.visualTag || 'Music Video',
                 themeIndex: v.themeIndex ?? 0,
                 likes: v.likes,
@@ -2092,20 +2091,15 @@ export function SoundsDiscoverView({
                           VIBE_THEMES[v.themeIndex % VIBE_THEMES.length].gradient,
                       }}
                     >
-                      {v.mediaUrl && v.mediaType !== 'video' && (
-                        <img
-                          src={v.mediaUrl}
-                          alt={v.caption}
-                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition"
-                        />
-                      )}
-                      {v.posterUrl && v.mediaType === 'video' && (
-                        <img
-                          src={v.posterUrl}
-                          alt={v.caption}
-                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition"
-                        />
-                      )}
+                      <ResilientPostMedia
+                        mediaUrl={v.mediaUrl}
+                        posterUrl={v.posterUrl}
+                        mediaType={v.mediaType}
+                        storagePath={v.storagePath}
+                        videoStatus={v.videoStatus}
+                        alt={v.caption}
+                        className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition"
+                      />
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
                       <div className="relative z-10 text-[10px] font-bold text-white truncate">
                         {v.handle}

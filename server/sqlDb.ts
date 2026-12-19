@@ -9,9 +9,22 @@ let dbInstance: DatabaseSync | null = null;
 let dbInstancePath: string | null = null;
 let txDepth = 0;
 
+export type VybeAppEnvironment = 'development' | 'staging' | 'production' | 'test';
+
+export function resolveAppEnvironment(): VybeAppEnvironment {
+  const raw = (process.env.APP_ENV || process.env.NODE_ENV || 'development').trim().toLowerCase();
+  if (raw === 'test') return 'test';
+  if (raw === 'staging' || raw === 'stage' || raw === 'preview') return 'staging';
+  if (raw === 'production' || raw === 'prod') return 'production';
+  return 'development';
+}
+
 export function getSqlDbPath(): string {
   const override = process.env.VYBE_DB_PATH?.trim();
-  return override ? path.resolve(override) : DEFAULT_DB_FILE;
+  if (override) return path.resolve(override);
+  const env = resolveAppEnvironment();
+  if (env === 'staging') return path.resolve(DATA_DIR, 'vybe.staging.sqlite');
+  return DEFAULT_DB_FILE;
 }
 
 function ensureColumnExists(

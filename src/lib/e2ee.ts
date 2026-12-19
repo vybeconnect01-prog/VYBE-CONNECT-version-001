@@ -234,6 +234,16 @@ export async function fetchPeerE2eeKey(
   }
 }
 
+export function clearPeerE2eeKeyCache(peerHandleOrUid?: string): void {
+  if (!peerHandleOrUid) {
+    peerKeyCache.clear();
+    return;
+  }
+  const clean = peerHandleOrUid.trim();
+  peerKeyCache.delete(clean.toLowerCase());
+  peerKeyCache.delete(`uid:${clean}`);
+}
+
 export async function computeSharedSafetyNumber(
   myUid: string,
   peerPublicKeyJwk: string
@@ -326,6 +336,8 @@ export async function encryptDmTextWithPeerJwk(params: {
   };
 }
 
+export type E2eeDecryptErrorReason = 'missing_peer_key' | 'key_mismatch' | 'corrupted';
+
 export async function decryptDmTextWithKey(params: {
   myUid: string;
   cipherText: string;
@@ -333,7 +345,12 @@ export async function decryptDmTextWithKey(params: {
   e2eeSenderPubJwk?: string;
   e2eeIv?: string;
   peerPublicKeyJwk?: string;
-}): Promise<{ text: string; decrypted: boolean; failed?: boolean }> {
+}): Promise<{
+  text: string;
+  decrypted: boolean;
+  failed?: boolean;
+  errorReason?: E2eeDecryptErrorReason;
+}> {
   if (!params.cipherText.startsWith(E2EE_PREFIX)) {
     return { text: params.cipherText, decrypted: false };
   }
@@ -344,9 +361,10 @@ export async function decryptDmTextWithKey(params: {
       : params.e2eeSenderPubJwk || params.peerPublicKeyJwk;
     if (!otherPartyPubJwk || !params.e2eeIv) {
       return {
-        text: '[Encrypted message — peer key unavailable on this device]',
+        text: 'Encrypted message',
         decrypted: false,
         failed: true,
+        errorReason: 'missing_peer_key',
       };
     }
     const aesKey = await deriveSharedAesKey(mine.ecdhPrivateKey, otherPartyPubJwk);
@@ -363,9 +381,10 @@ export async function decryptDmTextWithKey(params: {
     };
   } catch {
     return {
-      text: '[Encrypted message — key changed or created on another device]',
+      text: 'Encrypted message',
       decrypted: false,
       failed: true,
+      errorReason: params.cipherText.length > E2EE_PREFIX.length + 12 ? 'key_mismatch' : 'corrupted',
     };
   }
 }

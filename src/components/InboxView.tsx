@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Lock,
+  MessageCircle,
   Mic,
   MicOff,
   Pause,
@@ -24,6 +25,7 @@ import {
   PhoneOff,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShieldBan,
@@ -56,7 +58,6 @@ import {
   WalletState,
 } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
-import { CREATOR_MEDIA } from '../assets/creatorMedia';
 import {
   classifyChatAttachment,
   formatFileSize,
@@ -76,8 +77,13 @@ import {
   fetchPeerE2eeKey,
   PeerE2eeKeyBundle,
 } from '../lib/e2ee';
+import {
+  computeThreadUnreadCount,
+  getE2eeErrorLabel,
+  isQuarantinedE2eeMessage,
+} from '../lib/inboxUnread';
 import { VybePremiumBadge } from './VybePremiumBadge';
-import { StatusCreator, WhatsAppStatusRow } from './WhatsAppStatusRow';
+import { WhatsAppStatusRow } from './WhatsAppStatusRow';
 
 export interface ChatMessageAttachmentMeta {
   mediaUrl?: string;
@@ -559,6 +565,9 @@ interface InboxViewProps {
   onReportThread: (handle: string) => void;
   onOpenCreate: () => void;
   onOpenMatch: () => void;
+  onRetryDecryptThread?: (threadId: string) => void | Promise<void>;
+  onRetryFailedMessage?: (threadId: string, clientRequestId: string) => void | Promise<void>;
+  onDiscardFailedMessage?: (threadId: string, clientRequestId: string) => void;
   requestedDrawerMode?: { mode: 'none' | 'activity' | 'system'; seq: number };
   requestedThreadTarget?: { threadId: string; seq: number } | null;
   onSendGiftToUser?: (target: { handle: string; name?: string }) => void;
@@ -569,80 +578,6 @@ interface InboxViewProps {
   onTogglePresenceVisibility?: () => void;
   presenceMap?: Record<string, { online: boolean; lastSeenAt?: string }>;
 }
-
-const INITIAL_STATUS_CREATORS: StatusCreator[] = [
-  {
-    id: 'story-zuri',
-    threadId: 'dm-zuri',
-    name: 'Zuri Decks',
-    handle: '@zuri_decks',
-    avatar: CREATOR_MEDIA.zuriRooftop,
-    verified: false,
-    slides: [
-      {
-        id: 'slide-zuri-1',
-        url: CREATOR_MEDIA.zuriRooftop,
-        type: 'image',
-        caption: 'Dropping 114 BPM Maboneng log-drum set tonight!',
-        createdAt: Date.now() - 45 * 60 * 1000,
-        viewed: false,
-      },
-    ],
-  },
-  {
-    id: 'story-kairo',
-    threadId: 'dm-kairo',
-    name: 'DJ Kairo',
-    handle: '@dj_kairo_nbo',
-    avatar: CREATOR_MEDIA.nairobiSkyline,
-    verified: false,
-    slides: [
-      {
-        id: 'slide-kairo-1',
-        url: CREATOR_MEDIA.nairobiSkyline,
-        type: 'image',
-        caption: 'Nairobi skyline rooftop stream live soon.',
-        createdAt: Date.now() - 90 * 60 * 1000,
-        viewed: false,
-      },
-    ],
-  },
-  {
-    id: 'story-tobi',
-    threadId: 'dm-tobi',
-    name: 'Tobi Waves',
-    handle: '@tobiwaves',
-    avatar: CREATOR_MEDIA.tobiStudio,
-    verified: false,
-    slides: [
-      {
-        id: 'slide-tobi-1',
-        url: CREATOR_MEDIA.tobiStudio,
-        type: 'image',
-        caption: 'Cooked a fresh Afro-synth bounce in the studio 🎹',
-        createdAt: Date.now() - 2 * 60 * 60 * 1000,
-        viewed: false,
-      },
-    ],
-  },
-  {
-    id: 'story-mila',
-    threadId: 'dm-mila',
-    name: 'Mila Solaire',
-    handle: '@milasolaire',
-    avatar: CREATOR_MEDIA.milaArtStudio,
-    slides: [
-      {
-        id: 'slide-mila-1',
-        url: CREATOR_MEDIA.milaArtStudio,
-        type: 'image',
-        caption: 'Speedpainting Afrofuturist portraits all afternoon.',
-        createdAt: Date.now() - 3 * 60 * 60 * 1000,
-        viewed: false,
-      },
-    ],
-  },
-];
 
 export function InboxView({
   user,
@@ -668,6 +603,9 @@ export function InboxView({
   onReportThread,
   onOpenCreate,
   onOpenMatch,
+  onRetryDecryptThread,
+  onRetryFailedMessage,
+  onDiscardFailedMessage,
   requestedDrawerMode,
   requestedThreadTarget = null,
   onSendGiftToUser,
@@ -1991,7 +1929,28 @@ export function InboxView({
                         </div>
                       )}
 
-                      {msg.messageType === 'voice' ||
+                      {isQuarantinedE2eeMessage(msg) &&
+                      msg.messageType !== 'voice' &&
+                      msg.messageType !== 'image' &&
+                      msg.messageType !== 'video' &&
+                      msg.messageType !== 'file' ? (
+                        <div className="space-y-2">
+                          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold opacity-90">
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>{getE2eeErrorLabel(msg.e2eeErrorReason)}</span>
+                          </div>
+                          {onRetryDecryptThread && (
+                            <button
+                              type="button"
+                              onClick={() => void onRetryDecryptThread(activeThread.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[10px] font-bold text-white cursor-pointer transition"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>Sync keys &amp; retry</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : msg.messageType === 'voice' ||
                       msg.messageType === 'image' ||
                       msg.messageType === 'video' ||
                       msg.messageType === 'file' ? (
@@ -2006,14 +1965,36 @@ export function InboxView({
                         <span>{msg.text}</span>
                       )}
                     </div>
-                    <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1">
-                      {msg.e2eeEncrypted && <Lock className="w-2.5 h-2.5 text-emerald-400" />}
+                    <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1.5 flex-wrap">
+                      {msg.e2eeEncrypted && !isQuarantinedE2eeMessage(msg) && (
+                        <Lock className="w-2.5 h-2.5 text-emerald-400" />
+                      )}
                       <span>{msg.time}</span>
                       {msg.isMe && (
                         msg.uploadStatus === 'uploading' ? (
                           <Loader2 className="w-3 h-3 animate-spin text-zinc-400" aria-label="Sending" />
                         ) : msg.uploadStatus === 'failed' ? (
-                          <span className="text-rose-400 font-semibold">Failed</span>
+                          <span className="inline-flex items-center gap-1.5 text-rose-400 font-semibold">
+                            <span title={msg.errorMessage || 'Message failed to send'}>Failed</span>
+                            {msg.clientRequestId && onRetryFailedMessage && (
+                              <button
+                                type="button"
+                                onClick={() => void onRetryFailedMessage(activeThread.id, msg.clientRequestId!)}
+                                className="underline text-vybeCyan hover:text-white cursor-pointer"
+                              >
+                                Retry
+                              </button>
+                            )}
+                            {msg.clientRequestId && onDiscardFailedMessage && (
+                              <button
+                                type="button"
+                                onClick={() => onDiscardFailedMessage(activeThread.id, msg.clientRequestId!)}
+                                className="underline text-zinc-400 hover:text-rose-300 cursor-pointer"
+                              >
+                                Discard
+                              </button>
+                            )}
+                          </span>
                         ) : msg.deliveryStatus === 'read' || msg.readStatus ? (
                           <span className="inline-flex items-center gap-0.5 text-vybeCyan font-semibold" title="Read">
                             <CheckCheck className="w-3 h-3" />
@@ -3028,7 +3009,7 @@ export function InboxView({
             initials: getInitials(user.name),
             avatarUrl: user.avatarUrl,
           }}
-          initialCreators={INITIAL_STATUS_CREATORS}
+          initialCreators={[]}
           onSendReply={(creator, text) => {
             if (creator.threadId) {
               onSendDirectMessage(creator.threadId, text, 'text');
@@ -3103,18 +3084,43 @@ export function InboxView({
         {/* Conversations List (Matches Screenshot Rows) */}
         <div className="px-4 mt-1 space-y-1">
           {visibleThreads.length === 0 ? (
-            <div className="py-10 text-center text-xs text-zinc-500">
-              No conversations found.
+            <div className="py-12 px-4 flex flex-col items-center justify-center text-center">
+              <div className="w-12 h-12 rounded-full bg-card border border-white/10 flex items-center justify-center text-vybeCyan mb-3">
+                <MessageCircle className="w-5 h-5" />
+              </div>
+              <div className="text-sm font-bold text-white">
+                {q || threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
+              </div>
+              <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
+                {q || threadFilter !== 'all'
+                  ? 'Try another search term or switch back to All chats.'
+                  : 'Start a conversation or discover creators to connect with on Vybe Connect.'}
+              </p>
+              {!q && threadFilter === 'all' && (
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onOpenMatch}
+                    className="px-4 py-2 rounded-xl vybe-gradient-bg text-white text-xs font-bold shadow cursor-pointer hover:opacity-95 transition"
+                  >
+                    Start a chat
+                  </button>
+                  {onNavigateSection && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateSection('discover')}
+                      className="px-4 py-2 rounded-xl bg-card border border-white/12 text-zinc-100 text-xs font-bold cursor-pointer hover:bg-white/10 transition"
+                    >
+                      Discover users
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             visibleThreads.map((thread) => {
               const peerPresence = resolveThreadPresence(thread);
-              const rowUnread =
-                typeof thread.unreadCount === 'number'
-                  ? thread.unreadCount
-                  : thread.unread
-                  ? 1
-                  : 0;
+              const rowUnread = computeThreadUnreadCount(thread);
               return (
               <div
                 key={thread.id}

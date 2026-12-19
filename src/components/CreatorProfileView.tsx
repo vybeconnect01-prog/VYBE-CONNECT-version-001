@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { CreatorProfileData, VybePost } from '../types/vybe';
@@ -550,23 +551,15 @@ export function CreatorProfileView({
                       className="relative aspect-[3/4] rounded-xl overflow-hidden border border-white/10 hover:border-vybeCyan/60 p-2.5 flex flex-col justify-between text-left cursor-pointer group transition select-none"
                       style={{ background: theme.gradient }}
                     >
-                      {post.mediaUrl &&
-                        (post.mediaType === 'video' ? (
-                          <video
-                            src={post.mediaUrl}
-                            poster={post.posterUrl}
-                            muted
-                            playsInline
-                            preload="metadata"
-                            className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
-                          />
-                        ) : (
-                          <img
-                            src={post.mediaUrl}
-                            alt={post.visualTag}
-                            className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
-                          />
-                        ))}
+                      <ResilientPostMedia
+                        mediaUrl={post.mediaUrl}
+                        posterUrl={post.posterUrl}
+                        mediaType={post.mediaType}
+                        storagePath={post.storagePath}
+                        videoStatus={post.videoStatus}
+                        alt={post.visualTag}
+                        className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
+                      />
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/25" />
 
                       <div className="relative z-10 flex items-start justify-between gap-1 w-full">

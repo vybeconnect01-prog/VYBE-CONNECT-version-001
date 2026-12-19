@@ -1605,6 +1605,29 @@ export function AdminDashboardView({
   } | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [storageCleanupBusy, setStorageCleanupBusy] = useState(false);
+  const [storageAuditBusy, setStorageAuditBusy] = useState(false);
+  const [storageRepairBusy, setStorageRepairBusy] = useState(false);
+  const [storageAudit, setStorageAudit] = useState<{
+    generatedAt: string;
+    mode: 'read_only';
+    deletionsPerformed: 0;
+    summary: {
+      totalPostsChecked: number;
+      totalAssetsChecked: number;
+      totalBlobsStored: number;
+      totalDiskFiles: number;
+      workingCount: number;
+      recoverableCount: number;
+      missingCount: number;
+      orphanedCount: number;
+      duplicateGroupsCount: number;
+      duplicateRecordsCount: number;
+    };
+    missing: Array<{ source: string; id: string; mediaUrl?: string; reason: string }>;
+    recoverable: Array<{ source: string; id: string; mediaUrl?: string; reason: string; recoverableVia?: string }>;
+    orphaned: Array<{ source: string; id: string; storagePath?: string; sizeBytes?: number; reason: string }>;
+    duplicates: Array<{ key: string; ownerUid: string; sha256: string; count: number; assetIds: string[] }>;
+  } | null>(null);
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [discoveryAnalytics, setDiscoveryAnalytics] = useState<AdminDiscoveryAnalytics | null>(null);
   const [discoveryAnalyticsLoading, setDiscoveryAnalyticsLoading] = useState(false);
@@ -5644,6 +5667,79 @@ export function AdminDashboardView({
                 </button>
                 <button
                   type="button"
+                  disabled={storageAuditBusy || !getAuthToken}
+                  onClick={async () => {
+                    if (!getAuthToken) return;
+                    setStorageAuditBusy(true);
+                    setStorageNotice(null);
+                    try {
+                      const token = await getAuthToken();
+                      if (!token) return;
+                      const res = await fetch('/api/admin/storage/audit', {
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      const d = (await res.json()) as {
+                        audit?: typeof storageAudit;
+                        error?: string;
+                      };
+                      if (res.ok && d.audit) {
+                        setStorageAudit(d.audit);
+                        setStorageNotice(
+                          `Read-only integrity audit complete (0 deletions): ${d.audit.summary.workingCount} working, ${d.audit.summary.recoverableCount} recoverable, ${d.audit.summary.missingCount} missing, ${d.audit.summary.orphanedCount} orphaned, ${d.audit.summary.duplicateRecordsCount} duplicate(s).`
+                        );
+                      } else {
+                        setStorageNotice(d.error || 'Integrity audit failed.');
+                      }
+                    } finally {
+                      setStorageAuditBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-xs font-bold text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${storageAuditBusy ? 'animate-spin' : ''}`} />
+                  <span>{storageAuditBusy ? 'Auditing...' : 'Run Integrity Audit'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={storageRepairBusy || !getAuthToken}
+                  onClick={async () => {
+                    if (!getAuthToken) return;
+                    setStorageRepairBusy(true);
+                    setStorageNotice(null);
+                    try {
+                      const token = await getAuthToken();
+                      if (!token) return;
+                      const res = await fetch('/api/admin/storage/repair', {
+                        method: 'POST',
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      const d = (await res.json()) as {
+                        restoredFromMirror?: number;
+                        relinkedPosts?: number;
+                        markedUnavailablePosts?: number;
+                        audit?: typeof storageAudit;
+                        summary?: typeof storageSummary;
+                        error?: string;
+                      };
+                      if (res.ok) {
+                        if (d.audit) setStorageAudit(d.audit);
+                        if (d.summary) setStorageSummary(d.summary);
+                        setStorageNotice(
+                          `Non-destructive repair complete (0 deletions): restored ${d.restoredFromMirror ?? 0} file(s), relinked ${d.relinkedPosts ?? 0} post(s), flagged ${d.markedUnavailablePosts ?? 0} unavailable.`
+                        );
+                      } else {
+                        setStorageNotice(d.error || 'Repair failed.');
+                      }
+                    } finally {
+                      setStorageRepairBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-bold text-emerald-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <span>{storageRepairBusy ? 'Repairing...' : 'Repair Recoverable'}</span>
+                </button>
+                <button
+                  type="button"
                   disabled={storageCleanupBusy || !getAuthToken}
                   onClick={async () => {
                     if (!getAuthToken) return;
@@ -5686,6 +5782,60 @@ export function AdminDashboardView({
             {storageNotice && (
               <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-xl px-4 py-2.5 text-xs text-emerald-200 font-semibold">
                 {storageNotice}
+              </div>
+            )}
+
+            {storageAudit && (
+              <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display font-bold text-sm text-white">
+                      Media Integrity Audit Report (Read-Only · 0 Deletions)
+                    </h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Checked {storageAudit.summary.totalPostsChecked} post(s), {storageAudit.summary.totalAssetsChecked} media asset(s), {storageAudit.summary.totalBlobsStored} mirror blob(s), and {storageAudit.summary.totalDiskFiles} disk file(s).
+                    </p>
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-500">
+                    {new Date(storageAudit.generatedAt).toLocaleString()}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  {[
+                    { label: 'Working', val: storageAudit.summary.workingCount, cls: 'text-emerald-300' },
+                    { label: 'Recoverable', val: storageAudit.summary.recoverableCount, cls: 'text-vybeCyan' },
+                    { label: 'Missing', val: storageAudit.summary.missingCount, cls: 'text-rose-300' },
+                    { label: 'Orphaned', val: storageAudit.summary.orphanedCount, cls: 'text-amber-300' },
+                    { label: 'Duplicates', val: storageAudit.summary.duplicateRecordsCount, cls: 'text-zinc-200' },
+                  ].map((item) => (
+                    <div key={item.label} className="bg-white/5 border border-white/10 rounded-xl p-3">
+                      <div className="text-[10px] text-zinc-400">{item.label}</div>
+                      <div className={`font-display font-extrabold text-base font-mono tabular-nums ${item.cls}`}>
+                        {item.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {(storageAudit.missing.length > 0 || storageAudit.recoverable.length > 0) && (
+                  <div className="divide-y divide-white/8 max-h-56 overflow-y-auto no-scrollbar text-xs">
+                    {storageAudit.recoverable.map((r) => (
+                      <div key={`rec-${r.source}-${r.id}`} className="py-2 flex flex-wrap justify-between gap-2">
+                        <span className="text-vybeCyan font-mono">
+                          [RECOVERABLE] {r.source}:{r.id}
+                        </span>
+                        <span className="text-zinc-300">{r.reason}</span>
+                      </div>
+                    ))}
+                    {storageAudit.missing.map((m) => (
+                      <div key={`mis-${m.source}-${m.id}`} className="py-2 flex flex-wrap justify-between gap-2">
+                        <span className="text-rose-300 font-mono">
+                          [MISSING] {m.source}:{m.id}
+                        </span>
+                        <span className="text-zinc-300">{m.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

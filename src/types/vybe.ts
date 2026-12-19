@@ -673,12 +673,15 @@ export interface DirectMessageItem {
   clientRequestId?: string;
   uploadStatus?: 'uploading' | 'sent' | 'failed';
   uploadProgress?: number;
+  errorMessage?: string;
   e2eeEncrypted?: boolean;
   e2eeVersion?: string;
   e2eeSenderPubJwk?: string;
   e2eeIv?: string;
   e2eeMac?: string;
+  e2eeCipherText?: string;
   e2eeDecryptFailed?: boolean;
+  e2eeErrorReason?: 'missing_peer_key' | 'key_mismatch' | 'corrupted';
 }
 
 export interface DirectMessageThread {
@@ -699,6 +702,8 @@ export interface DirectMessageThread {
   lastActivityMs?: number;
   unread: boolean;
   unreadCount?: number;
+  muted?: boolean;
+  archived?: boolean;
   isRequest?: boolean;
   e2eeActive?: boolean;
   e2eeSafetyNumber?: string;

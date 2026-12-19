@@ -7581,6 +7581,792 @@ export function readMediaBlobMirror(
   }
 }
 
+export interface MediaIntegrityItem {
+  source: 'social_post' | 'direct_message' | 'user_avatar' | 'user_cover' | 'media_asset' | 'disk_file';
+  id: string;
+  field?: string;
+  ownerUid?: string;
+  mediaType?: string;
+  mediaUrl?: string;
+  storagePath?: string;
+  reason: string;
+  recoverableVia?: 'media_blobs' | 'media_asset_relink' | 'firebase_storage_path' | 'none';
+  sizeBytes?: number;
+}
+
+export interface MediaIntegrityAuditReport {
+  generatedAt: string;
+  mode: 'read_only';
+  deletionsPerformed: 0;
+  summary: {
+    totalPostsChecked: number;
+    totalAssetsChecked: number;
+    totalBlobsStored: number;
+    totalDiskFiles: number;
+    workingCount: number;
+    recoverableCount: number;
+    missingCount: number;
+    orphanedCount: number;
+    duplicateGroupsCount: number;
+    duplicateRecordsCount: number;
+  };
+  working: MediaIntegrityItem[];
+  recoverable: MediaIntegrityItem[];
+  missing: MediaIntegrityItem[];
+  orphaned: MediaIntegrityItem[];
+  duplicates: Array<{
+    key: string;
+    ownerUid: string;
+    sha256: string;
+    visibility: string;
+    count: number;
+    assetIds: string[];
+    playbackUrls: string[];
+  }>;
+}
+
+function listDiskFilesRecursive(baseDir: string | undefined, prefix: string): Array<{ relPath: string; fullPath: string; sizeBytes: number }> {
+  const out: Array<{ relPath: string; fullPath: string; sizeBytes: number }> = [];
+  if (!baseDir || !fs.existsSync(baseDir)) return out;
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === '.tmp') continue;
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          out.push({ relPath: `${prefix}/${rel}`, fullPath: full, sizeBytes: st.size });
+        } catch {
+          // ignore unreadable entry
+        }
+      }
+    }
+  };
+  walk(baseDir, '');
+  return out;
+}
+
+function checkLocalStorageBacking(
+  rawUrl: string | undefined,
+  storagePathHint: string | undefined,
+  dirs: { uploadsDir?: string; privateUploadsDir?: string },
+  blobKeySet: Set<string>
+): {
+  kind: 'none' | 'cloud' | 'data' | 'blob_ephemeral' | 'local_public' | 'local_private' | 'other_external';
+  state: 'working' | 'recoverable' | 'missing';
+  reason: string;
+  recoverableVia?: 'media_blobs' | 'firebase_storage_path' | 'none';
+  resolvedStorageKey?: string;
+} {
+  const url = (rawUrl || '').trim();
+  const sPath = (storagePathHint || '').trim().replace(/^\/+/, '');
+  if (!url) {
+    if (sPath.startsWith('vybe-uploads/') || sPath.startsWith('vybe-chat/')) {
+      return {
+        kind: 'cloud',
+        state: 'recoverable',
+        reason: 'URL missing but Firebase storagePath exists for refresh',
+        recoverableVia: 'firebase_storage_path',
+        resolvedStorageKey: sPath,
+      };
+    }
+    return { kind: 'none', state: 'working', reason: 'Text-only / no media reference' };
+  }
+  if (url.startsWith('blob:')) {
+    if (sPath.startsWith('vybe-uploads/') || sPath.startsWith('vybe-chat/')) {
+      return {
+        kind: 'blob_ephemeral',
+        state: 'recoverable',
+        reason: 'Ephemeral blob: URL saved alongside Firebase storagePath',
+        recoverableVia: 'firebase_storage_path',
+        resolvedStorageKey: sPath,
+      };
+    }
+    return {
+      kind: 'blob_ephemeral',
+      state: 'missing',
+      reason: 'Expired browser-local blob: URL cannot load on other sessions/devices',
+      recoverableVia: 'none',
+    };
+  }
+  if (url.startsWith('data:')) {
+    return { kind: 'data', state: 'working', reason: 'Embedded data URL' };
+  }
+  if (url.startsWith('/uploads/')) {
+    const cleanRel = decodeURIComponent(url.slice('/uploads/'.length).split('?')[0]).replace(/^\/+/, '');
+    const key = `uploads/${cleanRel}`;
+    const full = dirs.uploadsDir ? path.resolve(dirs.uploadsDir, cleanRel) : '';
+    const diskOk =
+      Boolean(dirs.uploadsDir) &&
+      full.startsWith(path.resolve(dirs.uploadsDir!) + path.sep) &&
+      fs.existsSync(full) &&
+      (() => {
+        try {
+          return fs.statSync(full).isFile() && fs.statSync(full).size > 0;
+        } catch {
+          return false;
+        }
+      })();
+    if (diskOk) {
+      return { kind: 'local_public', state: 'working', reason: 'File present on server disk', resolvedStorageKey: key };
+    }
+    if (blobKeySet.has(key)) {
+      return {
+        kind: 'local_public',
+        state: 'recoverable',
+        reason: 'Missing on disk but present in SQLite media_blobs durability mirror',
+        recoverableVia: 'media_blobs',
+        resolvedStorageKey: key,
+      };
+    }
+    if (sPath.startsWith('vybe-uploads/')) {
+      return {
+        kind: 'local_public',
+        state: 'recoverable',
+        reason: 'Missing locally, Firebase storagePath available',
+        recoverableVia: 'firebase_storage_path',
+        resolvedStorageKey: sPath,
+      };
+    }
+    return {
+      kind: 'local_public',
+      state: 'missing',
+      reason: 'Missing from both disk (.vybe-data/uploads) and media_blobs mirror',
+      recoverableVia: 'none',
+      resolvedStorageKey: key,
+    };
+  }
+  if (url.startsWith('/api/media/private/')) {
+    const fileId = url.slice('/api/media/private/'.length).split('?')[0].replace(/[^a-zA-Z0-9_-]/g, '');
+    const privRow = fileId
+      ? (getSqlDb().prepare('SELECT storage_filename FROM private_media_files WHERE file_id = ? LIMIT 1').get(fileId) as SqlRow | undefined)
+      : undefined;
+    if (!privRow) {
+      return {
+        kind: 'local_private',
+        state: 'missing',
+        reason: 'Private media registry entry missing',
+        recoverableVia: 'none',
+      };
+    }
+    const fname = path.basename(asStr(privRow.storage_filename));
+    const key = `private-uploads/${fname}`;
+    const full = dirs.privateUploadsDir ? path.resolve(dirs.privateUploadsDir, fname) : '';
+    const diskOk =
+      Boolean(dirs.privateUploadsDir) &&
+      full.startsWith(path.resolve(dirs.privateUploadsDir!) + path.sep) &&
+      fs.existsSync(full) &&
+      (() => {
+        try {
+          return fs.statSync(full).isFile() && fs.statSync(full).size > 0;
+        } catch {
+          return false;
+        }
+      })();
+    if (diskOk) {
+      return { kind: 'local_private', state: 'working', reason: 'Encrypted private file present on disk', resolvedStorageKey: key };
+    }
+    if (blobKeySet.has(key)) {
+      return {
+        kind: 'local_private',
+        state: 'recoverable',
+        reason: 'Encrypted file missing on disk but present in media_blobs mirror',
+        recoverableVia: 'media_blobs',
+        resolvedStorageKey: key,
+      };
+    }
+    return {
+      kind: 'local_private',
+      state: 'missing',
+      reason: 'Encrypted private file missing from disk and media_blobs mirror',
+      recoverableVia: 'none',
+      resolvedStorageKey: key,
+    };
+  }
+  if (url.startsWith('https://')) {
+    const isFirebaseUrl =
+      url.includes('firebasestorage.googleapis.com') ||
+      url.includes('storage.googleapis.com');
+    return {
+      kind: isFirebaseUrl ? 'cloud' : 'other_external',
+      state: 'working',
+      reason: isFirebaseUrl
+        ? 'Firebase Cloud Storage HTTPS URL (client verifies token on playback)'
+        : 'External HTTPS media URL',
+      resolvedStorageKey: sPath || undefined,
+    };
+  }
+  return {
+    kind: 'other_external',
+    state: 'missing',
+    reason: 'Invalid or non-persistent URL scheme',
+    recoverableVia: sPath.startsWith('vybe-uploads/') ? 'firebase_storage_path' : 'none',
+  };
+}
+
+/**
+ * Strictly READ-ONLY comprehensive media integrity audit.
+ * NEVER deletes or mutates any post, database row, or file.
+ */
+export function auditMediaIntegrity(dirs: {
+  uploadsDir?: string;
+  privateUploadsDir?: string;
+}): MediaIntegrityAuditReport {
+  const db = getSqlDb();
+  const blobRows = db.prepare('SELECT storage_path, size_bytes FROM media_blobs').all() as SqlRow[];
+  const blobKeySet = new Set(blobRows.map((b) => asStr(b.storage_path)));
+
+  const assetRows = db.prepare('SELECT * FROM media_assets').all() as SqlRow[];
+  const assetById = new Map<string, SqlRow>();
+  const assetByUrl = new Map<string, SqlRow>();
+  for (const r of assetRows) {
+    assetById.set(asStr(r.id), r);
+    const cleanUrl = asStr(r.playback_url).split('?')[0];
+    if (cleanUrl) assetByUrl.set(cleanUrl, r);
+  }
+
+  const working: MediaIntegrityItem[] = [];
+  const recoverable: MediaIntegrityItem[] = [];
+  const missing: MediaIntegrityItem[] = [];
+  const orphaned: MediaIntegrityItem[] = [];
+
+  const referencedStorageKeys = new Set<string>();
+  const referencedUrls = collectReferencedMediaUrls(db);
+
+  // 1) Audit every social post
+  const postRows = db.prepare('SELECT * FROM social_posts').all() as SqlRow[];
+  for (const p of postRows) {
+    const id = asStr(p.id);
+    const ownerUid = asStr(p.author_uid);
+    const mediaUrl = asOptStr(p.media_url);
+    const mediaId = asOptStr(p.media_id);
+    const storagePath = asOptStr(p.storage_path);
+    const mediaType = asOptStr(p.media_type);
+    const linkedAsset = (mediaId ? assetById.get(mediaId) : undefined) || (mediaUrl ? assetByUrl.get(mediaUrl.split('?')[0]) : undefined);
+
+    if (storagePath) referencedStorageKeys.add(storagePath.replace(/^\/+/, ''));
+    if (linkedAsset) {
+      const lsp = asOptStr(linkedAsset.storage_path);
+      if (lsp) referencedStorageKeys.add(lsp.replace(/^\/+/, ''));
+      const ltp = asOptStr(linkedAsset.thumbnail_path);
+      if (ltp) referencedStorageKeys.add(ltp.replace(/^\/+/, ''));
+    }
+
+    if (!mediaUrl && !mediaType && !linkedAsset && !storagePath) {
+      continue;
+    }
+
+    const check = checkLocalStorageBacking(mediaUrl, storagePath || asOptStr(linkedAsset?.storage_path), dirs, blobKeySet);
+    if (check.resolvedStorageKey) referencedStorageKeys.add(check.resolvedStorageKey);
+
+    if (check.state === 'working') {
+      working.push({
+        source: 'social_post',
+        id,
+        field: 'media_url',
+        ownerUid,
+        mediaType,
+        mediaUrl,
+        storagePath: storagePath || asOptStr(linkedAsset?.storage_path),
+        reason: check.reason,
+      });
+    } else if (check.state === 'recoverable') {
+      recoverable.push({
+        source: 'social_post',
+        id,
+        field: 'media_url',
+        ownerUid,
+        mediaType,
+        mediaUrl,
+        storagePath: storagePath || asOptStr(linkedAsset?.storage_path),
+        reason: check.reason,
+        recoverableVia: check.recoverableVia,
+      });
+    } else {
+      // Before classifying as genuinely missing, check if linked media_asset has a healthy alternate URL
+      const altUrl = linkedAsset ? asOptStr(linkedAsset.playback_url) : undefined;
+      if (altUrl && altUrl !== mediaUrl) {
+        const altCheck = checkLocalStorageBacking(altUrl, asOptStr(linkedAsset?.storage_path), dirs, blobKeySet);
+        if (altCheck.state === 'working' || altCheck.state === 'recoverable') {
+          recoverable.push({
+            source: 'social_post',
+            id,
+            field: 'media_url',
+            ownerUid,
+            mediaType,
+            mediaUrl,
+            storagePath: asOptStr(linkedAsset?.storage_path),
+            reason: `Post URL is broken (${check.reason}), but linked media_asset (${asStr(linkedAsset?.id)}) exists`,
+            recoverableVia: 'media_asset_relink',
+          });
+          continue;
+        }
+      }
+      missing.push({
+        source: 'social_post',
+        id,
+        field: 'media_url',
+        ownerUid,
+        mediaType,
+        mediaUrl,
+        storagePath: storagePath || asOptStr(linkedAsset?.storage_path),
+        reason: check.reason,
+        recoverableVia: 'none',
+      });
+    }
+
+    // Check posterUrl if it points to local storage
+    const posterUrl = asOptStr(p.poster_url);
+    if (posterUrl && (posterUrl.startsWith('/uploads/') || posterUrl.startsWith('/api/media/private/') || posterUrl.startsWith('blob:'))) {
+      const pCheck = checkLocalStorageBacking(posterUrl, undefined, dirs, blobKeySet);
+      if (pCheck.resolvedStorageKey) referencedStorageKeys.add(pCheck.resolvedStorageKey);
+      if (pCheck.state === 'recoverable') {
+        recoverable.push({
+          source: 'social_post',
+          id,
+          field: 'poster_url',
+          ownerUid,
+          mediaType: 'image',
+          mediaUrl: posterUrl,
+          reason: pCheck.reason,
+          recoverableVia: pCheck.recoverableVia,
+        });
+      } else if (pCheck.state === 'missing') {
+        missing.push({
+          source: 'social_post',
+          id,
+          field: 'poster_url',
+          ownerUid,
+          mediaType: 'image',
+          mediaUrl: posterUrl,
+          reason: pCheck.reason,
+          recoverableVia: 'none',
+        });
+      }
+    }
+  }
+
+  // 2) Audit direct messages with media
+  const dmRows = db.prepare("SELECT id, sender_uid, media_url, media_type FROM direct_messages WHERE media_url IS NOT NULL AND media_url != ''").all() as SqlRow[];
+  for (const m of dmRows) {
+    const mediaUrl = asOptStr(m.media_url);
+    const check = checkLocalStorageBacking(mediaUrl, undefined, dirs, blobKeySet);
+    if (check.resolvedStorageKey) referencedStorageKeys.add(check.resolvedStorageKey);
+    const item: MediaIntegrityItem = {
+      source: 'direct_message',
+      id: asStr(m.id),
+      field: 'media_url',
+      ownerUid: asStr(m.sender_uid),
+      mediaType: asOptStr(m.media_type),
+      mediaUrl,
+      storagePath: check.resolvedStorageKey,
+      reason: check.reason,
+      recoverableVia: check.recoverableVia,
+    };
+    if (check.state === 'working') working.push(item);
+    else if (check.state === 'recoverable') recoverable.push(item);
+    else missing.push(item);
+  }
+
+  // 3) Audit user avatars & covers
+  const acctRows = db.prepare('SELECT uid, avatar_url, cover_url FROM user_accounts').all() as SqlRow[];
+  for (const a of acctRows) {
+    for (const field of ['avatar_url', 'cover_url'] as const) {
+      const url = asOptStr(a[field]);
+      if (!url) continue;
+      const check = checkLocalStorageBacking(url, undefined, dirs, blobKeySet);
+      if (check.resolvedStorageKey) referencedStorageKeys.add(check.resolvedStorageKey);
+      if (check.state === 'recoverable') {
+        recoverable.push({
+          source: field === 'avatar_url' ? 'user_avatar' : 'user_cover',
+          id: asStr(a.uid),
+          field,
+          ownerUid: asStr(a.uid),
+          mediaType: 'image',
+          mediaUrl: url,
+          reason: check.reason,
+          recoverableVia: check.recoverableVia,
+        });
+      } else if (check.state === 'missing') {
+        missing.push({
+          source: field === 'avatar_url' ? 'user_avatar' : 'user_cover',
+          id: asStr(a.uid),
+          field,
+          ownerUid: asStr(a.uid),
+          mediaType: 'image',
+          mediaUrl: url,
+          reason: check.reason,
+          recoverableVia: 'none',
+        });
+      }
+    }
+  }
+
+  // 4) Find orphaned media_assets and duplicate records
+  const hashGroups = new Map<string, { ownerUid: string; sha256: string; visibility: string; assetIds: string[]; playbackUrls: string[] }>();
+  for (const r of assetRows) {
+    const id = asStr(r.id);
+    const playbackUrl = asStr(r.playback_url).split('?')[0];
+    const storagePath = asStr(r.storage_path).replace(/^\/+/, '');
+    const ownerUid = asStr(r.owner_uid);
+    const sha256 = asStr(r.sha256);
+    const visibility = asStr(r.visibility, 'public');
+
+    if (sha256 && sha256.length >= 12) {
+      const gk = `${ownerUid}|${visibility}|${sha256}`;
+      const existing = hashGroups.get(gk) || { ownerUid, sha256, visibility, assetIds: [], playbackUrls: [] };
+      existing.assetIds.push(id);
+      existing.playbackUrls.push(playbackUrl);
+      hashGroups.set(gk, existing);
+    }
+
+    if (playbackUrl && !referencedUrls.has(playbackUrl) && !referencedStorageKeys.has(storagePath)) {
+      orphaned.push({
+        source: 'media_asset',
+        id,
+        ownerUid,
+        mediaType: asStr(r.kind),
+        mediaUrl: playbackUrl,
+        storagePath,
+        sizeBytes: asNum(r.size_bytes, 0),
+        reason: 'media_assets record is not referenced by any post, message, profile, or sound',
+      });
+    }
+  }
+
+  const duplicates = Array.from(hashGroups.entries())
+    .filter(([, g]) => g.assetIds.length > 1)
+    .map(([key, g]) => ({ key, ...g, count: g.assetIds.length }));
+
+  // 5) Find orphaned physical files on disk
+  const publicFiles = listDiskFilesRecursive(dirs.uploadsDir, 'uploads');
+  const privateFiles = listDiskFilesRecursive(dirs.privateUploadsDir, 'private-uploads');
+  const allDiskFiles = [...publicFiles, ...privateFiles];
+  const knownAssetPaths = new Set(assetRows.map((r) => asStr(r.storage_path).replace(/^\/+/, '')));
+  for (const r of assetRows) {
+    const tp = asOptStr(r.thumbnail_path);
+    if (tp) knownAssetPaths.add(tp.replace(/^\/+/, ''));
+    const op = asOptStr(r.original_storage_path);
+    if (op) knownAssetPaths.add(op.replace(/^\/+/, ''));
+  }
+
+  for (const df of allDiskFiles) {
+    if (!referencedStorageKeys.has(df.relPath) && !knownAssetPaths.has(df.relPath)) {
+      orphaned.push({
+        source: 'disk_file',
+        id: df.relPath,
+        storagePath: df.relPath,
+        sizeBytes: df.sizeBytes,
+        reason: 'File exists on disk without any matching media_assets or content reference',
+      });
+    }
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    mode: 'read_only',
+    deletionsPerformed: 0,
+    summary: {
+      totalPostsChecked: postRows.length,
+      totalAssetsChecked: assetRows.length,
+      totalBlobsStored: blobRows.length,
+      totalDiskFiles: allDiskFiles.length,
+      workingCount: working.length,
+      recoverableCount: recoverable.length,
+      missingCount: missing.length,
+      orphanedCount: orphaned.length,
+      duplicateGroupsCount: duplicates.length,
+      duplicateRecordsCount: duplicates.reduce((acc, d) => acc + (d.count - 1), 0),
+    },
+    working,
+    recoverable,
+    missing,
+    orphaned,
+    duplicates,
+  };
+}
+
+/**
+ * Strictly NON-DESTRUCTIVE recovery pass.
+ * - Restores missing disk files from SQLite media_blobs mirror.
+ * - Relinks social_posts with stale/broken URLs when a healthy linked media_asset exists.
+ * - Marks genuinely missing local media posts as video_status = 'failed' so they do not display as playable videos.
+ * - NEVER deletes any post, media asset, blob, or disk file.
+ */
+export function repairRecoverableMedia(dirs: {
+  uploadsDir: string;
+  privateUploadsDir: string;
+}): {
+  restoredFromMirror: number;
+  relinkedPosts: number;
+  markedUnavailablePosts: number;
+  deletionsPerformed: 0;
+  auditAfter: MediaIntegrityAuditReport['summary'];
+} {
+  const db = getSqlDb();
+  let restoredFromMirror = 0;
+  let relinkedPosts = 0;
+  let markedUnavailablePosts = 0;
+
+  // 1) Restore missing disk files from media_blobs
+  const blobs = db.prepare('SELECT storage_path, data FROM media_blobs').all() as SqlRow[];
+  for (const b of blobs) {
+    const key = asStr(b.storage_path).replace(/^\/+/, '');
+    const raw = b.data;
+    const data = Buffer.isBuffer(raw)
+      ? raw
+      : raw instanceof Uint8Array
+        ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+        : null;
+    if (!key || !data || data.length === 0) continue;
+
+    let targetPath: string | null = null;
+    let isPriv = false;
+    if (key.startsWith('uploads/')) {
+      const rel = key.slice('uploads/'.length);
+      if (!rel.includes('..')) {
+        const candidate = path.resolve(dirs.uploadsDir, rel);
+        if (candidate.startsWith(path.resolve(dirs.uploadsDir) + path.sep)) targetPath = candidate;
+      }
+    } else if (key.startsWith('private-uploads/')) {
+      const fname = path.basename(key);
+      const candidate = path.resolve(dirs.privateUploadsDir, fname);
+      if (candidate.startsWith(path.resolve(dirs.privateUploadsDir) + path.sep)) {
+        targetPath = candidate;
+        isPriv = true;
+      }
+    }
+    if (!targetPath) continue;
+    const needsRestore =
+      !fs.existsSync(targetPath) ||
+      (() => {
+        try {
+          return fs.statSync(targetPath!).size === 0;
+        } catch {
+          return true;
+        }
+      })();
+    if (needsRestore) {
+      try {
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true, ...(isPriv ? { mode: 0o700 } : {}) });
+        fs.writeFileSync(targetPath, data, isPriv ? { mode: 0o600 } : undefined);
+        restoredFromMirror += 1;
+      } catch {
+        // non-fatal; keep going
+      }
+    }
+  }
+
+  // 2) Relink broken social_posts references or mark genuinely missing local videos unavailable
+  const blobKeySet = new Set(
+    (db.prepare('SELECT storage_path FROM media_blobs').all() as SqlRow[]).map((b) => asStr(b.storage_path))
+  );
+  const assetRows = db.prepare('SELECT * FROM media_assets').all() as SqlRow[];
+  const assetById = new Map(assetRows.map((r) => [asStr(r.id), r]));
+  const postRows = db.prepare('SELECT * FROM social_posts').all() as SqlRow[];
+
+  runInSqlTransaction(() => {
+    for (const p of postRows) {
+      const id = asStr(p.id);
+      const mediaUrl = asOptStr(p.media_url);
+      const mediaId = asOptStr(p.media_id);
+      const storagePath = asOptStr(p.storage_path);
+      const mediaType = asOptStr(p.media_type);
+      if (!mediaUrl && !mediaType && !mediaId) continue;
+
+      const check = checkLocalStorageBacking(mediaUrl, storagePath, dirs, blobKeySet);
+      if (check.state === 'working') {
+        if (asStr(p.video_status) === 'failed' && mediaType === 'video') {
+          db.prepare("UPDATE social_posts SET video_status = 'ready' WHERE id = ?").run(id);
+        }
+        continue;
+      }
+
+      // Attempt relink via linked media_asset
+      const linked = mediaId ? assetById.get(mediaId) : undefined;
+      if (linked) {
+        const candidateUrl = asOptStr(linked.playback_url);
+        const candidateCheck = checkLocalStorageBacking(candidateUrl, asOptStr(linked.storage_path), dirs, blobKeySet);
+        if (candidateUrl && candidateCheck.state === 'working') {
+          db.prepare(
+            `UPDATE social_posts
+             SET media_url = ?, storage_path = COALESCE(?, storage_path), poster_url = COALESCE(?, poster_url), video_status = 'ready'
+             WHERE id = ?`
+          ).run(candidateUrl, asOptStr(linked.storage_path) ?? null, asOptStr(linked.thumbnail_url) ?? null, id);
+          relinkedPosts += 1;
+          continue;
+        }
+      }
+
+      // Mark genuinely missing local/blob video as failed (do NOT delete the post!)
+      if (check.state === 'missing' && asStr(p.video_status) !== 'failed') {
+        db.prepare("UPDATE social_posts SET video_status = 'failed' WHERE id = ?").run(id);
+        markedUnavailablePosts += 1;
+      }
+    }
+  });
+
+  if (restoredFromMirror > 0 || relinkedPosts > 0 || markedUnavailablePosts > 0) {
+    recordMediaStorageEvent({
+      eventType: 'repair_recovered',
+      category: 'maintenance',
+      provider: 'system',
+      errorMessage: `Restored ${restoredFromMirror}, relinked ${relinkedPosts}, flagged ${markedUnavailablePosts} unavailable`,
+    });
+  }
+
+  return {
+    restoredFromMirror,
+    relinkedPosts,
+    markedUnavailablePosts,
+    deletionsPerformed: 0,
+    auditAfter: auditMediaIntegrity(dirs).summary,
+  };
+}
+
+export function recoverMediaReference(
+  input: { postId?: string; mediaUrl?: string; mediaId?: string; storagePath?: string },
+  dirs: { uploadsDir: string; privateUploadsDir: string }
+): {
+  recovered: boolean;
+  mediaUrl?: string;
+  posterUrl?: string;
+  storagePath?: string;
+  videoStatus: 'ready' | 'failed';
+} {
+  const db = getSqlDb();
+  let targetPost: SqlRow | undefined;
+  if (input.postId) {
+    targetPost = db
+      .prepare('SELECT * FROM social_posts WHERE id = ? AND is_private = 0 LIMIT 1')
+      .get(input.postId.trim().slice(0, 80)) as SqlRow | undefined;
+  }
+  const effectiveMediaId = asOptStr(targetPost?.media_id) || input.mediaId?.trim();
+  const effectiveUrl = asOptStr(targetPost?.media_url) || input.mediaUrl?.trim();
+  const effectiveStoragePath = asOptStr(targetPost?.storage_path) || input.storagePath?.trim();
+
+  let asset: ServerMediaAssetRecord | null = null;
+  if (effectiveMediaId) asset = getMediaAssetById(effectiveMediaId);
+  if (!asset && effectiveUrl) asset = getMediaAssetByPlaybackUrl(effectiveUrl.split('?')[0]);
+  if (!asset && effectiveStoragePath) {
+    const r = db
+      .prepare("SELECT * FROM media_assets WHERE storage_path = ? AND visibility = 'public' ORDER BY updated_at DESC LIMIT 1")
+      .get(effectiveStoragePath.replace(/^\/+/, '')) as SqlRow | undefined;
+    if (r) asset = rowToMediaAsset(r);
+  }
+
+  const candidateUrl = asset?.playbackUrl || effectiveUrl;
+  if (candidateUrl && candidateUrl.startsWith('/uploads/')) {
+    const rel = decodeURIComponent(candidateUrl.slice('/uploads/'.length).split('?')[0]).replace(/^\/+/, '');
+    if (!rel.includes('..')) {
+      const full = path.resolve(dirs.uploadsDir, rel);
+      const inside = full.startsWith(path.resolve(dirs.uploadsDir) + path.sep);
+      if (inside) {
+        if (!fs.existsSync(full)) {
+          const mirror = readMediaBlobMirror(`uploads/${rel}`);
+          if (mirror && mirror.data.length > 0) {
+            try {
+              fs.mkdirSync(path.dirname(full), { recursive: true });
+              fs.writeFileSync(full, mirror.data);
+            } catch {
+              // ignore write error
+            }
+          }
+        }
+        if (fs.existsSync(full) && fs.statSync(full).size > 0) {
+          if (targetPost) {
+            db.prepare(
+              "UPDATE social_posts SET media_url = ?, video_status = 'ready' WHERE id = ?"
+            ).run(candidateUrl, asStr(targetPost.id));
+          }
+          return {
+            recovered: true,
+            mediaUrl: candidateUrl,
+            posterUrl: asset?.thumbnailUrl || asOptStr(targetPost?.poster_url),
+            storagePath: asset?.storagePath || effectiveStoragePath,
+            videoStatus: 'ready',
+          };
+        }
+      }
+    }
+    return { recovered: false, videoStatus: 'failed' };
+  }
+
+  if (candidateUrl && candidateUrl.startsWith('https://')) {
+    return {
+      recovered: candidateUrl !== effectiveUrl,
+      mediaUrl: candidateUrl,
+      posterUrl: asset?.thumbnailUrl || asOptStr(targetPost?.poster_url),
+      storagePath: asset?.storagePath || effectiveStoragePath,
+      videoStatus: 'ready',
+    };
+  }
+
+  return { recovered: false, videoStatus: 'failed' };
+}
+
+export function refreshSocialPostMediaUrl(input: {
+  postId: string;
+  actorUid: string;
+  isAdmin: boolean;
+  mediaUrl?: string;
+  posterUrl?: string;
+  storagePath?: string;
+  videoStatus?: 'ready' | 'failed';
+}): { ok: true; post: ServerSocialPostRecord } | { ok: false; status: number; error: string } {
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM social_posts WHERE id = ? LIMIT 1')
+    .get(input.postId.trim().slice(0, 80)) as SqlRow | undefined;
+  if (!row) {
+    return { ok: false, status: 404, error: 'Post not found.' };
+  }
+  const ownerUid = asStr(row.author_uid);
+  if (ownerUid !== input.actorUid && !input.isAdmin) {
+    return { ok: false, status: 403, error: 'Only the post owner or admin can update its media URL.' };
+  }
+
+  const nextUrl =
+    typeof input.mediaUrl === 'string' &&
+    (input.mediaUrl.startsWith('https://') || input.mediaUrl.startsWith('/uploads/'))
+      ? input.mediaUrl.trim().slice(0, 2000)
+      : undefined;
+  const nextPoster =
+    typeof input.posterUrl === 'string' &&
+    !input.posterUrl.startsWith('blob:') &&
+    input.posterUrl.length < 250_000
+      ? input.posterUrl.trim()
+      : undefined;
+  const nextPath =
+    typeof input.storagePath === 'string' &&
+    (input.storagePath.startsWith('vybe-uploads/') || input.storagePath.startsWith('uploads/'))
+      ? input.storagePath.trim().slice(0, 500)
+      : undefined;
+  const nextStatus = input.videoStatus === 'failed' ? 'failed' : 'ready';
+
+  db.prepare(
+    `UPDATE social_posts
+     SET media_url = COALESCE(?, media_url),
+         poster_url = COALESCE(?, poster_url),
+         storage_path = COALESCE(?, storage_path),
+         video_status = ?
+     WHERE id = ?`
+  ).run(nextUrl ?? null, nextPoster ?? null, nextPath ?? null, nextStatus, input.postId.trim().slice(0, 80));
+
+  const updated = getServerSocialPostById(input.postId.trim().slice(0, 80));
+  if (!updated) return { ok: false, status: 404, error: 'Post not found after update.' };
+  return { ok: true, post: updated };
+}
+
 export interface ServerCreatorProfileResult {
   uid: string;
   handle: string;
@@ -8199,7 +8985,6 @@ export function listAllServerDirectMessagesForUser(
               OR recipient_uid = ?
               OR ((recipient_uid IS NULL OR recipient_uid = '') AND lower(recipient_handle) = ?)
               OR ((sender_uid IS NULL OR sender_uid = '') AND lower(sender_handle) = ?)
-              OR thread_id = 'grp-builders'
               OR (thread_id LIKE 'grp-%' AND thread_id IN (
                 SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ? OR lower(sender_handle) = ?
               ))
@@ -8211,7 +8996,6 @@ export function listAllServerDirectMessagesForUser(
           `SELECT * FROM direct_messages
            WHERE sender_uid = ?
               OR recipient_uid = ?
-              OR thread_id = 'grp-builders'
               OR (thread_id LIKE 'grp-%' AND thread_id IN (
                 SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ?
               ))
@@ -8219,6 +9003,89 @@ export function listAllServerDirectMessagesForUser(
         )
         .all(uid, uid, uid) as SqlRow[]);
   return rows.map(rowToDirectMessage);
+}
+
+export function isUserParticipantInThread(
+  threadId: string,
+  uid: string,
+  handle?: string
+): boolean {
+  const cleanThread = String(threadId || '').trim();
+  if (!cleanThread || !uid) return false;
+  if (extractPeerUidFromConversationId(cleanThread, uid)) {
+    const parts = cleanThread.replace(/^dm_/, '').split('__');
+    if (parts.includes(uid)) return true;
+  }
+  const normHandle = normalizeHandleValue(handle);
+  const row = normHandle
+    ? (getSqlDb()
+        .prepare(
+          `SELECT 1 AS ok FROM direct_messages
+           WHERE (thread_id = ? OR conversation_id = ?)
+             AND (
+               sender_uid = ?
+               OR recipient_uid = ?
+               OR ((recipient_uid IS NULL OR recipient_uid = '') AND (lower(recipient_handle) = ? OR lower(sender_handle) = ?))
+             )
+           LIMIT 1`
+        )
+        .get(cleanThread, cleanThread, uid, uid, normHandle, normHandle) as SqlRow | undefined)
+    : (getSqlDb()
+        .prepare(
+          `SELECT 1 AS ok FROM direct_messages
+           WHERE (thread_id = ? OR conversation_id = ?)
+             AND (sender_uid = ? OR recipient_uid = ?)
+           LIMIT 1`
+        )
+        .get(cleanThread, cleanThread, uid, uid) as SqlRow | undefined);
+  return Boolean(row);
+}
+
+export function deleteServerDirectMessageThread(params: {
+  threadId: string;
+  uid: string;
+  handle?: string;
+}): { authorized: boolean; deletedMessages: number; deletedNotifications: number } {
+  const cleanThread = String(params.threadId || '').trim();
+  if (!cleanThread || !params.uid) {
+    return { authorized: false, deletedMessages: 0, deletedNotifications: 0 };
+  }
+  if (!isUserParticipantInThread(cleanThread, params.uid, params.handle)) {
+    return { authorized: false, deletedMessages: 0, deletedNotifications: 0 };
+  }
+  const db = getSqlDb();
+  const normHandle = normalizeHandleValue(params.handle);
+  return runInSqlTransaction(() => {
+    const msgRes = normHandle
+      ? db
+          .prepare(
+            `DELETE FROM direct_messages
+             WHERE (thread_id = ? OR conversation_id = ?)
+               AND (
+                 sender_uid = ?
+                 OR recipient_uid = ?
+                 OR ((recipient_uid IS NULL OR recipient_uid = '') AND (lower(recipient_handle) = ? OR lower(sender_handle) = ?))
+               )`
+          )
+          .run(cleanThread, cleanThread, params.uid, params.uid, normHandle, normHandle)
+      : db
+          .prepare(
+            `DELETE FROM direct_messages
+             WHERE (thread_id = ? OR conversation_id = ?)
+               AND (sender_uid = ? OR recipient_uid = ?)`
+          )
+          .run(cleanThread, cleanThread, params.uid, params.uid);
+
+    const notifRes = db
+      .prepare('DELETE FROM user_notifications WHERE uid = ? AND thread_id = ?')
+      .run(params.uid, cleanThread);
+
+    return {
+      authorized: true,
+      deletedMessages: Number(msgRes.changes ?? 0),
+      deletedNotifications: Number(notifRes.changes ?? 0),
+    };
+  });
 }
 
 export interface DirectMessageStatusUpdate {
@@ -8560,7 +9427,16 @@ export function listUserNotificationsForUid(uid: string, limit = 80): ServerUser
 
 export function getUnreadNotificationCountForUid(uid: string): number {
   const row = getSqlDb()
-    .prepare('SELECT COUNT(*) AS cnt FROM user_notifications WHERE uid = ? AND read = 0')
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM user_notifications n
+       WHERE n.uid = ? AND n.read = 0
+         AND (
+           n.kind != 'dm'
+           OR n.source_message_id IS NULL
+           OR n.source_message_id = ''
+           OR EXISTS (SELECT 1 FROM direct_messages dm WHERE dm.id = n.source_message_id AND dm.read_status = 0)
+         )`
+    )
     .get(uid) as SqlRow | undefined;
   return asNum(row?.cnt, 0);
 }
@@ -10291,10 +11167,6 @@ function computeInitials(nameOrHandle: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
-function ensureInitialFriendRequestsSeeded(_uid: string, _normHandle: string): void {
-  // ZERO BOTS POLICY: Never auto-generate synthetic friend requests for real users.
-}
-
 function normalizePhoneVariantsForHash(rawPhone: string): string[] {
   const trimmed = String(rawPhone || '').trim();
   if (!trimmed) return [];
@@ -10416,7 +11288,6 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
 export function getFriendsOverview(uid: string, handle: string): FriendsOverviewPayload {
   const db = getSqlDb();
   const normHandle = normalizeHandle(handle);
-  ensureInitialFriendRequestsSeeded(uid, normHandle);
 
   const directory = buildPublicDirectoryPool(uid, normHandle);
   const directoryByHandle = new Map<string, DirectoryProfileSeed>();

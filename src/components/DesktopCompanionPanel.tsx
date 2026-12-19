@@ -41,7 +41,7 @@ export function DesktopCompanionPanel({
     setCommentText('');
   };
 
-  const recipient = feedMode === 'live' ? liveHostHandle : activePost?.handle ?? '@zuri_decks';
+  const recipient = feedMode === 'live' ? liveHostHandle : activePost?.handle ?? '';
   const featuredGifts = giftCatalog.filter((g) => g.active).slice(0, 6);
 
   return (

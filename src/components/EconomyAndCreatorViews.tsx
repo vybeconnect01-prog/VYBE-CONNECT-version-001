@@ -241,7 +241,7 @@ export function WalletAndGiftStoreView({
   onOpenLeaderboard,
   onOpenPremium,
 }: WalletAndGiftStoreViewProps) {
-  const [recipientHandle, setRecipientHandle] = useState('@zuri_decks');
+  const [recipientHandle, setRecipientHandle] = useState('');
   const [walletActionTab, setWalletActionTab] = useState<
     'deposit' | 'withdraw' | 'vip' | 'history' | 'split' | null
   >(null);
@@ -2830,6 +2830,7 @@ export function CreatorCentreView({
   const [shopPriceUsd, setShopPriceUsd] = useState('9.99');
   const [selectedBrandPostId, setSelectedBrandPostId] = useState(promotablePosts[0]?.id ?? '');
   const [actionBusy, setActionBusy] = useState(false);
+  const [fanClubHandle, setFanClubHandle] = useState('');
 
   const creatorShareUsd =
     Math.round(grossExampleUsd * (config.creatorSharePercent / 100) * 100) / 100;
@@ -3196,21 +3197,35 @@ export function CreatorCentreView({
                   </div>
                 </div>
                 {onSubscribeFanClub && (
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={async () => {
-                      setActionBusy(true);
-                      try {
-                        await onSubscribeFanClub('@zuri_decks');
-                      } finally {
-                        setActionBusy(false);
-                      }
-                    }}
-                    className="w-full py-2.5 min-h-[42px] rounded-xl bg-vybeCyan/15 border border-vybeCyan/40 text-vybeCyan font-extrabold text-xs hover:bg-vybeCyan/25 disabled:opacity-50 cursor-pointer transition"
-                  >
-                    Join @zuri_decks Fan Club ({Math.round((monetizationOverview?.fanClubPriceUsd ?? 3.99) * getVcPerUsd(config)).toLocaleString()} Paid VC)
-                  </button>
+                  <div className="space-y-2">
+                    <input
+                      type="text"
+                      value={fanClubHandle}
+                      onChange={(e) => setFanClubHandle(e.target.value)}
+                      placeholder="Creator @handle"
+                      aria-label="Creator handle for Fan Club"
+                      className="w-full px-3 py-2 rounded-xl bg-obsidian border border-white/12 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-vybeCyan"
+                    />
+                    <button
+                      type="button"
+                      disabled={actionBusy || !fanClubHandle.trim()}
+                      onClick={async () => {
+                        const target = fanClubHandle.trim();
+                        if (!target) return;
+                        setActionBusy(true);
+                        try {
+                          await onSubscribeFanClub(target.startsWith('@') ? target : `@${target}`);
+                        } finally {
+                          setActionBusy(false);
+                        }
+                      }}
+                      className="w-full py-2.5 min-h-[42px] rounded-xl bg-vybeCyan/15 border border-vybeCyan/40 text-vybeCyan font-extrabold text-xs hover:bg-vybeCyan/25 disabled:opacity-50 cursor-pointer transition"
+                    >
+                      {fanClubHandle.trim()
+                        ? `Join ${fanClubHandle.trim()} Fan Club (${Math.round((monetizationOverview?.fanClubPriceUsd ?? 3.99) * getVcPerUsd(config)).toLocaleString()} Paid VC)`
+                        : 'Enter a creator @handle to join their Fan Club'}
+                    </button>
+                  </div>
                 )}
               </div>
             </div>

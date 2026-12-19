@@ -99,7 +99,7 @@ export interface WhatsAppStatusRowProps {
 }
 
 export function WhatsAppStatusRow({
-  currentUser = { name: 'BrianGathura official', initials: 'BO' },
+  currentUser = { name: 'You', initials: 'YO' },
   initialCreators = [],
   onSendReply,
 }: WhatsAppStatusRowProps) {

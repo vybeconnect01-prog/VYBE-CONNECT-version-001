@@ -75,12 +75,19 @@ import {
   fetchBiometricStatus,
 } from './lib/biometricAuth';
 import {
+  clearPeerE2eeKeyCache,
   decryptDmTextWithKey,
   E2EE_VERSION,
   encryptDmTextWithPeerJwk,
   fetchPeerE2eeKey,
   initUserE2eeKeys,
 } from './lib/e2ee';
+import {
+  buildSafeDmPreviewLabel,
+  computeThreadUnreadCount,
+  computeTotalInboxUnread,
+  E2eeDecryptErrorReason,
+} from './lib/inboxUnread';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
@@ -161,6 +168,7 @@ import {
   persistGiftEventAndWallet,
   persistVerifiedPaystackPurchase,
   publishVideoToFirestore,
+  updateVideoMediaUrlIfRemote,
   reconcileTransactionInFirestore,
   resolveUserInFirestore,
   saveEconomyConfigToFirestore,
@@ -1264,7 +1272,9 @@ export default function App() {
     e2eeSenderPubJwk?: string;
     e2eeIv?: string;
     e2eeMac?: string;
+    e2eeCipherText?: string;
     e2eeDecryptFailed?: boolean;
+    e2eeErrorReason?: E2eeDecryptErrorReason;
     createdAt?: string;
     createdAtMs?: number;
   };
@@ -1284,17 +1294,9 @@ export default function App() {
     mType: DirectMessageItem['messageType'],
     labelText: string,
     fileName?: string,
-    durationSec?: number
-  ) =>
-    mType === 'voice'
-      ? `🎤 Voice note${durationSec ? ` (${Math.floor(durationSec / 60)}:${String(Math.round(durationSec % 60)).padStart(2, '0')})` : ''}`
-      : mType === 'image'
-      ? labelText && labelText !== '[image]' ? `📷 ${labelText}` : '📷 Photo'
-      : mType === 'video'
-      ? labelText && labelText !== '[video]' ? `🎬 ${labelText}` : '🎬 Video'
-      : mType === 'file'
-      ? `📎 ${fileName || labelText || 'Document'}`
-      : labelText;
+    durationSec?: number,
+    options?: { e2eeDecryptFailed?: boolean; e2eeErrorReason?: E2eeDecryptErrorReason }
+  ) => buildSafeDmPreviewLabel(mType, labelText, fileName, durationSec, options);
 
   const formatDmTimeLabel = (iso?: string, ms?: number): string => {
     const parsedMs =
@@ -1453,9 +1455,14 @@ export default function App() {
               e2eeDecryptFailed: shouldReplaceText
                 ? Boolean(r.e2eeDecryptFailed)
                 : existing.e2eeDecryptFailed,
+              e2eeErrorReason: shouldReplaceText
+                ? r.e2eeErrorReason
+                : existing.e2eeErrorReason,
+              e2eeCipherText: r.e2eeCipherText || existing.e2eeCipherText,
               e2eeEncrypted: Boolean(existing.e2eeEncrypted || r.e2eeEncrypted || r.e2eeVersion),
               mediaUrl: r.mediaUrl || existing.mediaUrl,
               uploadStatus: 'sent',
+              errorMessage: undefined,
               deliveryStatus: isRead ? 'read' : bestStatus,
               readStatus: isRead,
               deliveredAt: r.deliveredAt || existing.deliveredAt,
@@ -1492,7 +1499,9 @@ export default function App() {
               e2eeSenderPubJwk: r.e2eeSenderPubJwk,
               e2eeIv: r.e2eeIv,
               e2eeMac: r.e2eeMac,
+              e2eeCipherText: r.e2eeCipherText,
               e2eeDecryptFailed: r.e2eeDecryptFailed,
+              e2eeErrorReason: r.e2eeErrorReason,
             });
           }
         }
@@ -1530,11 +1539,10 @@ export default function App() {
           );
           const last = sortedMsgs[sortedMsgs.length - 1];
           const lastMs = last.createdAtMs ?? t.lastActivityMs ?? 0;
-          const computedUnreadCount = !t.isGroup
-            ? sortedMsgs.filter((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read').length
-            : t.unread
-              ? Math.max(1, t.unreadCount ?? 1)
-              : 0;
+          const computedUnreadCount = computeThreadUnreadCount({
+            ...t,
+            messages: sortedMsgs,
+          });
           const hasUnreadIncoming = computedUnreadCount > 0;
           return {
             ...t,
@@ -1551,7 +1559,11 @@ export default function App() {
               last.messageType,
               last.text,
               last.fileName,
-              last.durationSec
+              last.durationSec,
+              {
+                e2eeDecryptFailed: last.e2eeDecryptFailed,
+                e2eeErrorReason: last.e2eeErrorReason,
+              }
             ),
             time: last.time || t.time,
             lastActivityMs: lastMs,
@@ -1808,7 +1820,13 @@ export default function App() {
         const ordered = [...mData.messages].reverse();
         const resolvedTexts = new Map<
           string,
-          { text: string; encrypted: boolean; failed?: boolean }
+          {
+            text: string;
+            encrypted: boolean;
+            failed?: boolean;
+            errorReason?: E2eeDecryptErrorReason;
+            cipherText?: string;
+          }
         >();
         await Promise.all(
           ordered.map(async (m) => {
@@ -1817,7 +1835,8 @@ export default function App() {
             const isMe = m.senderUid === authUser.uid;
             const peerHandle = isMe ? m.recipientHandle : m.senderHandle;
             const peerUid = isMe ? m.recipientUid : m.senderUid;
-            const peerBundle = isMe
+            const shouldFetchPeer = isMe || !m.e2eeSenderPubJwk;
+            const peerBundle = shouldFetchPeer
               ? await fetchPeerE2eeKey(
                   peerHandle,
                   async () => authUser.getIdToken(),
@@ -1837,6 +1856,8 @@ export default function App() {
               text: dec.text,
               encrypted: true,
               failed: dec.failed,
+              errorReason: dec.errorReason,
+              cipherText: dec.failed ? m.text : undefined,
             });
           })
         );
@@ -1868,7 +1889,9 @@ export default function App() {
             e2eeSenderPubJwk: m.e2eeSenderPubJwk,
             e2eeIv: m.e2eeIv,
             e2eeMac: m.e2eeMac,
+            e2eeCipherText: decInfo?.cipherText,
             e2eeDecryptFailed: decInfo?.failed,
+            e2eeErrorReason: decInfo?.errorReason,
             createdAt: m.createdAt,
             createdAtMs: Date.parse(m.createdAt) || Date.now(),
           };
@@ -2968,7 +2991,8 @@ export default function App() {
                   !serverById.has(p.id) &&
                   !p.isPrivate &&
                   !p.mediaUrl?.startsWith('blob:') &&
-                  Boolean(p.mediaUrl?.startsWith('https://'))
+                  (Boolean(p.mediaUrl?.startsWith('https://')) ||
+                    Boolean(p.storagePath?.startsWith('vybe-uploads/')))
               )
               .map((p) => ({
                 ...p,
@@ -3575,7 +3599,13 @@ export default function App() {
           void (async () => {
             const resolvedTexts = new Map<
               string,
-              { text: string; encrypted: boolean; failed?: boolean }
+              {
+                text: string;
+                encrypted: boolean;
+                failed?: boolean;
+                errorReason?: E2eeDecryptErrorReason;
+                cipherText?: string;
+              }
             >();
             await Promise.all(
               fsMessages.map(async (m) => {
@@ -3584,7 +3614,8 @@ export default function App() {
                 const isMe = m.senderUid === fbUser.uid;
                 const peerHandle = isMe ? m.recipientHandle : m.senderHandle;
                 const peerUid = isMe ? m.recipientUid : m.senderUid;
-                const peerBundle = isMe
+                const shouldFetchPeer = isMe || !m.e2eeSenderPubJwk;
+                const peerBundle = shouldFetchPeer
                   ? await fetchPeerE2eeKey(
                       peerHandle,
                       async () => fbUser.getIdToken(),
@@ -3604,6 +3635,8 @@ export default function App() {
                   text: dec.text,
                   encrypted: true,
                   failed: dec.failed,
+                  errorReason: dec.errorReason,
+                  cipherText: dec.failed ? m.text : undefined,
                 });
               })
             );
@@ -3636,7 +3669,9 @@ export default function App() {
                 e2eeSenderPubJwk: m.e2eeSenderPubJwk,
                 e2eeIv: m.e2eeIv,
                 e2eeMac: m.e2eeMac,
+                e2eeCipherText: (decInfo as { cipherText?: string } | undefined)?.cipherText,
                 e2eeDecryptFailed: decInfo?.failed,
+                e2eeErrorReason: (decInfo as { errorReason?: E2eeDecryptErrorReason } | undefined)?.errorReason,
                 createdAt: m.createdAt,
                 createdAtMs: m.createdAtMs,
               };
@@ -5090,7 +5125,8 @@ export default function App() {
               void (async () => {
                 const peerHandle = isFromSelf ? recipientHandle : senderHandle;
                 const peerUid = isFromSelf ? recipientUid : senderUid;
-                const peerBundle = isFromSelf
+                const shouldFetchPeer = isFromSelf || !e2eeSenderPubJwk;
+                const peerBundle = shouldFetchPeer
                   ? await fetchPeerE2eeKey(
                       peerHandle,
                       async () => authUser.getIdToken(),
@@ -5112,7 +5148,9 @@ export default function App() {
                       ...wsRecord,
                       text: dec.text,
                       e2eeEncrypted: true,
+                      e2eeCipherText: dec.failed ? rawText : undefined,
                       e2eeDecryptFailed: dec.failed,
+                      e2eeErrorReason: dec.errorReason,
                     },
                   ],
                   myUid,
@@ -7218,7 +7256,7 @@ export default function App() {
 
     const clientRequestId = `gift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     processedGiftIdsRef.current.add(clientRequestId);
-    let txRef = `DEMO_${Date.now().toString().slice(-6)}`;
+    let txRef = `TX_${Date.now().toString().slice(-6)}`;
     try {
       if (fbUser) {
         // Authoritative backend gift validation, 70/30 credit, minor check, and leaderboard sync
@@ -7881,19 +7919,10 @@ export default function App() {
     [notifications, economyConfig.giftsVisible]
   );
 
-  const unreadNotificationsCount = useMemo(() => {
-    const dmUnread = threads.reduce((sum, t) => {
-      const count =
-        typeof t.unreadCount === 'number'
-          ? t.unreadCount
-          : t.unread
-            ? Math.max(1, t.messages.filter((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read').length || 1)
-            : 0;
-      return sum + count;
-    }, 0);
-    const nonDmUnread = visibleNotifications.filter((n) => n.unread && n.category !== 'dm').length;
-    return dmUnread + nonDmUnread;
-  }, [threads, visibleNotifications]);
+  const unreadNotificationsCount = useMemo(
+    () => computeTotalInboxUnread(threads, visibleNotifications),
+    [threads, visibleNotifications]
+  );
 
   const handleTogglePresenceVisibility = useCallback(async () => {
     const nextInvisible = !selfPresenceInvisibleRef.current;
@@ -8136,12 +8165,20 @@ export default function App() {
 
     if (fbUser && !isGroup) {
       try {
-        const peerBundle = await fetchPeerE2eeKey(
+        let peerBundle = await fetchPeerE2eeKey(
           thread.handle,
           async () => fbUser.getIdToken(),
           false,
           recipientUid
         );
+        if (!peerBundle?.publicKeyJwk) {
+          peerBundle = await fetchPeerE2eeKey(
+            thread.handle,
+            async () => fbUser.getIdToken(),
+            true,
+            recipientUid
+          );
+        }
         if (peerBundle?.publicKeyJwk) {
           const enc = await encryptDmTextWithPeerJwk({
             myUid: fbUser.uid,
@@ -8163,7 +8200,16 @@ export default function App() {
       prev.map((t) => {
         if (t.id !== threadId && t.id !== canonicalThreadId) return t;
         const exists = t.messages.some((m) => m.clientRequestId === clientRequestId);
-        if (exists) return t;
+        if (exists) {
+          return {
+            ...t,
+            messages: t.messages.map((m) =>
+              m.clientRequestId === clientRequestId
+                ? { ...m, uploadStatus: 'uploading', errorMessage: undefined }
+                : m
+            ),
+          };
+        }
         return {
           ...t,
           id: canonicalThreadId,
@@ -8190,7 +8236,7 @@ export default function App() {
               fileSize: meta?.fileSize,
               durationSec: meta?.durationSec,
               clientRequestId,
-              uploadStatus: 'sent',
+              uploadStatus: fbUser ? 'uploading' : 'sent',
               deliveryStatus: 'sent',
               readStatus: false,
               createdAtIso: nowIso,
@@ -8212,6 +8258,7 @@ export default function App() {
     }
 
     let persistedOnServer = false;
+    let serverErrorText: string | null = null;
     let finalMessageId = localId;
     if (fbUser) {
       try {
@@ -8243,6 +8290,7 @@ export default function App() {
             fileSize: meta?.fileSize,
             durationSec: meta?.durationSec,
             clientRequestId,
+            clientMessageId: clientRequestId,
             ...(e2eeVersion ? { e2eeVersion } : {}),
             ...(e2eeSenderPubJwk ? { e2eeSenderPubJwk } : {}),
             ...(e2eeIv ? { e2eeIv } : {}),
@@ -8278,6 +8326,8 @@ export default function App() {
                               id: finalMessageId,
                               conversationId: resolvedServerConvId,
                               recipientUid: resolvedServerPeerUid || m.recipientUid,
+                              uploadStatus: 'sent',
+                              errorMessage: undefined,
                               deliveryStatus:
                                 maxDmStatus(m.deliveryStatus, data.message?.deliveryStatus) ||
                                 'sent',
@@ -8289,9 +8339,34 @@ export default function App() {
               )
             );
           }
+        } else {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          serverErrorText = errJson.error || `Failed to send (${res.status})`;
         }
       } catch {
-        // Server DM fallback handled below
+        serverErrorText = 'Network error — tap Retry to send again.';
+      }
+      if (!persistedOnServer) {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === canonicalThreadId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.clientRequestId === clientRequestId
+                      ? {
+                          ...m,
+                          uploadStatus: 'failed',
+                          errorMessage: serverErrorText || 'Message could not be delivered.',
+                        }
+                      : m
+                  ),
+                }
+              : t
+          )
+        );
+        if (serverErrorText) showToast(serverErrorText, '⚠️');
+        return;
       }
       if (fbUser.emailVerified) {
         await sendMessageToFirestore({
@@ -8352,12 +8427,128 @@ export default function App() {
     }
   };
 
+  const handleRetryFailedMessage = useCallback(
+    async (threadId: string, clientRequestId: string) => {
+      const targetThread = threadsRef.current.find((t) => t.id === threadId);
+      const targetMsg = targetThread?.messages.find((m) => m.clientRequestId === clientRequestId);
+      if (!targetThread || !targetMsg) return;
+      await handleSendDirectMessage(threadId, targetMsg.text, targetMsg.messageType || 'text', {
+        mediaUrl: targetMsg.mediaUrl,
+        mimeType: targetMsg.mimeType,
+        fileName: targetMsg.fileName,
+        fileSize: targetMsg.fileSize,
+        durationSec: targetMsg.durationSec,
+        clientRequestId,
+      });
+    },
+    [handleSendDirectMessage]
+  );
+
+  const handleDiscardFailedMessage = useCallback((threadId: string, clientRequestId: string) => {
+    setThreads((prev) =>
+      prev.map((t) => {
+        if (t.id !== threadId) return t;
+        const remaining = t.messages.filter((m) => m.clientRequestId !== clientRequestId);
+        const last = remaining[remaining.length - 1];
+        return {
+          ...t,
+          messages: remaining,
+          preview: last
+            ? buildDmPreviewLabel(last.messageType, last.text, last.fileName, last.durationSec, {
+                e2eeDecryptFailed: last.e2eeDecryptFailed,
+                e2eeErrorReason: last.e2eeErrorReason,
+              })
+            : '',
+          unreadCount: computeThreadUnreadCount({ ...t, messages: remaining }),
+        };
+      })
+    );
+  }, []);
+
+  const handleRetryDecryptThread = useCallback(
+    async (threadId: string) => {
+      if (!fbUser) return;
+      const targetThread = threadsRef.current.find((t) => t.id === threadId);
+      if (!targetThread) return;
+      clearPeerE2eeKeyCache(targetThread.peerUid);
+      clearPeerE2eeKeyCache(targetThread.handle);
+      const freshBundle = await fetchPeerE2eeKey(
+        targetThread.handle,
+        async () => fbUser.getIdToken(),
+        true,
+        targetThread.peerUid
+      );
+      let recoveredCount = 0;
+      const updatedMsgs = await Promise.all(
+        targetThread.messages.map(async (m) => {
+          const cipher = m.e2eeCipherText || (m.text.startsWith('vybe:e2ee:') ? m.text : '');
+          if (!m.e2eeDecryptFailed || !cipher) return m;
+          const dec = await decryptDmTextWithKey({
+            myUid: fbUser.uid,
+            cipherText: cipher,
+            isMe: m.isMe,
+            e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+            e2eeIv: m.e2eeIv,
+            peerPublicKeyJwk: freshBundle?.publicKeyJwk,
+          });
+          if (!dec.failed) {
+            recoveredCount += 1;
+            return {
+              ...m,
+              text: dec.text,
+              e2eeDecryptFailed: false,
+              e2eeErrorReason: undefined,
+              e2eeCipherText: undefined,
+            };
+          }
+          return {
+            ...m,
+            e2eeErrorReason: dec.errorReason,
+          };
+        })
+      );
+      setThreads((prev) =>
+        prev.map((t) => {
+          if (t.id !== threadId) return t;
+          const last = updatedMsgs[updatedMsgs.length - 1];
+          return {
+            ...t,
+            messages: updatedMsgs,
+            preview: last
+              ? buildDmPreviewLabel(last.messageType, last.text, last.fileName, last.durationSec, {
+                  e2eeDecryptFailed: last.e2eeDecryptFailed,
+                  e2eeErrorReason: last.e2eeErrorReason,
+                })
+              : t.preview,
+            unreadCount: computeThreadUnreadCount({ ...t, messages: updatedMsgs }),
+          };
+        })
+      );
+      showToast(
+        recoveredCount > 0
+          ? `Recovered ${recoveredCount} encrypted message${recoveredCount === 1 ? '' : 's'}`
+          : 'Keys refreshed. Messages encrypted on another device stay protected.',
+        recoveredCount > 0 ? '🔓' : '🔑'
+      );
+    },
+    [fbUser, showToast]
+  );
+
   const handleDeleteThread = async (threadId: string) => {
     setThreads((prev) => prev.filter((t) => t.id !== threadId));
-    showToast('Chat deleted from Inbox', '🗑️');
     if (fbUser) {
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch(`/api/social/messages/threads/${encodeURIComponent(threadId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // Best effort server thread cleanup
+      }
       await deleteThreadMessagesIfRemote(fbUser.uid, threadId);
     }
+    showToast('Chat deleted from Inbox', '🗑️');
   };
 
   const handleDeletePost = async (postId: string) => {
@@ -10072,6 +10263,44 @@ export default function App() {
                     void handleUploadPhoneMusic(file, undefined, true);
                   }}
                   onPromoteVideo={() => setActiveSection('creator')}
+                  onRecoveredMediaUrl={(postId, patch) => {
+                    setPosts((prev) =>
+                      prev.map((p) =>
+                        p.id === postId
+                          ? {
+                              ...p,
+                              ...(patch.mediaUrl ? { mediaUrl: patch.mediaUrl } : {}),
+                              ...(patch.posterUrl ? { posterUrl: patch.posterUrl } : {}),
+                              ...(patch.storagePath ? { storagePath: patch.storagePath } : {}),
+                              ...(patch.videoStatus ? { videoStatus: patch.videoStatus } : {}),
+                            }
+                          : p
+                      )
+                    );
+                    const target = posts.find((p) => p.id === postId);
+                    if (
+                      fbUser &&
+                      (target?.authorUid === fbUser.uid ||
+                        fbUser.email === 'vybeconnect01@gmail.com')
+                    ) {
+                      void fbUser
+                        .getIdToken()
+                        .then((token) =>
+                          fetch(`/api/social/posts/${encodeURIComponent(postId)}/refresh-media-url`, {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              Authorization: `Bearer ${token}`,
+                            },
+                            body: JSON.stringify(patch),
+                          })
+                        )
+                        .catch(() => {});
+                      if (fbUser.emailVerified && !target?.isPrivate) {
+                        void updateVideoMediaUrlIfRemote(postId, patch).catch(() => {});
+                      }
+                    }
+                  }}
                   onOpenMusicDiscover={() => {
                     setDiscoverQuery('');
                     setActiveSection('sounds');
@@ -10355,6 +10584,9 @@ export default function App() {
                 setCreateModalOpen(true);
               }}
               onOpenMatch={() => setActiveSection('match')}
+              onRetryDecryptThread={handleRetryDecryptThread}
+              onRetryFailedMessage={handleRetryFailedMessage}
+              onDiscardFailedMessage={handleDiscardFailedMessage}
               requestedDrawerMode={inboxDrawerRequest}
               requestedThreadTarget={pendingInboxThread}
               onSendGiftToUser={(recipient) => {

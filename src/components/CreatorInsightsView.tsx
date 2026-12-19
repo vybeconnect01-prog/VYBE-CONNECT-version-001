@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ResilientPostMedia } from './ResilientMedia';
 import {
   Area,
   AreaChart,
@@ -1878,23 +1879,18 @@ export function CreatorInsightsView({
                           >
                             <td className="py-3 px-5 min-w-[220px]">
                               <div className="flex items-center gap-3">
-                                <div className="w-10 h-14 rounded-lg bg-surface border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
-                                  {item.post.mediaUrl ? (
-                                    item.post.mediaType === 'video' ? (
-                                      <video
-                                        src={item.post.mediaUrl}
-                                        muted
-                                        playsInline
-                                        className="w-full h-full object-cover"
-                                      />
-                                    ) : (
-                                      <img
-                                        src={item.post.mediaUrl}
-                                        alt={item.post.visualTag}
-                                        referrerPolicy="no-referrer"
-                                        className="w-full h-full object-cover"
-                                      />
-                                    )
+                                <div className="relative w-10 h-14 rounded-lg bg-surface border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
+                                  {item.post.mediaUrl || item.post.posterUrl ? (
+                                    <ResilientPostMedia
+                                      mediaUrl={item.post.mediaUrl}
+                                      posterUrl={item.post.posterUrl}
+                                      mediaType={item.post.mediaType}
+                                      storagePath={item.post.storagePath}
+                                      videoStatus={item.post.videoStatus}
+                                      alt={item.post.visualTag}
+                                      className="absolute inset-0 w-full h-full object-cover"
+                                      fallbackIconClassName="w-4 h-4 text-zinc-500"
+                                    />
                                   ) : (
                                     <Play className="w-4 h-4 text-zinc-500" />
                                   )}

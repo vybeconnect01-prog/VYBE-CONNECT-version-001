@@ -623,9 +623,10 @@ async function uploadFileResumableToFirebase(params: {
   } = params;
 
   const storageRef = ref(storage, objectPath);
+  const cleanContentType = (contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
   const url = await new Promise<string>((resolve, reject) => {
     const task = uploadBytesResumable(storageRef, file, {
-      contentType,
+      contentType: cleanContentType || 'application/octet-stream',
       cacheControl: 'public, max-age=31536000',
     });
 
@@ -1016,10 +1017,9 @@ export async function uploadMediaWithFallback(params: {
   }
 
   const sha256 = await computeSha256Hex(workingFile);
+  const rawFileMime = (workingFile.type || '').split(';')[0].trim().toLowerCase();
   const resolvedMime =
-    (workingFile.type && workingFile.type !== 'application/octet-stream'
-      ? workingFile.type
-      : '') ||
+    (rawFileMime && rawFileMime !== 'application/octet-stream' ? rawFileMime : '') ||
     EXT_FALLBACK_MIMES[getFileExtension(workingName)] ||
     (isVideo ? 'video/mp4' : isImage ? 'image/jpeg' : isAudio ? 'audio/mpeg' : 'application/octet-stream');
 
@@ -1229,4 +1229,58 @@ export async function uploadMediaWithFallback(params: {
     fileSize: workingFile.size,
     storageBacked: false,
   };
+}
+
+/**
+ * Safely refresh a Firebase Storage download URL from an existing storage object path.
+ * Never creates or deletes objects; returns null if the object is genuinely missing or unauthorized.
+ */
+export async function resolveFirebaseStorageDownloadUrl(
+  storagePath?: string
+): Promise<string | null> {
+  const clean = typeof storagePath === 'string' ? storagePath.trim().replace(/^\/+/, '') : '';
+  if (!clean || clean.includes('..')) return null;
+  if (!clean.startsWith('vybe-uploads/') && !clean.startsWith('vybe-chat/')) return null;
+  try {
+    const dl = await getDownloadURL(ref(storage, clean));
+    return typeof dl === 'string' && dl.startsWith('https://') ? dl : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask the server to attempt non-destructive media recovery (e.g., SQLite durability mirror restore
+ * or linked media_assets URL lookup) before declaring a post's media unavailable.
+ */
+export async function recoverPostMediaUrl(params: {
+  postId?: string;
+  mediaUrl?: string;
+  mediaId?: string;
+  storagePath?: string;
+}): Promise<{
+  recovered: boolean;
+  mediaUrl?: string;
+  posterUrl?: string;
+  storagePath?: string;
+  videoStatus?: 'ready' | 'failed';
+} | null> {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const res = await fetch('/api/media/recover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      recovered: boolean;
+      mediaUrl?: string;
+      posterUrl?: string;
+      storagePath?: string;
+      videoStatus?: 'ready' | 'failed';
+    };
+  } catch {
+    return null;
+  }
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { ResilientPostMedia } from './ResilientMedia';
 import {
   Compass,
   EyeOff,
@@ -806,22 +807,16 @@ export function RecommendationsView({
                         onClick={() => onJumpToPost(post.id)}
                         className="w-full h-full text-left cursor-pointer"
                       >
-                        {post.mediaUrl ? (
-                          post.mediaType === 'video' ? (
-                            <video
-                              src={post.mediaUrl}
-                              muted
-                              playsInline
-                              className="w-full h-full object-cover group-hover:scale-105 transition duration-500"
-                            />
-                          ) : (
-                            <img
-                              src={post.mediaUrl}
-                              alt={post.visualTag}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-105 transition duration-500"
-                            />
-                          )
+                        {post.mediaUrl || post.posterUrl ? (
+                          <ResilientPostMedia
+                            mediaUrl={post.mediaUrl}
+                            posterUrl={post.posterUrl}
+                            mediaType={post.mediaType}
+                            storagePath={post.storagePath}
+                            videoStatus={post.videoStatus}
+                            alt={post.visualTag}
+                            className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
+                          />
                         ) : (
                           <div className="w-full h-full bg-gradient-to-br from-[#1C1C2B] via-[#310A3F] to-[#10101B]" />
                         )}

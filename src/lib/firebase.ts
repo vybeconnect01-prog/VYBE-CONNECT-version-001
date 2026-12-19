@@ -63,7 +63,10 @@ export const db = createResilientFirestore();
 // Keep internal SDK stream retry warnings quiet so structured handleFirestoreError logs stay clear.
 setLogLevel('silent');
 export const auth = createPersistentAuth();
-export const storage = getStorage(app);
+const storageBucket = (firebaseConfig as { storageBucket?: string }).storageBucket?.trim();
+export const storage = storageBucket
+  ? getStorage(app, storageBucket.startsWith('gs://') ? storageBucket : `gs://${storageBucket}`)
+  : getStorage(app);
 
 let persistenceInitPromise: Promise<void> | null = null;
 

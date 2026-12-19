@@ -47,6 +47,7 @@ import {
   addPayoutReceipt,
   adminReviewCreatorKyc,
   appendAdminAuditLog,
+  auditMediaIntegrity,
   billCallHeartbeat,
   cancelUserSubscription,
   canUserAccessPrivateMedia,
@@ -125,6 +126,8 @@ import {
   isSecurityAccountLocked,
   listAdminAuditLogs,
   listAdminWithdrawalsOverview,
+  deleteServerDirectMessageThread,
+  isUserParticipantInThread,
   listAllServerDirectMessagesForUser,
   listCoinPackages,
   listGiftCategories,
@@ -159,9 +162,12 @@ import {
   recordProfileVisit,
   recordSecurityVerifyFailure,
   recordStoredSoundPlay,
+  recoverMediaReference,
+  refreshSocialPostMediaUrl,
   refundSubscriptionTransaction,
   registerPrivateMediaFile,
   removeFriendOrCancelRequest,
+  repairRecoverableMedia,
   reportStoredSoundCopyright,
   resetAllVolatileOnlinePresence,
   resolvePublicVybeUser,
@@ -2363,9 +2369,32 @@ export async function startServer(options?: StartServerOptions) {
     }
   };
 
+  const annotatePostMediaAvailability = <
+    T extends { mediaUrl?: string; posterUrl?: string; mediaType?: string; videoStatus?: string; isPrivate?: boolean }
+  >(
+    post: T
+  ): T => {
+    if (!post.mediaUrl) return post;
+    if (post.mediaUrl.startsWith('blob:')) {
+      return { ...post, videoStatus: 'failed' };
+    }
+    if (post.mediaUrl.startsWith('/uploads/')) {
+      try {
+        const rel = decodeURIComponent(post.mediaUrl.slice('/uploads/'.length).split('?')[0]);
+        const exists = ensurePublicUploadExistsOrRestore(rel);
+        if (!exists) {
+          return { ...post, videoStatus: 'failed' };
+        }
+      } catch {
+        return { ...post, videoStatus: 'failed' };
+      }
+    }
+    return post;
+  };
+
   app.get('/api/social/posts', async (req: Request, res: Response) => {
     const viewerUid = await resolveOptionalViewerUid(req);
-    const posts = listServerSocialPostsForViewer(viewerUid);
+    const posts = listServerSocialPostsForViewer(viewerUid).map(annotatePostMediaAvailability);
     res.setHeader('Cache-Control', viewerUid ? 'private, no-store' : 'no-cache');
     res.json({ posts });
   });
@@ -2389,8 +2418,71 @@ export async function startServer(options?: StartServerOptions) {
       }
     }
     res.setHeader('Cache-Control', 'private, no-store');
-    res.json({ post });
+    res.json({ post: annotatePostMediaAvailability(post) });
   });
+
+  // Non-destructive media recovery lookup for broken /uploads/ or stale references
+  app.post(
+    '/api/media/recover',
+    createRateLimiter(60, 60_000),
+    (req: Request, res: Response) => {
+      const body = (req.body || {}) as {
+        postId?: string;
+        mediaUrl?: string;
+        mediaId?: string;
+        storagePath?: string;
+      };
+      const recovered = recoverMediaReference(
+        {
+          postId: typeof body.postId === 'string' ? body.postId : undefined,
+          mediaUrl: typeof body.mediaUrl === 'string' ? body.mediaUrl : undefined,
+          mediaId: typeof body.mediaId === 'string' ? body.mediaId : undefined,
+          storagePath: typeof body.storagePath === 'string' ? body.storagePath : undefined,
+        },
+        { uploadsDir, privateUploadsDir }
+      );
+      res.json(recovered);
+    }
+  );
+
+  // Owner or admin persists a freshly recovered Firebase Storage download URL or marks unavailable
+  app.post(
+    '/api/social/posts/:id/refresh-media-url',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const postId = String(req.params.id || '').trim().slice(0, 80);
+      if (!postId) {
+        res.status(400).json({ error: 'Post id is required.' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        mediaUrl?: string;
+        posterUrl?: string;
+        storagePath?: string;
+        videoStatus?: string;
+      };
+      const result = refreshSocialPostMediaUrl({
+        postId,
+        actorUid: uid,
+        isAdmin: isVerifiedAdmin(req.authUser),
+        mediaUrl: typeof body.mediaUrl === 'string' ? body.mediaUrl : undefined,
+        posterUrl: typeof body.posterUrl === 'string' ? body.posterUrl : undefined,
+        storagePath: typeof body.storagePath === 'string' ? body.storagePath : undefined,
+        videoStatus: body.videoStatus === 'failed' ? 'failed' : 'ready',
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, post: annotatePostMediaAvailability(result.post) });
+    }
+  );
 
   app.post(
     '/api/social/posts',
@@ -2489,7 +2581,7 @@ export async function startServer(options?: StartServerOptions) {
           res.status(400).json({ error: 'Private encrypted media cannot be attached to a public post.' });
           return;
         }
-        const privId = cleanMediaUrl.slice('/api/media/private/'.length);
+        const privId = cleanMediaUrl.slice('/api/media/private/'.length).split('?')[0];
         const privRec = getPrivateMediaFile(privId);
         if (!privRec || privRec.ownerUid !== uid) {
           res.status(403).json({ error: 'Private media file was not found or is not owned by your account.' });
@@ -2559,7 +2651,13 @@ export async function startServer(options?: StartServerOptions) {
           posterUrl: cleanPosterUrl ?? safeLinkedAsset?.thumbnailUrl,
           mediaType,
           mediaId: safeLinkedAsset?.id,
-          storagePath: safeLinkedAsset?.storagePath,
+          storagePath:
+            safeLinkedAsset?.storagePath ??
+            (typeof body.storagePath === 'string' &&
+            /^vybe-uploads\/[a-z0-9_-]+\/[a-zA-Z0-9_-]+\/[^/]{1,180}$/.test(body.storagePath.trim()) &&
+            body.storagePath.trim().includes(`/${uid}/`)
+              ? body.storagePath.trim().slice(0, 500)
+              : undefined),
           originalStoragePath: safeLinkedAsset?.originalStoragePath,
           mimeType:
             safeLinkedAsset?.mimeType ??
@@ -2811,6 +2909,10 @@ export async function startServer(options?: StartServerOptions) {
       const messageIds = Array.isArray(req.body?.messageIds)
         ? (req.body.messageIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
         : undefined;
+      if (threadId && !isUserParticipantInThread(threadId, uid, acct.handle)) {
+        res.status(403).json({ error: 'Not a participant in this conversation.' });
+        return;
+      }
       const updates = markConversationMessagesRead({
         recipientUid: uid,
         recipientHandle: acct.handle,
@@ -2830,6 +2932,40 @@ export async function startServer(options?: StartServerOptions) {
         });
       }
       res.json({ updates, unreadTotal });
+    }
+  );
+
+  app.delete(
+    '/api/social/messages/threads/:threadId',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const threadId = decodeURIComponent(String(req.params.threadId || '')).trim().slice(0, 128);
+      if (!threadId) {
+        res.status(400).json({ error: 'threadId is required.' });
+        return;
+      }
+      const acct = ensureServerWallet(uid);
+      const result = deleteServerDirectMessageThread({
+        threadId,
+        uid,
+        handle: acct.handle,
+      });
+      if (!result.authorized) {
+        res.status(403).json({ error: 'Not authorized to delete this conversation.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        deletedMessages: result.deletedMessages,
+        deletedNotifications: result.deletedNotifications,
+        unreadTotal: getUnreadNotificationCountForUid(uid),
+      });
     }
   );
 
@@ -2928,6 +3064,7 @@ export async function startServer(options?: StartServerOptions) {
         fileSize?: number;
         durationSec?: number;
         clientRequestId?: string;
+        clientMessageId?: string;
         e2eeVersion?: string;
         e2eeSenderPubJwk?: string;
         e2eeIv?: string;
@@ -3007,7 +3144,12 @@ export async function startServer(options?: StartServerOptions) {
         fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
         fileSize,
         durationSec,
-        clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
+        clientRequestId:
+          typeof body.clientMessageId === 'string' && body.clientMessageId.trim()
+            ? body.clientMessageId.trim()
+            : typeof body.clientRequestId === 'string'
+            ? body.clientRequestId.trim()
+            : undefined,
         e2eeVersion: isE2eeEnvelope || body.e2eeVersion ? String(body.e2eeVersion).slice(0, 32) : undefined,
         e2eeSenderPubJwk:
           typeof body.e2eeSenderPubJwk === 'string' ? body.e2eeSenderPubJwk.slice(0, 1024) : undefined,
@@ -5223,6 +5365,55 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
+  // Read-only comprehensive media integrity audit (ZERO deletions performed)
+  app.get(
+    '/api/admin/storage/audit',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const report = auditMediaIntegrity({
+        uploadsDir,
+        privateUploadsDir,
+      });
+      res.json({ audit: report });
+    }
+  );
+
+  // Non-destructive media repair pass (restores from SQLite mirror, relinks broken refs, flags missing)
+  app.post(
+    '/api/admin/storage/repair',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const result = repairRecoverableMedia({
+        uploadsDir,
+        privateUploadsDir,
+      });
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybeconnect01',
+        action: 'storage_integrity_repair',
+        targetType: 'media_storage',
+        targetId: 'non_destructive_repair',
+        details: {
+          restoredFromMirror: result.restoredFromMirror,
+          relinkedPosts: result.relinkedPosts,
+          markedUnavailablePosts: result.markedUnavailablePosts,
+          deletionsPerformed: 0,
+        },
+      });
+      res.json({
+        ok: true,
+        ...result,
+        audit: auditMediaIntegrity({ uploadsDir, privateUploadsDir }),
+        summary: getAdminStorageSummary(),
+      });
+    }
+  );
+
   app.post(
     '/api/admin/storage/cleanup-orphans',
     requireFirebaseAuth,
@@ -7312,7 +7503,7 @@ export async function startServer(options?: StartServerOptions) {
     for (const [client, meta] of wsChatMeta.entries()) {
       if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
       const authorizedForThread = isGroupThread
-        ? record.threadId === 'grp-builders' || meta.threads.has(record.threadId)
+        ? meta.threads.has(record.threadId)
         : Boolean(
             meta.uid === record.senderUid ||
               (record.recipientUid && meta.uid === record.recipientUid) ||
@@ -7641,8 +7832,8 @@ export async function startServer(options?: StartServerOptions) {
           if (prev?.endTimer) clearTimeout(prev.endTimer);
 
           const now = Date.now();
-          const hostHandle = String(msg.payload.hostHandle || '@dj_kairo_nbo').slice(0, 40);
-          const opponentHandle = String(msg.payload.opponentHandle || '@zuri_decks').slice(0, 40);
+          const hostHandle = String(msg.payload.hostHandle || 'Host').slice(0, 40);
+          const opponentHandle = String(msg.payload.opponentHandle || 'Challenger').slice(0, 40);
           const newRoom: InternalGameRoom = {
             roomId: targetRoom,
             roundId: `rnd_${now}`,
@@ -8190,7 +8381,7 @@ export async function startServer(options?: StartServerOptions) {
             for (const [client, meta] of wsChatMeta.entries()) {
               if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
               const match = isGroupThread
-                ? threadId === 'grp-builders' || meta.threads.has(threadId)
+                ? meta.threads.has(threadId)
                 : Boolean(
                     meta.uid === callerMeta.uid ||
                       (recipientUid && meta.uid === recipientUid) ||
