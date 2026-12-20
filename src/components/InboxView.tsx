@@ -571,7 +571,14 @@ interface InboxViewProps {
   onDiscardFailedMessage?: (threadId: string, clientRequestId: string) => void;
   requestedDrawerMode?: { mode: 'none' | 'activity' | 'system'; seq: number };
   requestedThreadTarget?: { threadId: string; seq: number } | null;
-  onSendGiftToUser?: (target: { handle: string; name?: string }) => void;
+  onSendGiftToUser?: (target: { uid?: string; handle: string; name?: string }) => void;
+  onOpenCreatorProfile?: (target: {
+    uid?: string;
+    handle: string;
+    name?: string;
+    avatarUrl?: string;
+  }) => void;
+  e2eeKeyRefreshNonce?: number;
   systemPermission?: NotificationPermission | 'unsupported';
   onSyncSystemNotifications?: () => void;
   selfOnline?: boolean;
@@ -610,6 +617,8 @@ export function InboxView({
   requestedDrawerMode,
   requestedThreadTarget = null,
   onSendGiftToUser,
+  onOpenCreatorProfile,
+  e2eeKeyRefreshNonce = 0,
   systemPermission = 'default',
   onSyncSystemNotifications,
   selfOnline = false,
@@ -1131,7 +1140,7 @@ export function InboxView({
       const bundle = await fetchPeerE2eeKey(
         activeThread.handle,
         getAuthToken,
-        false,
+        e2eeKeyRefreshNonce > 0,
         activeThread.peerUid
       );
       if (!active) return;
@@ -1150,7 +1159,7 @@ export function InboxView({
     return () => {
       active = false;
     };
-  }, [activeThread?.id, activeThread?.peerUid, activeThread?.handle, activeThread?.isGroup, uid, getAuthToken]);
+  }, [activeThread?.id, activeThread?.peerUid, activeThread?.handle, activeThread?.isGroup, uid, getAuthToken, e2eeKeyRefreshNonce]);
 
   useEffect(() => {
     if (!activeThread || activeThread.isGroup || !activeThread.peerUid) return;
@@ -1697,14 +1706,21 @@ export function InboxView({
                 <ArrowLeft className="w-5 h-5" />
               </button>
 
-              <div className="relative w-10 h-10 rounded-full shrink-0">
-                {activeThread.isGroup && !activeThread.avatarUrl ? (
-                  <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5">
-                    <div className="w-full h-full rounded-full bg-card flex items-center justify-center text-xs font-bold text-white">
-                      <Users className="w-4 h-4 text-vybeCyan" />
-                    </div>
-                  </div>
-                ) : (
+              {!activeThread.isGroup && onOpenCreatorProfile ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenCreatorProfile({
+                      uid: activeThread.peerUid,
+                      handle: activeThread.handle,
+                      name: activeThread.name,
+                      avatarUrl: activeThread.avatarUrl,
+                    })
+                  }
+                  aria-label={`View ${activeThread.name}'s profile`}
+                  title={`View ${activeThread.handle}'s profile`}
+                  className="relative w-10 h-10 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                >
                   <UserAvatar
                     uid={activeThread.peerUid}
                     handle={activeThread.handle}
@@ -1712,32 +1728,86 @@ export function InboxView({
                     src={activeThread.avatarUrl}
                     sizeClass="w-10 h-10"
                   />
-                )}
-                {!activeThread.isGroup && activePresence && (
-                  <span
-                    aria-label={activePresence.online ? 'Online' : 'Offline'}
-                    data-presence={activePresence.online ? 'online' : 'offline'}
-                    title={
-                      activePresence.online
-                        ? 'Online now'
-                        : activePresence.lastSeenAt
-                        ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
-                        : 'Offline'
-                    }
-                    className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
-                      activePresence.online
-                        ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
-                        : 'bg-zinc-500'
-                    }`}
-                  />
-                )}
-              </div>
+                  {activePresence && (
+                    <span
+                      aria-label={activePresence.online ? 'Online' : 'Offline'}
+                      data-presence={activePresence.online ? 'online' : 'offline'}
+                      title={
+                        activePresence.online
+                          ? 'Online now'
+                          : activePresence.lastSeenAt
+                          ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
+                          : 'Offline'
+                      }
+                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                        activePresence.online
+                          ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                          : 'bg-zinc-500'
+                      }`}
+                    />
+                  )}
+                </button>
+              ) : (
+                <div className="relative w-10 h-10 rounded-full shrink-0">
+                  {activeThread.isGroup && !activeThread.avatarUrl ? (
+                    <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5">
+                      <div className="w-full h-full rounded-full bg-card flex items-center justify-center text-xs font-bold text-white">
+                        <Users className="w-4 h-4 text-vybeCyan" />
+                      </div>
+                    </div>
+                  ) : (
+                    <UserAvatar
+                      uid={activeThread.peerUid}
+                      handle={activeThread.handle}
+                      name={activeThread.name}
+                      src={activeThread.avatarUrl}
+                      sizeClass="w-10 h-10"
+                    />
+                  )}
+                  {!activeThread.isGroup && activePresence && (
+                    <span
+                      aria-label={activePresence.online ? 'Online' : 'Offline'}
+                      data-presence={activePresence.online ? 'online' : 'offline'}
+                      title={
+                        activePresence.online
+                          ? 'Online now'
+                          : activePresence.lastSeenAt
+                          ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
+                          : 'Offline'
+                      }
+                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                        activePresence.online
+                          ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                          : 'bg-zinc-500'
+                      }`}
+                    />
+                  )}
+                </div>
+              )}
 
               <div className="min-w-0">
                 <div className="flex items-center gap-1 min-w-0">
-                  <span className="text-sm font-bold text-white truncate">
-                    {activeThread.name}
-                  </span>
+                  {!activeThread.isGroup && onOpenCreatorProfile ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenCreatorProfile({
+                          uid: activeThread.peerUid,
+                          handle: activeThread.handle,
+                          name: activeThread.name,
+                          avatarUrl: activeThread.avatarUrl,
+                        })
+                      }
+                      title={`View ${activeThread.handle}'s profile`}
+                      className="text-sm font-bold text-white hover:text-vybeCyan transition truncate cursor-pointer text-left"
+                    >
+                      {activeThread.name}
+                    </button>
+                  ) : (
+                    <span className="text-sm font-bold text-white truncate">
+                      {activeThread.name}
+                    </span>
+                  )}
                   {!activeThread.isGroup &&
                     isOfficialVybeAccount({
                       uid: activeThread.peerUid,
@@ -1765,9 +1835,26 @@ export function InboxView({
                       </span>
                     </span>
                   )}
-                  <span className="truncate">
-                    {!activeThread.isGroup ? `· ${activeThread.handle}` : activeThread.handle}
-                  </span>
+                  {!activeThread.isGroup && onOpenCreatorProfile ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenCreatorProfile({
+                          uid: activeThread.peerUid,
+                          handle: activeThread.handle,
+                          name: activeThread.name,
+                          avatarUrl: activeThread.avatarUrl,
+                        })
+                      }
+                      className="truncate hover:text-vybeCyan transition cursor-pointer"
+                    >
+                      {`· ${activeThread.handle}`}
+                    </button>
+                  ) : (
+                    <span className="truncate">
+                      {!activeThread.isGroup ? `· ${activeThread.handle}` : activeThread.handle}
+                    </span>
+                  )}
                 </div>
                 <div className="text-[10px] flex items-center gap-1 mt-0.5 truncate">
                   <Lock
@@ -1797,7 +1884,11 @@ export function InboxView({
                 <button
                   type="button"
                   onClick={() =>
-                    onSendGiftToUser({ handle: activeThread.handle, name: activeThread.name })
+                    onSendGiftToUser({
+                      uid: activeThread.peerUid,
+                      handle: activeThread.handle,
+                      name: activeThread.name,
+                    })
                   }
                   aria-label={`Send virtual gift to ${activeThread.handle}`}
                   title="Send Gift"
@@ -2017,19 +2108,60 @@ export function InboxView({
 
                 return (
                   <div key={msg.id} className="flex items-end gap-2 justify-start">
-                    <UserAvatar
-                      uid={msgSenderUid}
-                      handle={msgSenderHandle}
-                      name={msgSenderName}
-                      src={msgSenderAvatarFallback}
-                      sizeClass="w-7 h-7"
-                      className="mb-5 shrink-0"
-                    />
+                    {onOpenCreatorProfile && msgSenderHandle ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenCreatorProfile({
+                            uid: msgSenderUid,
+                            handle: msgSenderHandle,
+                            name: msgSenderName,
+                            avatarUrl: msgSenderAvatarFallback,
+                          })
+                        }
+                        aria-label={`View ${msgSenderName || msgSenderHandle}'s profile`}
+                        className="mb-5 shrink-0 rounded-full cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                      >
+                        <UserAvatar
+                          uid={msgSenderUid}
+                          handle={msgSenderHandle}
+                          name={msgSenderName}
+                          src={msgSenderAvatarFallback}
+                          sizeClass="w-7 h-7"
+                        />
+                      </button>
+                    ) : (
+                      <UserAvatar
+                        uid={msgSenderUid}
+                        handle={msgSenderHandle}
+                        name={msgSenderName}
+                        src={msgSenderAvatarFallback}
+                        sizeClass="w-7 h-7"
+                        className="mb-5 shrink-0"
+                      />
+                    )}
                     <div className="flex flex-col items-start max-w-[78%] min-w-0">
                       <div className="px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed bg-card border border-white/10 text-zinc-100 max-w-full">
                         {activeThread.isGroup && (
                           <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
-                            <span>{msg.sender}</span>
+                            {onOpenCreatorProfile && msgSenderHandle ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenCreatorProfile({
+                                    uid: msgSenderUid,
+                                    handle: msgSenderHandle,
+                                    name: msgSenderName,
+                                    avatarUrl: msgSenderAvatarFallback,
+                                  })
+                                }
+                                className="hover:underline cursor-pointer"
+                              >
+                                {msg.sender}
+                              </button>
+                            ) : (
+                              <span>{msg.sender}</span>
+                            )}
                             {isOfficialVybeAccount({ uid: msg.senderUid, handle: msg.sender }) && (
                               <VerifiedBadge size="xs" isOfficial />
                             )}
@@ -3219,12 +3351,25 @@ export function InboxView({
               >
                 <div className="flex items-center gap-3.5 min-w-0">
                   {/* Avatar + Blue/Grey Online Presence Dot */}
-                  <div className="relative w-12 h-12 rounded-full shrink-0">
-                    {thread.isGroup && !thread.avatarUrl ? (
-                      <div className="w-full h-full rounded-full bg-card border border-white/10 flex items-center justify-center text-xs font-bold text-white">
-                        <Users className="w-5 h-5 text-vybeCyan" />
-                      </div>
-                    ) : (
+                  {!thread.isGroup && onOpenCreatorProfile ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        cancelThreadLongPress();
+                        onOpenCreatorProfile({
+                          uid: thread.peerUid,
+                          handle: thread.handle,
+                          name: thread.name,
+                          avatarUrl: thread.avatarUrl,
+                        });
+                      }}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      aria-label={`View ${thread.name}'s profile`}
+                      title={`View ${thread.handle}'s profile`}
+                      className="relative w-12 h-12 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                    >
                       <UserAvatar
                         uid={thread.peerUid}
                         handle={thread.handle}
@@ -3232,8 +3377,6 @@ export function InboxView({
                         src={thread.avatarUrl}
                         sizeClass="w-12 h-12"
                       />
-                    )}
-                    {!thread.isGroup && (
                       <span
                         aria-label={peerPresence.online ? 'Online' : 'Offline'}
                         data-presence={peerPresence.online ? 'online' : 'offline'}
@@ -3250,21 +3393,81 @@ export function InboxView({
                             : 'bg-zinc-500'
                         }`}
                       />
-                    )}
-                  </div>
+                    </button>
+                  ) : (
+                    <div className="relative w-12 h-12 rounded-full shrink-0">
+                      {thread.isGroup && !thread.avatarUrl ? (
+                        <div className="w-full h-full rounded-full bg-card border border-white/10 flex items-center justify-center text-xs font-bold text-white">
+                          <Users className="w-5 h-5 text-vybeCyan" />
+                        </div>
+                      ) : (
+                        <UserAvatar
+                          uid={thread.peerUid}
+                          handle={thread.handle}
+                          name={thread.name}
+                          src={thread.avatarUrl}
+                          sizeClass="w-12 h-12"
+                        />
+                      )}
+                      {!thread.isGroup && (
+                        <span
+                          aria-label={peerPresence.online ? 'Online' : 'Offline'}
+                          data-presence={peerPresence.online ? 'online' : 'offline'}
+                          title={
+                            peerPresence.online
+                              ? 'Online now'
+                              : peerPresence.lastSeenAt
+                              ? `Offline · Last seen ${formatRelativeLastSeen(peerPresence.lastSeenAt)}`
+                              : 'Offline'
+                          }
+                          className={`absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-[2.5px] border-obsidian ${
+                            peerPresence.online
+                              ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                              : 'bg-zinc-500'
+                          }`}
+                        />
+                      )}
+                    </div>
+                  )}
 
                   {/* Contact Name & Preview */}
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`text-[15px] truncate ${
-                          rowUnread > 0
-                            ? 'font-bold text-white'
-                            : 'font-semibold text-zinc-100'
-                        }`}
-                      >
-                        {thread.name}
-                      </span>
+                      {!thread.isGroup && onOpenCreatorProfile ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cancelThreadLongPress();
+                            onOpenCreatorProfile({
+                              uid: thread.peerUid,
+                              handle: thread.handle,
+                              name: thread.name,
+                              avatarUrl: thread.avatarUrl,
+                            });
+                          }}
+                          onTouchStart={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          title={`View ${thread.handle}'s profile`}
+                          className={`text-[15px] truncate hover:text-vybeCyan transition cursor-pointer text-left ${
+                            rowUnread > 0
+                              ? 'font-bold text-white'
+                              : 'font-semibold text-zinc-100'
+                          }`}
+                        >
+                          {thread.name}
+                        </button>
+                      ) : (
+                        <span
+                          className={`text-[15px] truncate ${
+                            rowUnread > 0
+                              ? 'font-bold text-white'
+                              : 'font-semibold text-zinc-100'
+                          }`}
+                        >
+                          {thread.name}
+                        </span>
+                      )}
                       {!thread.isGroup &&
                         isOfficialVybeAccount({
                           uid: thread.peerUid,
@@ -3298,7 +3501,7 @@ export function InboxView({
                       {rowUnread > 99 ? '99+' : rowUnread}
                     </span>
                   )}
-                  {thread.needsWave ? (
+                  {thread.needsWave && (
                     <button
                       type="button"
                       onClick={(e) => handleWaveHi(e, thread)}
@@ -3307,20 +3510,6 @@ export function InboxView({
                       className="w-10 h-10 rounded-full bg-card border border-white/10 hover:border-vybeCyan/50 hover:bg-surface flex items-center justify-center text-lg transition cursor-pointer"
                     >
                       👋
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleOpenThread(thread.id);
-                        setAttachmentSheetOpen(true);
-                      }}
-                      aria-label={`Send photo or video to ${thread.name}`}
-                      title="Attach photo or video"
-                      className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer"
-                    >
-                      <Camera className="w-5 h-5" />
                     </button>
                   )}
                 </div>

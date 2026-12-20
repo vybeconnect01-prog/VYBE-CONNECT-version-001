@@ -345,6 +345,12 @@ export default function App() {
   const [viewedCreator, setViewedCreator] = useState<CreatorProfileData | null>(null);
   const [viewedCreatorLoading, setViewedCreatorLoading] = useState(false);
   const creatorReturnSectionRef = useRef<AppSection>('home');
+  const creatorReturnInboxThreadIdRef = useRef<string | null>(null);
+  const [e2eeKeyRefreshNonce, setE2eeKeyRefreshNonce] = useState(0);
+  const [requestedPromoteTarget, setRequestedPromoteTarget] = useState<{
+    postId: string;
+    seq: number;
+  } | null>(null);
   const creatorLoadSeqRef = useRef(0);
   const feedScrollTopRef = useRef<number>(0);
   const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
@@ -467,6 +473,7 @@ export default function App() {
   const [commentPostId, setCommentPostId] = useState<string | null>(null);
   const [giftTarget, setGiftTarget] = useState<{
     handle: string;
+    recipientUid?: string;
     isLive: boolean;
     contextType?: 'video' | 'live' | 'profile' | 'chat';
     contextId?: string;
@@ -474,6 +481,7 @@ export default function App() {
   const [confirmGiftPending, setConfirmGiftPending] = useState<{
     gift: GiftTier;
     recipientHandle: string;
+    recipientUid?: string;
     isLive: boolean;
     quantity: number;
     fundingSource: GiftFundingSource;
@@ -758,7 +766,13 @@ export default function App() {
       if (st.activeSection === 'creator_profile') {
         setViewedCreator(null);
         setViewedCreatorLoading(false);
-        setActiveSection(creatorReturnSectionRef.current || 'home');
+        const returnTarget = creatorReturnSectionRef.current || 'home';
+        const returnThreadId = creatorReturnInboxThreadIdRef.current;
+        creatorReturnInboxThreadIdRef.current = null;
+        setActiveSection(returnTarget);
+        if (returnTarget === 'inbox' && returnThreadId) {
+          setPendingInboxThread({ threadId: returnThreadId, seq: Date.now() });
+        }
         pushGuardState();
         return;
       }
@@ -1844,7 +1858,7 @@ export default function App() {
                   peerUid
                 )
               : null;
-            const dec = await decryptDmTextWithKey({
+            let dec = await decryptDmTextWithKey({
               myUid: authUser.uid,
               cipherText: m.text,
               isMe,
@@ -1852,6 +1866,24 @@ export default function App() {
               e2eeIv: m.e2eeIv,
               peerPublicKeyJwk: peerBundle?.publicKeyJwk,
             });
+            if (dec.failed && !shouldFetchPeer) {
+              const fallbackBundle = await fetchPeerE2eeKey(
+                peerHandle,
+                async () => authUser.getIdToken(),
+                true,
+                peerUid
+              );
+              if (fallbackBundle?.publicKeyJwk) {
+                dec = await decryptDmTextWithKey({
+                  myUid: authUser.uid,
+                  cipherText: m.text,
+                  isMe,
+                  e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+                  e2eeIv: m.e2eeIv,
+                  peerPublicKeyJwk: fallbackBundle.publicKeyJwk,
+                });
+              }
+            }
             resolvedTexts.set(m.id, {
               text: dec.text,
               encrypted: true,
@@ -3623,7 +3655,7 @@ export default function App() {
                       peerUid
                     )
                   : null;
-                const dec = await decryptDmTextWithKey({
+                let dec = await decryptDmTextWithKey({
                   myUid: fbUser.uid,
                   cipherText: m.text,
                   isMe,
@@ -3631,6 +3663,24 @@ export default function App() {
                   e2eeIv: m.e2eeIv,
                   peerPublicKeyJwk: peerBundle?.publicKeyJwk,
                 });
+                if (dec.failed && !shouldFetchPeer) {
+                  const fallbackBundle = await fetchPeerE2eeKey(
+                    peerHandle,
+                    async () => fbUser.getIdToken(),
+                    true,
+                    peerUid
+                  );
+                  if (fallbackBundle?.publicKeyJwk) {
+                    dec = await decryptDmTextWithKey({
+                      myUid: fbUser.uid,
+                      cipherText: m.text,
+                      isMe,
+                      e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+                      e2eeIv: m.e2eeIv,
+                      peerPublicKeyJwk: fallbackBundle.publicKeyJwk,
+                    });
+                  }
+                }
                 resolvedTexts.set(m.id, {
                   text: dec.text,
                   encrypted: true,
@@ -5134,7 +5184,7 @@ export default function App() {
                       peerUid
                     )
                   : null;
-                const dec = await decryptDmTextWithKey({
+                let dec = await decryptDmTextWithKey({
                   myUid,
                   cipherText: rawText,
                   isMe: isFromSelf,
@@ -5142,6 +5192,24 @@ export default function App() {
                   e2eeIv,
                   peerPublicKeyJwk: peerBundle?.publicKeyJwk,
                 });
+                if (dec.failed && !shouldFetchPeer) {
+                  const fallbackBundle = await fetchPeerE2eeKey(
+                    peerHandle,
+                    async () => authUser.getIdToken(),
+                    true,
+                    peerUid
+                  );
+                  if (fallbackBundle?.publicKeyJwk) {
+                    dec = await decryptDmTextWithKey({
+                      myUid,
+                      cipherText: rawText,
+                      isMe: isFromSelf,
+                      e2eeSenderPubJwk,
+                      e2eeIv,
+                      peerPublicKeyJwk: fallbackBundle.publicKeyJwk,
+                    });
+                  }
+                }
                 mergeDirectMessagesIntoThreads(
                   [
                     {
@@ -7167,6 +7235,7 @@ export default function App() {
       fundingSource?: GiftFundingSource;
       contextType?: 'video' | 'live' | 'profile' | 'chat';
       contextId?: string;
+      recipientUid?: string;
     }
   ) => {
     if (!economyConfig.giftsVisible && !isLive) return;
@@ -7228,6 +7297,7 @@ export default function App() {
       setConfirmGiftPending({
         gift,
         recipientHandle,
+        recipientUid: options?.recipientUid,
         isLive,
         quantity,
         fundingSource,
@@ -7271,6 +7341,7 @@ export default function App() {
             body: JSON.stringify({
               clientRequestId,
               senderHandle: user.handle,
+              recipientUid: options?.recipientUid,
               recipientHandle,
               giftId: gift.id,
               quantity,
@@ -7307,6 +7378,7 @@ export default function App() {
           void persistGiftEventAndWallet({
             senderUid: fbUser.uid,
             senderHandle: user.handle,
+            recipientUid: options?.recipientUid,
             recipientHandle,
             gift,
             quantity,
@@ -7693,8 +7765,8 @@ export default function App() {
       isPrivate: Boolean(savedServerPost.isPrivate),
       visualTag: `${category} · New Release`,
       themeIndex,
-      likes: 1,
-      liked: true,
+      likes: 0,
+      liked: false,
       saved: false,
       saves: 0,
       shares: 0,
@@ -8166,6 +8238,11 @@ export default function App() {
 
     if (fbUser && !isGroup) {
       try {
+        await initUserE2eeKeys({
+          uid: fbUser.uid,
+          handle: userHandleRef.current || user.handle,
+          getIdToken: async () => fbUser.getIdToken(),
+        });
         let peerBundle = await fetchPeerE2eeKey(
           thread.handle,
           async () => fbUser.getIdToken(),
@@ -8473,12 +8550,18 @@ export default function App() {
       if (!targetThread) return;
       clearPeerE2eeKeyCache(targetThread.peerUid);
       clearPeerE2eeKeyCache(targetThread.handle);
+      await initUserE2eeKeys({
+        uid: fbUser.uid,
+        handle: userHandleRef.current || user.handle,
+        getIdToken: async () => fbUser.getIdToken(),
+      });
       const freshBundle = await fetchPeerE2eeKey(
         targetThread.handle,
         async () => fbUser.getIdToken(),
         true,
         targetThread.peerUid
       );
+      setE2eeKeyRefreshNonce((n) => n + 1);
       let recoveredCount = 0;
       const updatedMsgs = await Promise.all(
         targetThread.messages.map(async (m) => {
@@ -9749,7 +9832,12 @@ export default function App() {
     setViewedCreator(null);
     setViewedCreatorLoading(false);
     const returnTarget = creatorReturnSectionRef.current || 'home';
+    const returnThreadId = creatorReturnInboxThreadIdRef.current;
+    creatorReturnInboxThreadIdRef.current = null;
     setActiveSection(returnTarget);
+    if (returnTarget === 'inbox' && returnThreadId) {
+      setPendingInboxThread({ threadId: returnThreadId, seq: Date.now() });
+    }
     try {
       if (typeof window !== 'undefined' && window.history?.state?.vybeCreatorUid) {
         window.history.back();
@@ -10263,7 +10351,10 @@ export default function App() {
                   onUploadPhoneMusic={(file) => {
                     void handleUploadPhoneMusic(file, undefined, true);
                   }}
-                  onPromoteVideo={() => setActiveSection('creator')}
+                  onPromoteVideo={(postId) => {
+                    setRequestedPromoteTarget({ postId, seq: Date.now() });
+                    setActiveSection('creator');
+                  }}
                   onRecoveredMediaUrl={(postId, patch) => {
                     setPosts((prev) =>
                       prev.map((p) =>
@@ -10592,20 +10683,33 @@ export default function App() {
               requestedThreadTarget={pendingInboxThread}
               onSendGiftToUser={(recipient) => {
                 if (!economyConfig.giftsVisible) return;
-                const matchedThreadId =
-                  threadsRef.current.find(
-                    (t) =>
-                      normalizeHandleValue(t.handle) ===
+                const matchedThread = threadsRef.current.find(
+                  (t) =>
+                    (recipient.uid && t.peerUid === recipient.uid) ||
+                    normalizeHandleValue(t.handle) ===
                       normalizeHandleValue(recipient.handle)
-                  )?.id ||
+                );
+                const matchedThreadId =
+                  matchedThread?.id ||
                   `dm-${recipient.handle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`;
                 setGiftTarget({
                   handle: recipient.handle,
+                  recipientUid: recipient.uid || matchedThread?.peerUid,
                   isLive: false,
                   contextType: 'chat',
                   contextId: matchedThreadId,
                 });
               }}
+              onOpenCreatorProfile={(target) => {
+                creatorReturnSectionRef.current = 'inbox';
+                creatorReturnInboxThreadIdRef.current = activeInboxThreadIdRef.current;
+                openCreatorProfileByHandle(target.handle, {
+                  uid: target.uid,
+                  name: target.name,
+                  avatarUrl: target.avatarUrl,
+                });
+              }}
+              e2eeKeyRefreshNonce={e2eeKeyRefreshNonce}
               systemPermission={systemNotifPermission}
               onSyncSystemNotifications={() => void syncSystemNotifications(true)}
               selfOnline={!selfPresenceInvisible && (Boolean(wsSocket?.readyState === WebSocket.OPEN) || Boolean(fbUser))}
@@ -10790,6 +10894,7 @@ export default function App() {
           {(activeSection === 'creator' || activeSection === 'insights') && (
             <CreatorStudioView
               initialTab={activeSection === 'insights' ? 'insights' : 'studio'}
+              promoRequest={requestedPromoteTarget}
               user={user}
               wallet={wallet}
               posts={posts}
@@ -11127,6 +11232,7 @@ export default function App() {
                 ...options,
                 contextType: giftTarget.contextType,
                 contextId: giftTarget.contextId,
+                recipientUid: giftTarget.recipientUid,
               }
             );
           }
@@ -11201,6 +11307,7 @@ export default function App() {
                       fundingSource: confirmGiftPending.fundingSource,
                       contextType: confirmGiftPending.contextType,
                       contextId: confirmGiftPending.contextId,
+                      recipientUid: confirmGiftPending.recipientUid,
                     }
                   )
                 }

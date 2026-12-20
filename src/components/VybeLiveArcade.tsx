@@ -616,7 +616,7 @@ export function VybeLiveArcade({
                       }`}
                     >
                       <Flame className="w-3.5 h-3.5 inline mr-1" />
-                      Boost @zuri
+                      Boost Team B
                     </button>
                   </div>
                 </div>

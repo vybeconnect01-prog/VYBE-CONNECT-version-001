@@ -308,7 +308,6 @@ export function CreatorInsightsView({
   const [serverReceivedGifts, setServerReceivedGifts] = useState<ReceivedGiftRecord[]>([]);
   const [generatingGiftReport, setGeneratingGiftReport] = useState(false);
   const [reportGeneratedNonce, setReportGeneratedNonce] = useState<number>(0);
-  const [previewWeeklySample, setPreviewWeeklySample] = useState(false);
   const [analyticsRange, setAnalyticsRange] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
   const [serverAnalytics, setServerAnalytics] = useState<CreatorAnalyticsPayload | null>(null);
   const [loadingServerAnalytics, setLoadingServerAnalytics] = useState(false);
@@ -417,89 +416,15 @@ export function CreatorInsightsView({
     return Array.from(byId.values());
   }, [receivedGifts, serverReceivedGifts]);
 
-  const sampleBenchmarkGifts = useMemo<ReceivedGiftRecord[]>(() => {
-    if (!previewWeeklySample || mergedReceivedGifts.length > 0) return [];
-    const now = Date.now();
-    return [
-      {
-        id: 'sample_watch_1',
-        senderHandle: '@amani_vibes',
-        recipientHandle: user.handle,
-        giftId: 'lux_emerald_watch',
-        giftName: 'Emerald Chronograph',
-        emoji: '⌚',
-        quantity: 2,
-        costVc: 12000,
-        grossKes: 15600,
-        creatorShareKes: 10920,
-        platformShareKes: 4680,
-        fundingSource: 'purchased',
-        contextType: 'live',
-        createdAt: new Date(now - 1 * 86_400_000).toISOString(),
-      },
-      {
-        id: 'sample_champagne_2',
-        senderHandle: '@zuri_beats',
-        recipientHandle: user.handle,
-        giftId: 'cel_champagne_toast',
-        giftName: 'Champagne Toast',
-        emoji: '🍾',
-        quantity: 3,
-        costVc: 6000,
-        grossKes: 7800,
-        creatorShareKes: 5460,
-        platformShareKes: 2340,
-        fundingSource: 'purchased',
-        contextType: 'video',
-        createdAt: new Date(now - 2 * 86_400_000).toISOString(),
-      },
-      {
-        id: 'sample_lion_3',
-        senderHandle: '@kairo_nbo',
-        recipientHandle: user.handle,
-        giftId: 'ani_savanna_lion',
-        giftName: 'Savanna Crown Lion',
-        emoji: '🦁',
-        quantity: 1,
-        costVc: 26000,
-        grossKes: 33800,
-        creatorShareKes: 23660,
-        platformShareKes: 10140,
-        fundingSource: 'purchased',
-        contextType: 'live',
-        createdAt: new Date(now - 3 * 86_400_000).toISOString(),
-      },
-      {
-        id: 'sample_rose_4',
-        senderHandle: '@mombasa_wave',
-        recipientHandle: user.handle,
-        giftId: 'lov_velvet_rose',
-        giftName: 'Velvet Rose',
-        emoji: '🌹',
-        quantity: 10,
-        costVc: 1000,
-        grossKes: 1300,
-        creatorShareKes: 910,
-        platformShareKes: 390,
-        fundingSource: 'purchased',
-        contextType: 'chat',
-        createdAt: new Date(now - 4 * 86_400_000).toISOString(),
-      },
-    ];
-  }, [mergedReceivedGifts.length, previewWeeklySample, user.handle]);
-
-  const activeWeeklyGiftSource =
-    mergedReceivedGifts.length > 0 ? mergedReceivedGifts : sampleBenchmarkGifts;
-
   const weeklyGiftReport = useMemo(
     () =>
       buildWeeklyGiftReport({
-        receivedGifts: activeWeeklyGiftSource,
+        receivedGifts: mergedReceivedGifts,
         giftCatalog,
         config: economyConfig,
       }),
     // reportGeneratedNonce refreshes generatedAt timestamp when creator clicks Generate Weekly Report
-    [activeWeeklyGiftSource, economyConfig, giftCatalog, reportGeneratedNonce]
+    [mergedReceivedGifts, economyConfig, giftCatalog, reportGeneratedNonce]
   );
 
   const handleGenerateWeeklyGiftReport = async () => {
@@ -1068,11 +993,6 @@ export function CreatorInsightsView({
                 <span className="px-2 py-0.5 rounded-md bg-vybeCyan/15 border border-vybeCyan/30 text-[10px] font-bold text-vybeCyan font-mono">
                   {weeklyGiftReport.windowStartLabel} – {weeklyGiftReport.windowEndLabel} (7d)
                 </span>
-                {previewWeeklySample && mergedReceivedGifts.length === 0 && (
-                  <span className="px-2 py-0.5 rounded-md bg-vybeCyan/15 border border-vybeCyan/30 text-[10px] font-bold text-vybeCyan">
-                    Sample Benchmark Preview
-                  </span>
-                )}
               </div>
               <p className="text-xs text-zinc-400 mt-1">
                 Rolling 7-day gift counts, total VC received, and estimated creator earnings at{' '}
@@ -1123,30 +1043,9 @@ export function CreatorInsightsView({
                   Host live streams or publish clips on VYBE CONNECT to generate weekly gift performance counts, VC volume, and {economyConfig.creatorSharePercent}% creator earnings.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewWeeklySample(true)}
-                className="min-h-[36px] px-4 py-1.5 rounded-xl bg-card border border-white/15 hover:border-vybeCyan/50 text-xs font-semibold text-zinc-200 hover:text-white cursor-pointer transition"
-              >
-                Preview Sample Weekly Report
-              </button>
             </div>
           ) : (
             <>
-              {previewWeeklySample && mergedReceivedGifts.length === 0 && (
-                <div className="bg-surface border border-amber-400/25 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-amber-200">
-                    Showing illustrative sample gift data while your 7-day gift ledger has 0 entries.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewWeeklySample(false)}
-                    className="font-bold text-vybeCyan hover:underline cursor-pointer"
-                  >
-                    Hide Sample
-                  </button>
-                </div>
-              )}
 
               {/* 4-Card Weekly Gift KPI Summary */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

@@ -2763,6 +2763,7 @@ export function WalletAndGiftStoreView({
 interface CreatorCentreViewProps {
   embedded?: boolean;
   user: UserProfile;
+  promoRequest?: { postId: string; seq: number } | null;
   wallet: WalletState;
   posts: VybePost[];
   withdrawals: WithdrawalRecord[];
@@ -2798,6 +2799,7 @@ const PROMOTE_BOOST_OPTIONS = [
 
 export function CreatorCentreView({
   embedded = false,
+  promoRequest = null,
   user,
   wallet,
   posts,
@@ -2818,8 +2820,14 @@ export function CreatorCentreView({
   onReconcileWithdrawal,
   onOpenInsights,
 }: CreatorCentreViewProps) {
-  const myPosts = posts.filter((p) => p.isMine && p.status === 'published');
-  const promotablePosts = myPosts.length > 0 ? myPosts : posts.filter((p) => p.status === 'published');
+  const myPosts = posts.filter(
+    (p) =>
+      p.status === 'published' &&
+      (Boolean(p.isMine) ||
+        Boolean(user.uid && p.authorUid && p.authorUid === user.uid) ||
+        Boolean(user.handle && p.handle && p.handle.toLowerCase() === user.handle.toLowerCase()))
+  );
+  const promotablePosts = myPosts;
 
   const [grossExampleUsd, setGrossExampleUsd] = useState(100);
   const [streamTab, setStreamTab] = useState<'rewards' | 'promote' | 'shop' | 'brands'>('rewards');
@@ -2831,6 +2839,17 @@ export function CreatorCentreView({
   const [selectedBrandPostId, setSelectedBrandPostId] = useState(promotablePosts[0]?.id ?? '');
   const [actionBusy, setActionBusy] = useState(false);
   const [fanClubHandle, setFanClubHandle] = useState('');
+
+  React.useEffect(() => {
+    if (!promoRequest?.seq) return;
+    setStreamTab('promote');
+    if (
+      promoRequest.postId &&
+      promotablePosts.some((p) => p.id === promoRequest.postId)
+    ) {
+      setSelectedPromoPostId(promoRequest.postId);
+    }
+  }, [promoRequest?.seq, promoRequest?.postId]);
 
   const creatorShareUsd =
     Math.round(grossExampleUsd * (config.creatorSharePercent / 100) * 100) / 100;
@@ -3233,72 +3252,115 @@ export function CreatorCentreView({
 
           {streamTab === 'promote' && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex-1 min-w-[220px]">
-                  <label htmlFor="promo-post-select" className="block text-[11px] font-bold text-zinc-400 mb-1">
-                    Select Video to Boost
-                  </label>
-                  <select
-                    id="promo-post-select"
-                    value={activePromoPostId}
-                    onChange={(e) => setSelectedPromoPostId(e.target.value)}
-                    className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
-                  >
-                    {promotablePosts.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.handle}: {p.caption.slice(0, 48)} ({(p.views ?? 0).toLocaleString()} views)
-                      </option>
-                    ))}
-                  </select>
+              {promotablePosts.length === 0 ? (
+                <div className="rounded-xl border border-white/10 bg-surface p-5 text-center space-y-2">
+                  <div className="text-sm font-bold text-white">No published posts to promote yet</div>
+                  <p className="text-xs text-zinc-400">
+                    Publish a video or photo from your account first, then return here to boost it with real reach.
+                  </p>
                 </div>
-                <div className="text-xs text-zinc-400 font-mono">
-                  Paid Balance: <strong className="text-amber-300">{wallet.purchasedCoins.toLocaleString()} VC</strong>
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex-1 min-w-[220px]">
+                      <label htmlFor="promo-post-select" className="block text-[11px] font-bold text-zinc-400 mb-1">
+                        Select Your Post to Boost
+                      </label>
+                      <select
+                        id="promo-post-select"
+                        value={activePromoPostId}
+                        onChange={(e) => setSelectedPromoPostId(e.target.value)}
+                        className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
+                      >
+                        {promotablePosts.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {(p.caption || 'Untitled post').slice(0, 56)} ({(p.views ?? 0).toLocaleString()} views)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="text-xs text-zinc-400 font-mono">
+                      Paid Balance: <strong className="text-amber-300">{wallet.purchasedCoins.toLocaleString()} VC</strong>
+                    </div>
+                  </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {PROMOTE_BOOST_OPTIONS.map((tier) => {
-                  const chosen = selectedPromoTierId === tier.id;
-                  return (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {PROMOTE_BOOST_OPTIONS.map((tier) => {
+                      const chosen = selectedPromoTierId === tier.id;
+                      return (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          onClick={() => setSelectedPromoTierId(tier.id)}
+                          className={`p-3.5 rounded-xl border text-left transition cursor-pointer ${
+                            chosen
+                              ? 'bg-vybeCyan/12 border-vybeCyan'
+                              : 'bg-surface border-white/10 hover:border-white/25'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-xs font-bold text-white">
+                            <span>{tier.name}</span>
+                            <span className="text-amber-300 font-mono">{tier.vc.toLocaleString()} VC</span>
+                          </div>
+                          <div className="text-[11px] text-emerald-400 font-mono mt-1">
+                            Target up to {tier.estViews.toLocaleString()} views · ${tier.usd}.00 USD budget
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {onPromotePost && (
                     <button
-                      key={tier.id}
                       type="button"
-                      onClick={() => setSelectedPromoTierId(tier.id)}
-                      className={`p-3.5 rounded-xl border text-left transition cursor-pointer ${
-                        chosen
-                          ? 'bg-vybeCyan/12 border-vybeCyan'
-                          : 'bg-surface border-white/10 hover:border-white/25'
-                      }`}
+                      disabled={actionBusy || !activePromoPostId}
+                      onClick={async () => {
+                        if (!activePromoPostId) return;
+                        setActionBusy(true);
+                        try {
+                          await onPromotePost(activePromoPostId, selectedPromoTierId);
+                        } finally {
+                          setActionBusy(false);
+                        }
+                      }}
+                      className="px-5 py-2.5 min-h-[42px] rounded-xl vybe-gradient-bg text-white font-extrabold text-xs hover:brightness-110 disabled:opacity-50 cursor-pointer transition"
                     >
-                      <div className="flex items-center justify-between text-xs font-bold text-white">
-                        <span>{tier.name}</span>
-                        <span className="text-amber-300 font-mono">{tier.vc.toLocaleString()} VC</span>
-                      </div>
-                      <div className="text-[11px] text-emerald-400 font-mono mt-1">
-                        +{tier.estViews.toLocaleString()} est. views · ${tier.usd}.00 USD budget
-                      </div>
+                      Launch Video Promotion Boost
                     </button>
-                  );
-                })}
-              </div>
+                  )}
+                </>
+              )}
 
-              {onPromotePost && (
-                <button
-                  type="button"
-                  disabled={actionBusy || !activePromoPostId}
-                  onClick={async () => {
-                    if (!activePromoPostId) return;
-                    setActionBusy(true);
-                    try {
-                      await onPromotePost(activePromoPostId, selectedPromoTierId);
-                    } finally {
-                      setActionBusy(false);
-                    }
-                  }}
-                  className="px-5 py-2.5 min-h-[42px] rounded-xl vybe-gradient-bg text-white font-extrabold text-xs hover:brightness-110 disabled:opacity-50 cursor-pointer transition"
-                >
-                  Launch Video Promotion Boost
-                </button>
+              {(monetizationOverview?.promotedPosts?.length ?? 0) > 0 && (
+                <div className="pt-3 border-t border-white/10 space-y-2">
+                  <div className="text-xs font-bold text-white">Your Promotions</div>
+                  <div className="space-y-2">
+                    {monetizationOverview!.promotedPosts.map((promo) => {
+                      const tierLabel =
+                        PROMOTE_BOOST_OPTIONS.find((t) => t.id === promo.tierId)?.name ||
+                        promo.tierId;
+                      return (
+                        <div
+                          key={promo.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface border border-white/10 px-3.5 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-white truncate">{tierLabel}</div>
+                            <div className="text-[11px] text-zinc-400 font-mono truncate">
+                              Post {promo.postId} · {promo.status} · ${promo.budgetUsd.toFixed(2)} USD
+                            </div>
+                          </div>
+                          <div className="text-right font-mono text-[11px] shrink-0">
+                            <div className="text-amber-300 font-bold">{promo.coinsVc.toLocaleString()} VC</div>
+                            <div className="text-zinc-400">
+                              {promo.impressionsAdded.toLocaleString()} / {promo.estViews.toLocaleString()} real views
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
             </div>
           )}

@@ -210,7 +210,8 @@ export async function fetchPeerE2eeKey(
   const cacheKey = cleanUid ? `uid:${cleanUid}` : normalized;
   if (!cacheKey) return null;
   const cached = peerKeyCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 60_000) {
+  const ttlMs = cached?.bundle?.publicKeyJwk ? 60_000 : 5_000;
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < ttlMs) {
     return cached.bundle;
   }
   try {
@@ -354,30 +355,53 @@ export async function decryptDmTextWithKey(params: {
   if (!params.cipherText.startsWith(E2EE_PREFIX)) {
     return { text: params.cipherText, decrypted: false };
   }
+  if (!params.e2eeIv) {
+    return {
+      text: 'Encrypted message',
+      decrypted: false,
+      failed: true,
+      errorReason: 'missing_peer_key',
+    };
+  }
+  const candidates = params.isMe
+    ? [params.peerPublicKeyJwk, params.e2eeSenderPubJwk]
+    : [params.e2eeSenderPubJwk, params.peerPublicKeyJwk];
+  const uniqueKeys = Array.from(
+    new Set(candidates.filter((k): k is string => Boolean(k && k.trim())))
+  );
+  if (uniqueKeys.length === 0) {
+    return {
+      text: 'Encrypted message',
+      decrypted: false,
+      failed: true,
+      errorReason: 'missing_peer_key',
+    };
+  }
   try {
     const mine = await getOrCreateIdentityKeyPair(params.myUid);
-    const otherPartyPubJwk = params.isMe
-      ? params.peerPublicKeyJwk
-      : params.e2eeSenderPubJwk || params.peerPublicKeyJwk;
-    if (!otherPartyPubJwk || !params.e2eeIv) {
-      return {
-        text: 'Encrypted message',
-        decrypted: false,
-        failed: true,
-        errorReason: 'missing_peer_key',
-      };
-    }
-    const aesKey = await deriveSharedAesKey(mine.ecdhPrivateKey, otherPartyPubJwk);
     const iv = fromBase64Url(params.e2eeIv);
     const cipherBytes = fromBase64Url(params.cipherText.slice(E2EE_PREFIX.length));
-    const plainBuf = await getSubtle().decrypt(
-      { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
-      aesKey,
-      cipherBytes as Uint8Array<ArrayBuffer>
-    );
+    for (const keyJwk of uniqueKeys) {
+      try {
+        const aesKey = await deriveSharedAesKey(mine.ecdhPrivateKey, keyJwk);
+        const plainBuf = await getSubtle().decrypt(
+          { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+          aesKey,
+          cipherBytes as Uint8Array<ArrayBuffer>
+        );
+        return {
+          text: new TextDecoder().decode(plainBuf),
+          decrypted: true,
+        };
+      } catch {
+        // Try next candidate public key
+      }
+    }
     return {
-      text: new TextDecoder().decode(plainBuf),
-      decrypted: true,
+      text: 'Encrypted message',
+      decrypted: false,
+      failed: true,
+      errorReason: params.cipherText.length > E2EE_PREFIX.length + 12 ? 'key_mismatch' : 'corrupted',
     };
   } catch {
     return {

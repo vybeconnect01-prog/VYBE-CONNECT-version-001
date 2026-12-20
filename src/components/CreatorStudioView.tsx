@@ -23,6 +23,7 @@ import { CreatorCentreView } from './EconomyAndCreatorViews';
 
 interface CreatorStudioViewProps {
   initialTab?: 'studio' | 'insights';
+  promoRequest?: { postId: string; seq: number } | null;
   user: UserProfile;
   wallet: WalletState;
   posts: VybePost[];
@@ -58,6 +59,7 @@ interface CreatorStudioViewProps {
 
 export function CreatorStudioView({
   initialTab = 'studio',
+  promoRequest = null,
   user,
   wallet,
   posts,
@@ -88,6 +90,12 @@ export function CreatorStudioView({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    if (promoRequest?.seq) {
+      setTab('studio');
+    }
+  }, [promoRequest?.seq]);
 
   return (
     <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pt-5 pb-24 lg:pb-8 px-4 lg:px-8">
@@ -141,6 +149,7 @@ export function CreatorStudioView({
         {tab === 'studio' ? (
           <CreatorCentreView
             embedded
+            promoRequest={promoRequest}
             user={user}
             wallet={wallet}
             posts={posts}
