@@ -6308,8 +6308,9 @@ export default function App() {
       }
       setUser((prev) => ({ ...prev, ageVerified: true }));
       setAuthModalOpen(false);
+      setActiveSection('home');
       if (!cred.user.emailVerified) {
-        showToast('Signed in! Verify your email to unlock full cloud sync.', '✉️');
+        showToast('Signed in! Verify your email in Settings to unlock full cloud sync.', '✉️');
       } else {
         showToast('Welcome back to VYBE CONNECT!', '🎉');
       }

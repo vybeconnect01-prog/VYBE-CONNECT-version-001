@@ -1670,6 +1670,7 @@ export function AuthOnboardingModal({
   };
 
   const handleGoogleSignInClick = () => {
+    if (loading || resetBusy) return;
     setLocalError(null);
     setResetSuccessMsg(null);
     onClearError?.();
@@ -1684,6 +1685,7 @@ export function AuthOnboardingModal({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || resetBusy) return;
     setLocalError(null);
     setResetSuccessMsg(null);
     onClearError?.();
@@ -1915,32 +1917,71 @@ export function AuthOnboardingModal({
             )}
 
             {mode === 'signin' ? (
-              onPhoneEmailAuth && (
-                <GoogleSignInButton
-                  label="Continue with Google"
-                  loading={loading && activeAction === 'google'}
+              <div className="space-y-2.5 pt-0.5">
+                <button
+                  type="submit"
                   disabled={!agreed || loading || resetBusy}
-                  onClick={handleGoogleSignInClick}
-                  className="w-full py-3 min-h-[48px] text-sm font-bold shadow-[0_0_24px_rgba(255,255,255,0.12)]"
-                />
-              )
+                  className={`w-full py-3 min-h-[46px] rounded-2xl font-display font-extrabold text-sm inline-flex items-center justify-center gap-2 transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
+                    agreed && !loading && !resetBusy
+                      ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
+                      : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
+                  }`}
+                >
+                  {loading && activeAction === 'email' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Signing In...</span>
+                    </>
+                  ) : (
+                    <span>SIGN IN</span>
+                  )}
+                </button>
+                {onPhoneEmailAuth && (
+                  <>
+                    <div className="flex items-center gap-2.5 py-0.5">
+                      <div className="flex-1 h-px bg-white/10" />
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                        or
+                      </span>
+                      <div className="flex-1 h-px bg-white/10" />
+                    </div>
+                    <GoogleSignInButton
+                      label="Continue with Google"
+                      loading={loading && activeAction === 'google'}
+                      disabled={!agreed || loading || resetBusy}
+                      onClick={handleGoogleSignInClick}
+                      className="w-full py-3 min-h-[48px] text-sm font-bold shadow-[0_0_24px_rgba(255,255,255,0.12)]"
+                    />
+                  </>
+                )}
+              </div>
             ) : (
               <button
                 type="submit"
                 disabled={(mode !== 'reset' && !agreed) || loading || resetBusy}
-                className={`w-full py-3 min-h-[44px] rounded-2xl font-display font-extrabold text-sm transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
+                className={`w-full py-3 min-h-[44px] rounded-2xl font-display font-extrabold text-sm inline-flex items-center justify-center gap-2 transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
                   (mode === 'reset' || agreed) && !loading && !resetBusy
                     ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
                 }`}
               >
-                {mode === 'reset'
-                  ? resetBusy
-                    ? 'Sending Reset Link...'
-                    : 'Send Password Reset Link'
-                  : loading && activeAction === 'email'
-                  ? 'Creating Account...'
-                  : 'Create Account'}
+                {mode === 'reset' ? (
+                  resetBusy ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Sending Reset Link...</span>
+                    </>
+                  ) : (
+                    <span>Send Password Reset Link</span>
+                  )
+                ) : loading && activeAction === 'email' ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Creating Account...</span>
+                  </>
+                ) : (
+                  <span>Create Account</span>
+                )}
               </button>
             )}
 
