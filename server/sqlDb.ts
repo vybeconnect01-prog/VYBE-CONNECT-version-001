@@ -955,6 +955,21 @@ export function getSqlDb(): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS email_delivery_logs (
+      id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      recipient_masked TEXT NOT NULL,
+      recipient_domain TEXT NOT NULL,
+      uid TEXT,
+      provider TEXT NOT NULL,
+      status TEXT NOT NULL,
+      provider_message_id TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_delivery_created ON email_delivery_logs(created_at DESC);
+
     CREATE UNIQUE INDEX IF NOT EXISTS idx_payout_uid_req
     ON payout_receipts(uid, client_request_id)
     WHERE client_request_id IS NOT NULL;

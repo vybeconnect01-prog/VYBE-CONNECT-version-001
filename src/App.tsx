@@ -248,6 +248,16 @@ import {
   isLikelyFirebaseUid,
   normalizeHandleValue,
 } from './utils/conversation';
+import {
+  buildVybeUrl,
+  hasCachedSessionHint,
+  isAppBootedInSession,
+  markAppBootedInSession,
+  parseVybeRoute,
+  readCreatorRouteSnapshot,
+  saveCreatorRouteSnapshot,
+  setCachedSessionHint,
+} from './lib/router';
 
 const EMPTY_WALLET: WalletState = {
   purchasedCoins: 0,
@@ -331,6 +341,17 @@ function encodeAvatarFileToDataUrl(file: File): Promise<string> {
 }
 
 export default function App() {
+  const initialRoute = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? parseVybeRoute(window.location.pathname, window.location.search, window.location.hash)
+        : { section: 'home' as AppSection, hasPaymentCallback: false },
+    []
+  );
+  const [isWarmRefresh] = useState<boolean>(
+    () => isAppBootedInSession() || hasCachedSessionHint()
+  );
+
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
   const [guestViewingLegal, setGuestViewingLegal] = useState(false);
@@ -340,11 +361,24 @@ export default function App() {
   const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  const [activeSection, setActiveSection] = useState<AppSection>('home');
-  const [feedMode, setFeedMode] = useState<FeedMode>('foryou');
-  const [profileTab, setProfileTab] = useState<ProfileTab>('posted');
-  const [viewedCreator, setViewedCreator] = useState<CreatorProfileData | null>(null);
-  const [viewedCreatorLoading, setViewedCreatorLoading] = useState(false);
+  const [activeSection, setActiveSection] = useState<AppSection>(initialRoute.section);
+  const [feedMode, setFeedMode] = useState<FeedMode>(initialRoute.feedMode ?? 'foryou');
+  const [profileTab, setProfileTab] = useState<ProfileTab>(initialRoute.profileTab ?? 'posted');
+  const [viewedCreator, setViewedCreator] = useState<CreatorProfileData | null>(() => {
+    if (initialRoute.section !== 'creator_profile' || !initialRoute.creatorIdentifier) {
+      return null;
+    }
+    return readCreatorRouteSnapshot(initialRoute.creatorIdentifier);
+  });
+  const [viewedCreatorLoading, setViewedCreatorLoading] = useState(
+    initialRoute.section === 'creator_profile'
+  );
+  const creatorRouteIdentifierRef = useRef<string | null>(
+    initialRoute.section === 'creator_profile' ? initialRoute.creatorIdentifier ?? null : null
+  );
+  const creatorRouteUidRef = useRef<string | null>(
+    initialRoute.section === 'creator_profile' ? initialRoute.creatorUid ?? null : null
+  );
   const creatorReturnSectionRef = useRef<AppSection>('home');
   const creatorReturnInboxThreadIdRef = useRef<string | null>(null);
   const [e2eeKeyRefreshNonce, setE2eeKeyRefreshNonce] = useState(0);
@@ -361,6 +395,7 @@ export default function App() {
     if (activeSection !== 'creator_profile' && viewedCreator) {
       setViewedCreator(null);
       setViewedCreatorLoading(false);
+      saveCreatorRouteSnapshot(null);
     }
   }, [activeSection, viewedCreator]);
 
@@ -444,7 +479,7 @@ export default function App() {
 
   const [activePostId, setActivePostId] = useState<string>(INITIAL_POSTS[0]?.id ?? '');
   const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
-  const [discoverQuery, setDiscoverQuery] = useState('');
+  const [discoverQuery, setDiscoverQuery] = useState(initialRoute.query ?? '');
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paypalConfigured, setPaypalConfigured] = useState(false);
@@ -504,7 +539,9 @@ export default function App() {
   const [mobileHubOpen, setMobileHubOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [searchInitialFilter, setSearchInitialFilter] = useState<SearchFilter>('all');
-  const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(null);
+  const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(
+    initialRoute.section === 'communities' ? initialRoute.communityId ?? null : null
+  );
   const [reportTarget, setReportTarget] = useState<{
     type: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
     id: string;
@@ -713,84 +750,75 @@ export default function App() {
     activeInboxThreadId: hardwareBackStateRef.current.activeInboxThreadId,
   };
 
+  const isHandlingPopStateRef = useRef(false);
+  const lastSyncedUrlRef = useRef<string>(
+    typeof window !== 'undefined'
+      ? `${window.location.pathname}${window.location.search}`
+      : '/'
+  );
+  const hasMountedUrlSyncRef = useRef(false);
+
   useEffect(() => {
-    const isAdminUrl = () =>
-      window.location.pathname === '/admin' || window.location.hash === '#admin';
-
-    const pushGuardState = () => {
-      try {
-        if (!isAdminUrl()) {
-          window.history.pushState({ vybeGuard: true }, '', window.location.href);
-        }
-      } catch {
-        // ignore history API errors
-      }
-    };
-
-    if (isAdminUrl()) {
-      setActiveSection('admin');
-    } else if (!window.history.state?.vybeGuard && !window.history.state?.vybeCreatorUid) {
-      pushGuardState();
-    }
-
     const handleHashChange = () => {
-      if (isAdminUrl()) {
+      if (window.location.hash.trim().toLowerCase() === '#admin') {
         setActiveSection('admin');
       }
     };
 
     const handlePopState = () => {
-      if (isAdminUrl()) {
-        setActiveSection('admin');
-        return;
-      }
       const st = hardwareBackStateRef.current;
 
       if (st.exitConfirmOpen) {
         setExitConfirmOpen(false);
-        pushGuardState();
         return;
       }
 
       if (st.hasModalOverlay && dismissTopModalOverlayRef.current()) {
-        pushGuardState();
         return;
       }
 
-      if (st.activeSection === 'inbox' && st.activeInboxThreadId) {
-        setPendingInboxThread({ threadId: '', seq: Date.now() });
-        setActiveInboxThreadId(null);
-        pushGuardState();
-        return;
+      const parsed = parseVybeRoute(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
+      isHandlingPopStateRef.current = true;
+      lastSyncedUrlRef.current = `${window.location.pathname}${window.location.search}`;
+      setActiveSection(parsed.section);
+      if (parsed.feedMode) {
+        setFeedMode(parsed.feedMode);
       }
-
-      if (st.activeSection === 'creator_profile') {
+      if (parsed.profileTab) {
+        setProfileTab(parsed.profileTab);
+      }
+      if (parsed.section === 'discover' || parsed.section === 'sounds') {
+        setDiscoverQuery(parsed.query ?? '');
+      }
+      if (parsed.section === 'communities') {
+        setSelectedCommunityId(parsed.communityId ?? null);
+      }
+      if (parsed.section === 'inbox') {
+        if (parsed.threadId) {
+          setPendingInboxThread({ threadId: parsed.threadId, seq: Date.now() });
+          setActiveInboxThreadId(parsed.threadId);
+        } else {
+          setPendingInboxThread({ threadId: '', seq: Date.now() });
+          setActiveInboxThreadId(null);
+        }
+      }
+      if (parsed.section === 'creator_profile' && parsed.creatorIdentifier) {
+        creatorRouteIdentifierRef.current = parsed.creatorIdentifier;
+        creatorRouteUidRef.current = parsed.creatorUid ?? null;
+        const snap = readCreatorRouteSnapshot(parsed.creatorIdentifier);
+        if (snap) {
+          setViewedCreator(snap);
+        }
+      } else if (parsed.section !== 'creator_profile') {
         setViewedCreator(null);
         setViewedCreatorLoading(false);
-        const returnTarget = creatorReturnSectionRef.current || 'home';
-        const returnThreadId = creatorReturnInboxThreadIdRef.current;
-        creatorReturnInboxThreadIdRef.current = null;
-        setActiveSection(returnTarget);
-        if (returnTarget === 'inbox' && returnThreadId) {
-          setPendingInboxThread({ threadId: returnThreadId, seq: Date.now() });
-        }
-        pushGuardState();
-        return;
+        creatorRouteIdentifierRef.current = null;
+        creatorRouteUidRef.current = null;
       }
-
-      if (st.activeSection !== 'home') {
-        setActiveSection('home');
-        pushGuardState();
-        return;
-      }
-
-      if (st.feedMode !== 'foryou') {
-        setFeedMode('foryou');
-        pushGuardState();
-        return;
-      }
-
-      setExitConfirmOpen(true);
     };
 
     window.addEventListener('hashchange', handleHashChange);
@@ -945,10 +973,16 @@ export default function App() {
   const [pendingInboxThread, setPendingInboxThread] = useState<{
     threadId: string;
     seq: number;
-  } | null>(null);
-  const [activeInboxThreadId, setActiveInboxThreadId] = useState<string | null>(null);
+  } | null>(() =>
+    initialRoute.section === 'inbox' && initialRoute.threadId
+      ? { threadId: initialRoute.threadId, seq: Date.now() }
+      : null
+  );
+  const [activeInboxThreadId, setActiveInboxThreadId] = useState<string | null>(() =>
+    initialRoute.section === 'inbox' && initialRoute.threadId ? initialRoute.threadId : null
+  );
   hardwareBackStateRef.current.activeInboxThreadId = activeInboxThreadId;
-  const activeInboxThreadIdRef = useRef<string | null>(null);
+  const activeInboxThreadIdRef = useRef<string | null>(activeInboxThreadId);
   const activeSectionRef = useRef<AppSection>(activeSection);
   const threadsRef = useRef<DirectMessageThread[]>(threads);
   const unresolvedPeerKeysRef = useRef<Set<string>>(new Set());
@@ -965,6 +999,82 @@ export default function App() {
   useEffect(() => {
     threadsRef.current = threads;
   }, [threads]);
+
+  // URL synchronization: keeps pathname & query params aligned with active route so refreshes preserve exact page/chat/profile/community
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history) return;
+    const creatorId =
+      activeSection === 'creator_profile'
+        ? viewedCreator?.uid ||
+          viewedCreator?.handle ||
+          creatorRouteUidRef.current ||
+          creatorRouteIdentifierRef.current ||
+          null
+        : null;
+    const creatorUid =
+      activeSection === 'creator_profile'
+        ? viewedCreator?.uid || creatorRouteUidRef.current || null
+        : null;
+    const nextUrl = buildVybeUrl({
+      section: activeSection,
+      feedMode,
+      profileTab,
+      threadId: activeSection === 'inbox' ? activeInboxThreadId : null,
+      communityId: activeSection === 'communities' ? selectedCommunityId : null,
+      creatorIdentifier: creatorId,
+      creatorUid,
+      query: activeSection === 'discover' || activeSection === 'sounds' ? discoverQuery : null,
+      preserveSearch: window.location.search,
+    });
+
+    if (!hasMountedUrlSyncRef.current) {
+      hasMountedUrlSyncRef.current = true;
+      lastSyncedUrlRef.current = `${window.location.pathname}${window.location.search}`;
+      // Normalize legacy query routes (e.g. ?openThread=...) without creating extra history entries
+      if (window.location.search.includes('openThread=')) {
+        try {
+          window.history.replaceState({ vybeRoute: true }, '', nextUrl);
+          lastSyncedUrlRef.current = nextUrl;
+        } catch {
+          // ignore history API errors
+        }
+      }
+      return;
+    }
+
+    if (isHandlingPopStateRef.current) {
+      isHandlingPopStateRef.current = false;
+      lastSyncedUrlRef.current = `${window.location.pathname}${window.location.search}`;
+      return;
+    }
+
+    const currentFull = `${window.location.pathname}${window.location.search}`;
+    if (nextUrl === currentFull || nextUrl === lastSyncedUrlRef.current) {
+      return;
+    }
+
+    try {
+      const prevSectionPath = lastSyncedUrlRef.current.split('?')[0];
+      const nextSectionPath = nextUrl.split('?')[0];
+      if (prevSectionPath !== nextSectionPath) {
+        window.history.pushState({ vybeRoute: true }, '', nextUrl);
+      } else {
+        window.history.replaceState({ vybeRoute: true }, '', nextUrl);
+      }
+      lastSyncedUrlRef.current = nextUrl;
+    } catch {
+      // ignore history API errors
+    }
+  }, [
+    activeSection,
+    feedMode,
+    profileTab,
+    activeInboxThreadId,
+    selectedCommunityId,
+    viewedCreator?.uid,
+    viewedCreator?.handle,
+    discoverQuery,
+  ]);
   const [customSounds, setCustomSounds] = useState<string[]>([]);
   const [storedSounds, setStoredSounds] = useState<StoredPlatformSound[]>([]);
   const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
@@ -3146,14 +3256,19 @@ export default function App() {
     const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
       const syncSeq = ++authSyncSeqRef.current;
       const nextUid = currentUser?.uid ?? null;
-      if (prevAuthUidRef.current !== nextUid) {
+      const prevUid = prevAuthUidRef.current;
+      const isAccountSwitch = prevUid !== null && prevUid !== nextUid;
+      if (prevUid !== nextUid) {
         prevAuthUidRef.current = nextUid;
         walletSyncRef.current.setActiveAccount(nextUid);
         setWallet(EMPTY_WALLET);
         setLoginBiometricUnlocked(false);
         setThreads(INITIAL_MESSAGES);
-        setPendingInboxThread(null);
-        setActiveInboxThreadId(null);
+        // Preserve deep-linked / refreshed inbox thread during initial session restoration; only clear on account switch or sign-out
+        if (isAccountSwitch || !nextUid) {
+          setPendingInboxThread(null);
+          setActiveInboxThreadId(null);
+        }
         unresolvedPeerKeysRef.current.clear();
         presenceMapRef.current = {};
         setPresenceMap({});
@@ -3162,6 +3277,8 @@ export default function App() {
       }
       unsubWalletRef.current?.();
       unsubWalletRef.current = null;
+      markAppBootedInSession();
+      setCachedSessionHint(Boolean(currentUser));
       setFbUser(currentUser);
       setAuthInitialized(true);
       if (currentUser) {
@@ -6323,7 +6440,7 @@ export default function App() {
       }
       setUser((prev) => ({ ...prev, ageVerified: true }));
       setAuthModalOpen(false);
-      setActiveSection('home');
+      // Preserve current route if user signed in directly on a sub-page (/discover, /communities, /inbox/:id, /profile, etc.)
       if (!cred.user.emailVerified) {
         showToast('Signed in! Verify your email in Settings to unlock full cloud sync.', '✉️');
       } else {
@@ -6389,19 +6506,83 @@ export default function App() {
           // Non-fatal if profile name update fails
         }
       }
-      let verificationSent = false;
+      const syncedUser = auth.currentUser || cred.user;
+      let verificationNotice = '';
+      let verificationToastIcon = '✉️';
       try {
-        await sendEmailVerification(cred.user);
-        verificationSent = true;
-      } catch {
-        // Non-fatal if verification email throttled
+        let serverHandled = false;
+        try {
+          const idToken = await syncedUser.getIdToken();
+          const emailRes = await fetch('/api/email/send-verification', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+          });
+          const emailData = (await emailRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            status?: string;
+            messageId?: string;
+            message?: string;
+            error?: string;
+            fallbackToFirebaseClient?: boolean;
+          };
+          if (
+            emailRes.ok &&
+            emailData.ok &&
+            emailData.status === 'accepted' &&
+            Boolean(emailData.messageId)
+          ) {
+            serverHandled = true;
+            verificationNotice =
+              emailData.message ||
+              `Account created! Verification email sent to ${cleanEmail} (ID: ${emailData.messageId}). Check your inbox and spam folder.`;
+          } else if (!emailData.fallbackToFirebaseClient && !emailRes.ok) {
+            serverHandled = true;
+            verificationToastIcon = '⚠️';
+            verificationNotice = `Account created, but verification email failed: ${
+              emailData.error || 'Email provider rejected the request.'
+            }`;
+          }
+        } catch {
+          // Network failure reaching optional server email relay — fall back to Firebase Auth client SDK
+        }
+
+        if (!serverHandled) {
+          await sendEmailVerification(syncedUser);
+          void fetch('/api/email/log-auth-attempt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              eventType: 'email_verification',
+              email: cleanEmail,
+              status: 'submitted_enumeration_protected',
+            }),
+          }).catch(() => {});
+          verificationNotice = `Account created! Verification email requested via Firebase for ${cleanEmail}. Check your inbox and spam folder (or Settings → Account Security to resend).`;
+        }
+      } catch (verErr) {
+        const formattedVerErr = formatFirebaseAuthError(verErr, { mode: 'signin' });
+        void fetch('/api/email/log-auth-attempt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            eventType: 'email_verification',
+            email: cleanEmail,
+            status: 'failed',
+            errorCode: formattedVerErr.code || 'verification_send_failed',
+            errorMessage: formattedVerErr.message,
+          }),
+        }).catch(() => {});
+        verificationToastIcon = '⚠️';
+        verificationNotice = `Account created, but verification email could not be sent: ${formattedVerErr.message}`;
       }
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
       } catch {
         // ignore storage restrictions
       }
-      const syncedUser = auth.currentUser || cred.user;
       setFbUser(syncedUser);
       if (cleanDisplayName) {
         setUser((prev) => ({
@@ -6413,12 +6594,7 @@ export default function App() {
         setUser((prev) => ({ ...prev, ageVerified: true }));
       }
       setAuthModalOpen(false);
-      showToast(
-        verificationSent
-          ? 'Account created! Check your inbox to verify your email.'
-          : 'Account created! Open Settings → Account Security to resend the verification email.',
-        '✉️'
-      );
+      showToast(verificationNotice, verificationToastIcon);
     } catch (err) {
       handleAuthErrorDisplay(err, 'signup');
     } finally {
@@ -6426,37 +6602,181 @@ export default function App() {
     }
   };
 
+  const logClientEmailAttempt = (payload: {
+    eventType: 'password_reset' | 'email_verification';
+    email: string;
+    status: 'accepted' | 'failed' | 'submitted_enumeration_protected';
+    errorCode?: string;
+    errorMessage?: string;
+  }) => {
+    void fetch('/api/email/log-auth-attempt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {
+      // Best-effort audit logging only
+    });
+  };
+
   const handlePasswordReset = async (
     email: string
   ): Promise<{ ok: boolean; message: string }> => {
     const cleanEmail = email.trim();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return { ok: false, message: 'Please enter a valid email address.' };
     }
+
+    // 1. Prefer server transactional email relay (Resend/SMTP) when configured so we get real provider acceptance confirmation
+    try {
+      const serverRes = await fetch('/api/email/send-password-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const serverData = (await serverRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: string;
+        messageId?: string;
+        message?: string;
+        error?: string;
+        fallbackToFirebaseClient?: boolean;
+      };
+      if (serverRes.ok && serverData.ok) {
+        const providerConfirmed =
+          serverData.status === 'accepted' && Boolean(serverData.messageId);
+        const msg =
+          serverData.message ||
+          (providerConfirmed
+            ? `Password reset email accepted by provider (ID: ${serverData.messageId}). Check your inbox and spam folder.`
+            : `Reset request processed for ${cleanEmail}. If a password-based account exists, a reset email will be sent.`);
+        showToast(
+          providerConfirmed
+            ? 'Password reset email accepted by provider!'
+            : 'Reset request submitted.',
+          '✉️'
+        );
+        return { ok: true, message: msg };
+      }
+      if (!serverData.fallbackToFirebaseClient && serverRes.status !== 404) {
+        const errMsg =
+          serverData.error || 'Password reset email failed to send. Please try again.';
+        showToast(errMsg, '⚠️');
+        return { ok: false, message: errMsg };
+      }
+    } catch {
+      // Backend email route unreachable — fall back to Firebase Auth client SDK
+    }
+
+    // 2. Fallback: Firebase Auth client SDK (note: Email Enumeration Protection returns 200 even when no password account exists)
     try {
       await sendPasswordResetEmail(auth, cleanEmail);
-      const msg = `Password reset link sent to ${cleanEmail}. Check your inbox and spam folder.`;
-      showToast('Password reset link sent!', '✉️');
+      logClientEmailAttempt({
+        eventType: 'password_reset',
+        email: cleanEmail,
+        status: 'submitted_enumeration_protected',
+      });
+      const msg = `Reset request submitted to Firebase for ${cleanEmail}. Because Firebase protects account privacy, an email is only delivered if a password-based account exists for this address (Google-only accounts do not have a password). Check your inbox and spam folder, or contact vybeconnect01@gmail.com if nothing arrives.`;
+      showToast('Reset request submitted to Firebase.', '📩');
       return { ok: true, message: msg };
     } catch (err) {
       const formatted = formatFirebaseAuthError(err, { mode: 'reset' });
+      logClientEmailAttempt({
+        eventType: 'password_reset',
+        email: cleanEmail,
+        status: 'failed',
+        errorCode: formatted.code || 'password_reset_failed',
+        errorMessage: formatted.message,
+      });
       if (formatted.code === 'auth/user-not-found') {
-        const msg = `If an account exists for ${cleanEmail}, a password reset link has been sent.`;
+        const msg = `If a password-based account exists for ${cleanEmail}, a password reset email will be sent.`;
         return { ok: true, message: msg };
       }
+      showToast(formatted.message, '⚠️');
       return { ok: false, message: formatted.message };
     }
   };
 
-  const handleResendEmailVerification = async () => {
+  const handleResendEmailVerification = async (): Promise<{ ok: boolean; message: string }> => {
     const current = auth.currentUser || fbUser;
-    if (!current) return;
+    if (!current || !current.email) {
+      const msg = 'Please sign in with an email-based account to send a verification email.';
+      showToast(msg, '⚠️');
+      return { ok: false, message: msg };
+    }
+    if (current.emailVerified) {
+      const msg = 'Your email address is already verified.';
+      showToast(msg, '✅');
+      return { ok: true, message: msg };
+    }
+
+    // 1. Prefer server transactional email relay (Resend/SMTP) when configured
+    try {
+      const idToken = await current.getIdToken();
+      const serverRes = await fetch('/api/email/send-verification', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const serverData = (await serverRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        alreadyVerified?: boolean;
+        status?: string;
+        messageId?: string;
+        message?: string;
+        error?: string;
+        fallbackToFirebaseClient?: boolean;
+      };
+      if (
+        serverRes.ok &&
+        serverData.ok &&
+        (serverData.alreadyVerified ||
+          (serverData.status === 'accepted' && Boolean(serverData.messageId)))
+      ) {
+        const msg =
+          serverData.message ||
+          `Verification email sent to ${current.email} (ID: ${serverData.messageId}). Check your inbox and spam folder.`;
+        showToast(
+          serverData.alreadyVerified
+            ? 'Your email address is already verified.'
+            : 'Verification email accepted by provider!',
+          serverData.alreadyVerified ? '✅' : '✉️'
+        );
+        return { ok: true, message: msg };
+      }
+      if (!serverData.fallbackToFirebaseClient && serverRes.status !== 404) {
+        const errMsg =
+          serverData.error || 'Failed to send verification email. Please try again.';
+        showToast(errMsg, '⚠️');
+        return { ok: false, message: errMsg };
+      }
+    } catch {
+      // Backend email route unreachable — fall back to Firebase Auth client SDK
+    }
+
+    // 2. Fallback: Firebase Auth client SDK
     try {
       await sendEmailVerification(current);
-      showToast(`Verification link sent to ${current.email || 'your email'}!`, '✉️');
+      logClientEmailAttempt({
+        eventType: 'email_verification',
+        email: current.email,
+        status: 'submitted_enumeration_protected',
+      });
+      const msg = `Verification email requested via Firebase for ${current.email}. Check your inbox and spam folder (sender: noreply@gen-lang-client-0003053036.firebaseapp.com).`;
+      showToast('Verification request submitted to Firebase.', '📩');
+      return { ok: true, message: msg };
     } catch (err) {
       const formatted = formatFirebaseAuthError(err, { mode: 'signin' });
-      showToast(formatted.message, '⏳');
+      logClientEmailAttempt({
+        eventType: 'email_verification',
+        email: current.email,
+        status: 'failed',
+        errorCode: formatted.code || 'verification_send_failed',
+        errorMessage: formatted.message,
+      });
+      showToast(formatted.message, '⚠️');
+      return { ok: false, message: formatted.message };
     }
   };
 
@@ -9638,26 +9958,11 @@ export default function App() {
       };
 
       setViewedCreator(initialProfile);
+      saveCreatorRouteSnapshot(initialProfile);
+      creatorRouteIdentifierRef.current = initialProfile.uid || cleanHandle;
+      creatorRouteUidRef.current = initialProfile.uid || null;
       setViewedCreatorLoading(true);
       setActiveSection('creator_profile');
-
-      try {
-        if (typeof window !== 'undefined' && window.history?.pushState) {
-          if (!window.history.state?.vybeCreatorUid) {
-            window.history.pushState(
-              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid || cleanHandle },
-              ''
-            );
-          } else {
-            window.history.replaceState(
-              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid || cleanHandle },
-              ''
-            );
-          }
-        }
-      } catch {
-        // ignore history API errors in restricted sandbox
-      }
 
       try {
         const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
@@ -9919,22 +10224,40 @@ export default function App() {
     [followedHandles, handleOpenCreatorProfile, matchCandidates, posts]
   );
 
+  const creatorUrlHydratedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeSection !== 'creator_profile' || !authInitialized || !fbUser) return;
+    const rawIdentifier =
+      creatorRouteIdentifierRef.current ||
+      viewedCreator?.uid ||
+      viewedCreator?.handle ||
+      '';
+    if (!rawIdentifier) return;
+    if (viewedCreator && viewedCreator.posts.length > 0) return;
+    const key = `${fbUser.uid}:${rawIdentifier.toLowerCase()}`;
+    if (creatorUrlHydratedRef.current === key) return;
+    creatorUrlHydratedRef.current = key;
+    const hintUid = creatorRouteUidRef.current || (isLikelyFirebaseUid(rawIdentifier) ? rawIdentifier : '');
+    const handle = rawIdentifier.startsWith('@')
+      ? rawIdentifier
+      : hintUid && rawIdentifier === hintUid
+      ? `@creator_${rawIdentifier.slice(0, 6)}`
+      : `@${rawIdentifier}`;
+    openCreatorProfileByHandle(handle, hintUid ? { uid: hintUid } : undefined);
+  }, [activeSection, authInitialized, fbUser, viewedCreator, openCreatorProfileByHandle]);
+
   const handleCloseCreatorProfile = useCallback(() => {
     setViewedCreator(null);
     setViewedCreatorLoading(false);
+    saveCreatorRouteSnapshot(null);
+    creatorRouteIdentifierRef.current = null;
+    creatorRouteUidRef.current = null;
     const returnTarget = creatorReturnSectionRef.current || 'home';
     const returnThreadId = creatorReturnInboxThreadIdRef.current;
     creatorReturnInboxThreadIdRef.current = null;
     setActiveSection(returnTarget);
     if (returnTarget === 'inbox' && returnThreadId) {
       setPendingInboxThread({ threadId: returnThreadId, seq: Date.now() });
-    }
-    try {
-      if (typeof window !== 'undefined' && window.history?.state?.vybeCreatorUid) {
-        window.history.back();
-      }
-    } catch {
-      // ignore history errors
     }
   }, []);
 
@@ -9973,25 +10296,83 @@ export default function App() {
   };
 
   if (!authInitialized) {
-    return (
-      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
-        <div className="flex flex-col items-center gap-3 animate-pulse">
-          <div className="flex flex-col items-center leading-none">
-            <div className="flex items-center gap-1.5">
-              <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
-                VYBE
-              </span>
-              <span className="font-display font-extrabold text-xl text-vybeCyan tracking-tight">
-                CONNECT
+    // Only display the full-screen splash screen during genuine first startup.
+    // On page refreshes or warm session restoration, preserve the exact current route shell without redirecting or flashing login.
+    if (!isWarmRefresh) {
+      return (
+        <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
+          <div className="flex flex-col items-center gap-3 animate-pulse">
+            <div className="flex flex-col items-center leading-none">
+              <div className="flex items-center gap-1.5">
+                <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
+                  VYBE
+                </span>
+                <span className="font-display font-extrabold text-xl text-vybeCyan tracking-tight">
+                  CONNECT
+                </span>
+              </div>
+              <span className="text-[11px] font-medium lowercase tracking-[0.28em] text-white text-center mt-1">
+                africa
               </span>
             </div>
-            <span className="text-[11px] font-medium lowercase tracking-[0.28em] text-white text-center mt-1">
-              africa
-            </span>
+            <p className="text-xs text-zinc-400 tracking-wide mt-1">
+              WATCH • CONNECT • CHAT • CREATE • EARN
+            </p>
           </div>
-          <p className="text-xs text-zinc-400 tracking-wide mt-1">
-            WATCH • CONNECT • CHAT • CREATE • EARN
-          </p>
+        </div>
+      );
+    }
+
+    return (
+      <div className="relative flex h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
+        <DesktopSidebar
+          activeSection={activeSection}
+          feedMode={feedMode}
+          unreadCount={0}
+          pendingFriendRequestsCount={0}
+          purchasedCoins={0}
+          bonusCoins={0}
+          availableEarningsKes={0}
+          user={user}
+          isAdmin={false}
+          giftsVisible={economyConfig.giftsVisible}
+          onNavigate={setActiveSection}
+          onSwitchFeedMode={setFeedMode}
+          onOpenCreate={() => {}}
+          onOpenTopUp={() => {}}
+        />
+        <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+          <header className="shrink-0 h-12 bg-[#10101B]/95 border-b border-white/10 px-4 flex items-center justify-between">
+            <span className="font-display font-extrabold text-sm text-white">
+              {sectionLabel[activeSection]}
+            </span>
+            <span className="w-4 h-4 rounded-full border-2 border-vybeCyan/30 border-t-vybeCyan animate-spin" />
+          </header>
+          <main className="flex-1 flex items-center justify-center p-6">
+            <div className="flex flex-col items-center gap-3 text-center">
+              <div className="w-7 h-7 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
+              <p className="text-xs font-medium text-zinc-400">
+                Refreshing {sectionLabel[activeSection]}...
+              </p>
+            </div>
+          </main>
+          <nav
+            aria-label="Primary navigation"
+            className="lg:hidden relative z-40 min-h-[58px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-2 grid grid-cols-5 items-center shrink-0"
+          >
+            {(['home', 'discover', 'creator', 'inbox', 'profile'] as AppSection[]).map((sec) => (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => setActiveSection(sec)}
+                className={`text-[10px] font-bold py-2 rounded-lg transition cursor-pointer ${
+                  activeSection === sec ? 'text-vybeCyan' : 'text-zinc-500'
+                }`}
+              >
+                {sectionLabel[sec]}
+              </button>
+            ))}
+          </nav>
         </div>
       </div>
     );
@@ -10692,6 +11073,7 @@ export default function App() {
             <CommunitiesView
               communities={communities}
               initialCommunityId={selectedCommunityId}
+              onActiveCommunityChange={setSelectedCommunityId}
               premiumState={premiumState}
               getAuthToken={getAuthToken}
               onOpenPremium={() => setActiveSection('premium')}

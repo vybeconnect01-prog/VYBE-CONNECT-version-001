@@ -526,6 +526,7 @@ export function MatchView({
 interface CommunitiesViewProps {
   communities: CommunityItem[];
   initialCommunityId?: string | null;
+  onActiveCommunityChange?: (communityId: string | null) => void;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
   onOpenPremium?: () => void;
@@ -549,6 +550,7 @@ interface CommunitiesViewProps {
 export function CommunitiesView({
   communities,
   initialCommunityId = null,
+  onActiveCommunityChange,
   premiumState = null,
   getAuthToken,
   onOpenPremium,
@@ -567,10 +569,12 @@ export function CommunitiesView({
   const isCommunityPremium = Boolean(premiumState?.entitlements?.communityPremium);
 
   useEffect(() => {
-    if (initialCommunityId) {
-      setActiveCommunityId(initialCommunityId);
-    }
+    setActiveCommunityId(initialCommunityId ?? null);
   }, [initialCommunityId]);
+
+  useEffect(() => {
+    onActiveCommunityChange?.(activeCommunityId);
+  }, [activeCommunityId, onActiveCommunityChange]);
   const [showCreate, setShowCreate] = useState(false);
 
   const [newName, setNewName] = useState('');

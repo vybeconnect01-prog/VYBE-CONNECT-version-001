@@ -21,6 +21,18 @@ import {
 } from './server/crypto';
 import { getSqlDb, getSqlDbPath } from './server/sqlDb';
 import {
+  buildPasswordResetEmailContent,
+  buildTestEmailContent,
+  buildVerificationEmailContent,
+  getEmailProviderStatus,
+  isValidEmailAddress,
+  listEmailDeliveryLogs,
+  recordEmailDeliveryLog,
+  resolveAuthorizedActionUrl,
+  sanitizeEmailError,
+  sendTransactionalEmail,
+} from './server/emailService';
+import {
   applyAdminAntiBotReview,
   assessRegistrationAttempt,
   checkAndScoreInteractionRisk,
@@ -5309,6 +5321,295 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
+  // Transactional Email Delivery & Audit Logging Routes
+  app.get(
+    '/api/email/status',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const limitRaw = Number.parseInt(String(req.query.limit || '50'), 10);
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 50;
+      res.json({
+        providerStatus: getEmailProviderStatus(),
+        recentLogs: listEmailDeliveryLogs(limit),
+      });
+    }
+  );
+
+  app.post(
+    '/api/email/test',
+    createRateLimiter(5, 60_000),
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+      if (!isValidEmailAddress(to)) {
+        res.status(400).json({ ok: false, error: 'Please provide a valid recipient email address.' });
+        return;
+      }
+      const status = getEmailProviderStatus();
+      if (!status.configured) {
+        const result = await sendTransactionalEmail({
+          to,
+          ...buildTestEmailContent(req.authUser?.email || 'admin'),
+          eventType: 'admin_test',
+          uid: req.authUser?.uid || null,
+        });
+        res.status(503).json(result);
+        return;
+      }
+      const result = await sendTransactionalEmail({
+        to,
+        ...buildTestEmailContent(req.authUser?.email || 'admin'),
+        eventType: 'admin_test',
+        uid: req.authUser?.uid || null,
+      });
+      res.status(result.ok ? 200 : 502).json(result);
+    }
+  );
+
+  app.post(
+    '/api/email/send-password-reset',
+    createRateLimiter(6, 60_000),
+    async (req: Request, res: Response) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      if (!isValidEmailAddress(email)) {
+        res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+        return;
+      }
+      const providerStatus = getEmailProviderStatus();
+      if (!providerStatus.configured) {
+        recordEmailDeliveryLog({
+          eventType: 'password_reset',
+          recipientEmail: email,
+          provider: 'firebase_auth',
+          status: 'unconfigured',
+          errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          errorMessage: 'Server SMTP/Resend not configured; falling back to Firebase Auth client SDK.',
+        });
+        res.status(503).json({
+          ok: false,
+          fallbackToFirebaseClient: true,
+          code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          error: providerStatus.note,
+        });
+        return;
+      }
+
+      const continueUrl = resolveAuthorizedActionUrl(getSafeAppOrigin(req));
+      const actionSettings = continueUrl ? { url: continueUrl, handleCodeInApp: false } : undefined;
+      let actionLink: string;
+      try {
+        actionLink = actionSettings
+          ? await adminAuth.generatePasswordResetLink(email, actionSettings)
+          : await adminAuth.generatePasswordResetLink(email);
+      } catch (err) {
+        const rawCode =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        if (rawCode === 'auth/user-not-found') {
+          recordEmailDeliveryLog({
+            eventType: 'password_reset',
+            recipientEmail: email,
+            provider: 'firebase_auth',
+            status: 'submitted_enumeration_protected',
+            errorCode: 'auth/user-not-found',
+            errorMessage: 'No password-based user matched (response kept privacy-safe).',
+          });
+          res.json({
+            ok: true,
+            status: 'submitted_enumeration_protected',
+            provider: providerStatus.provider,
+            message: `Reset request processed for ${email}. If a password-based account exists for this address, a reset link will be sent.`,
+          });
+          return;
+        }
+        const safeErr = sanitizeEmailError(err);
+        recordEmailDeliveryLog({
+          eventType: 'password_reset',
+          recipientEmail: email,
+          provider: 'firebase_auth',
+          status: 'failed',
+          errorCode: rawCode || 'FIREBASE_ADMIN_LINK_ERROR',
+          errorMessage: safeErr,
+        });
+        const looksLikeIam =
+          /permission|denied|credential|insufficient|unauthorized|iam/i.test(rawCode + ' ' + safeErr);
+        res.status(looksLikeIam ? 503 : 502).json({
+          ok: false,
+          fallbackToFirebaseClient: looksLikeIam,
+          code: rawCode || 'FIREBASE_ADMIN_LINK_ERROR',
+          error: looksLikeIam
+            ? 'Server Firebase link generation is unavailable (missing Admin IAM role). Falling back to Firebase Auth client SDK.'
+            : `Could not generate password reset link: ${safeErr}`,
+        });
+        return;
+      }
+
+      const content = buildPasswordResetEmailContent(actionLink);
+      const result = await sendTransactionalEmail({
+        to: email,
+        subject: content.subject,
+        text: content.text,
+        html: content.html,
+        eventType: 'password_reset',
+      });
+      if (!result.ok || result.status !== 'accepted' || !result.messageId) {
+        res.status(502).json({
+          ok: false,
+          status: result.status || 'failed',
+          provider: result.provider,
+          code: result.code || 'EMAIL_DELIVERY_NOT_CONFIRMED',
+          error:
+            result.error ||
+            'Email provider did not confirm message acceptance with a message ID.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: 'accepted',
+        provider: result.provider,
+        messageId: result.messageId,
+        message: `Password reset email sent to ${email} (accepted by ${result.provider}, message ID: ${result.messageId}). Check your inbox and spam folder.`,
+      });
+    }
+  );
+
+  app.post(
+    '/api/email/send-verification',
+    createRateLimiter(6, 60_000),
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      const email = req.authUser?.email?.trim() || '';
+      if (!uid || !isValidEmailAddress(email)) {
+        res.status(400).json({ ok: false, error: 'Your signed-in account does not have a valid email address.' });
+        return;
+      }
+      if (req.authUser?.email_verified) {
+        res.json({ ok: true, alreadyVerified: true, status: 'accepted', message: 'Your email address is already verified.' });
+        return;
+      }
+      const providerStatus = getEmailProviderStatus();
+      if (!providerStatus.configured) {
+        recordEmailDeliveryLog({
+          eventType: 'email_verification',
+          recipientEmail: email,
+          uid,
+          provider: 'firebase_auth',
+          status: 'unconfigured',
+          errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          errorMessage: 'Server SMTP/Resend not configured; falling back to Firebase Auth client SDK.',
+        });
+        res.status(503).json({
+          ok: false,
+          fallbackToFirebaseClient: true,
+          code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          error: providerStatus.note,
+        });
+        return;
+      }
+
+      const continueUrl = resolveAuthorizedActionUrl(getSafeAppOrigin(req));
+      const actionSettings = continueUrl ? { url: continueUrl, handleCodeInApp: false } : undefined;
+      let actionLink: string;
+      try {
+        actionLink = actionSettings
+          ? await adminAuth.generateEmailVerificationLink(email, actionSettings)
+          : await adminAuth.generateEmailVerificationLink(email);
+      } catch (err) {
+        const rawCode =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const safeErr = sanitizeEmailError(err);
+        recordEmailDeliveryLog({
+          eventType: 'email_verification',
+          recipientEmail: email,
+          uid,
+          provider: 'firebase_auth',
+          status: 'failed',
+          errorCode: rawCode || 'FIREBASE_ADMIN_LINK_ERROR',
+          errorMessage: safeErr,
+        });
+        const looksLikeIam =
+          /permission|denied|credential|insufficient|unauthorized|iam/i.test(rawCode + ' ' + safeErr);
+        res.status(looksLikeIam ? 503 : 502).json({
+          ok: false,
+          fallbackToFirebaseClient: looksLikeIam,
+          code: rawCode || 'FIREBASE_ADMIN_LINK_ERROR',
+          error: looksLikeIam
+            ? 'Server Firebase link generation is unavailable (missing Admin IAM role). Falling back to Firebase Auth client SDK.'
+            : `Could not generate verification link: ${safeErr}`,
+        });
+        return;
+      }
+
+      const content = buildVerificationEmailContent(actionLink, req.authUser?.name);
+      const result = await sendTransactionalEmail({
+        to: email,
+        subject: content.subject,
+        text: content.text,
+        html: content.html,
+        eventType: 'email_verification',
+        uid,
+      });
+      if (!result.ok || result.status !== 'accepted' || !result.messageId) {
+        res.status(502).json({
+          ok: false,
+          status: result.status || 'failed',
+          provider: result.provider,
+          code: result.code || 'EMAIL_DELIVERY_NOT_CONFIRMED',
+          error:
+            result.error ||
+            'Email provider did not confirm message acceptance with a message ID.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: 'accepted',
+        provider: result.provider,
+        messageId: result.messageId,
+        message: `Verification email sent to ${email} (accepted by ${result.provider}, message ID: ${result.messageId}). Check your inbox and spam folder.`,
+      });
+    }
+  );
+
+  app.post(
+    '/api/email/log-auth-attempt',
+    createRateLimiter(20, 60_000),
+    (req: Request, res: Response) => {
+      const eventType = req.body?.eventType;
+      const status = req.body?.status;
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      if (
+        (eventType !== 'password_reset' && eventType !== 'email_verification') ||
+        (status !== 'accepted' && status !== 'failed' && status !== 'submitted_enumeration_protected') ||
+        !isValidEmailAddress(email)
+      ) {
+        res.status(400).json({ ok: false, error: 'Invalid email log payload.' });
+        return;
+      }
+      const errorCode = typeof req.body?.errorCode === 'string' ? req.body.errorCode : null;
+      const errorMessage = typeof req.body?.errorMessage === 'string' ? req.body.errorMessage : null;
+      const entry = recordEmailDeliveryLog({
+        eventType,
+        recipientEmail: email,
+        provider: 'firebase_auth',
+        status,
+        errorCode,
+        errorMessage,
+      });
+      res.json({ ok: true, id: entry.id });
+    }
+  );
+
   app.get(
     '/api/admin/anti-bot/overview',
     requireFirebaseAuth,
@@ -8862,7 +9163,18 @@ export async function startServer(options?: StartServerOptions) {
     } else {
       const distPath = path.resolve(__dirname, 'dist');
       app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
+      app.get('*', (req, res) => {
+        const reqPath = req.path || '/';
+        if (
+          reqPath.startsWith('/api/') ||
+          reqPath.startsWith('/uploads/') ||
+          reqPath === '/ws' ||
+          reqPath.startsWith('/ws/') ||
+          /\.[a-z0-9]{2,8}$/i.test(reqPath)
+        ) {
+          res.status(404).end();
+          return;
+        }
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }

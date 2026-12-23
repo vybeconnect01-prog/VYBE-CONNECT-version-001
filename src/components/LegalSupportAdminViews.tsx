@@ -664,7 +664,7 @@ interface SettingsAndHelpViewProps {
   isAuthenticated?: boolean;
   userEmail?: string | null;
   emailVerified?: boolean;
-  onResendEmailVerification?: () => Promise<void> | void;
+  onResendEmailVerification?: () => Promise<{ ok: boolean; message: string } | void> | void;
   onCheckEmailVerification?: () => Promise<void> | void;
   onSendPasswordReset?: (email: string) => Promise<{ ok: boolean; message: string }>;
   tickets: SupportTicket[];
@@ -756,6 +756,11 @@ export function SettingsAndHelpView({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [privacyActionBusy, setPrivacyActionBusy] = useState(false);
+  const [securityEmailBusy, setSecurityEmailBusy] = useState<'verify' | 'reset' | null>(null);
+  const [securityEmailFeedback, setSecurityEmailFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setAllowMessagesFrom(user.allowMessagesFrom);
@@ -897,10 +902,36 @@ export function SettingsAndHelpView({
                     {isAuthenticated && !emailVerified && onResendEmailVerification && (
                       <button
                         type="button"
-                        onClick={() => void onResendEmailVerification()}
-                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-vybeCyan/15 border border-vybeCyan/35 text-xs font-bold text-vybeCyan hover:bg-vybeCyan/25 transition cursor-pointer"
+                        disabled={securityEmailBusy !== null}
+                        onClick={() => {
+                          if (securityEmailBusy) return;
+                          setSecurityEmailBusy('verify');
+                          setSecurityEmailFeedback(null);
+                          void Promise.resolve(onResendEmailVerification())
+                            .then((res) => {
+                              if (res && typeof res === 'object' && 'message' in res) {
+                                setSecurityEmailFeedback({
+                                  kind: res.ok ? 'success' : 'error',
+                                  text: res.message,
+                                });
+                              }
+                            })
+                            .catch((err: unknown) => {
+                              setSecurityEmailFeedback({
+                                kind: 'error',
+                                text:
+                                  err instanceof Error && err.message
+                                    ? err.message
+                                    : 'Failed to request verification email.',
+                              });
+                            })
+                            .finally(() => setSecurityEmailBusy(null));
+                        }}
+                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-vybeCyan/15 border border-vybeCyan/35 text-xs font-bold text-vybeCyan hover:bg-vybeCyan/25 transition cursor-pointer disabled:opacity-60"
                       >
-                        Resend Verification Email
+                        {securityEmailBusy === 'verify'
+                          ? 'Sending...'
+                          : 'Resend Verification Email'}
                       </button>
                     )}
                     {isAuthenticated && !emailVerified && onCheckEmailVerification && (
@@ -915,10 +946,34 @@ export function SettingsAndHelpView({
                     {isAuthenticated && userEmail && onSendPasswordReset && (
                       <button
                         type="button"
-                        onClick={() => void onSendPasswordReset(userEmail)}
-                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-zinc-200 hover:bg-white/10 transition cursor-pointer"
+                        disabled={securityEmailBusy !== null}
+                        onClick={() => {
+                          if (securityEmailBusy) return;
+                          setSecurityEmailBusy('reset');
+                          setSecurityEmailFeedback(null);
+                          void onSendPasswordReset(userEmail)
+                            .then((res) => {
+                              setSecurityEmailFeedback({
+                                kind: res.ok ? 'success' : 'error',
+                                text: res.message,
+                              });
+                            })
+                            .catch((err: unknown) => {
+                              setSecurityEmailFeedback({
+                                kind: 'error',
+                                text:
+                                  err instanceof Error && err.message
+                                    ? err.message
+                                    : 'Failed to request password reset email.',
+                              });
+                            })
+                            .finally(() => setSecurityEmailBusy(null));
+                        }}
+                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-zinc-200 hover:bg-white/10 transition cursor-pointer disabled:opacity-60"
                       >
-                        Send Password Reset Email
+                        {securityEmailBusy === 'reset'
+                          ? 'Sending...'
+                          : 'Send Password Reset Email'}
                       </button>
                     )}
                     {onOpenBiometricSecurity && (
@@ -941,6 +996,18 @@ export function SettingsAndHelpView({
                       </button>
                     )}
                   </div>
+                  {securityEmailFeedback && (
+                    <div
+                      role="status"
+                      className={`p-2.5 rounded-xl text-[11px] leading-relaxed border ${
+                        securityEmailFeedback.kind === 'success'
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                          : 'bg-red-500/10 border-red-500/30 text-red-200'
+                      }`}
+                    >
+                      {securityEmailFeedback.text}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -43,7 +43,7 @@ self.addEventListener('push', (event) => {
       renotify: false,
       data: {
         threadId,
-        url: threadId ? `/?openThread=${encodeURIComponent(threadId)}` : '/',
+        url: threadId ? `/inbox/${encodeURIComponent(threadId)}` : '/inbox',
       },
     })
   );
