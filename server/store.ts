@@ -2644,9 +2644,7 @@ export function upsertServerUserAccount(input: {
         ? input.avatarUrl.trim().slice(0, 350_000)
         : undefined;
     const cleanCoverUrl =
-      input.coverUrl === null
-        ? ''
-        : typeof input.coverUrl === 'string'
+      typeof input.coverUrl === 'string' && input.coverUrl.trim().length > 0
         ? input.coverUrl.trim().slice(0, 350_000)
         : undefined;
     const cleanBio =
@@ -2697,7 +2695,7 @@ export function upsertServerUserAccount(input: {
         avatarUrl:
           cleanAvatarUrl !== undefined ? (cleanAvatarUrl || undefined) : existing.avatarUrl,
         coverUrl:
-          cleanCoverUrl !== undefined ? (cleanCoverUrl || undefined) : existing.coverUrl,
+          cleanCoverUrl !== undefined ? cleanCoverUrl : existing.coverUrl,
         bio: cleanBio !== undefined ? cleanBio : existing.bio,
         location: cleanLocation !== undefined ? cleanLocation : existing.location,
         websiteUrl: cleanWebsiteUrl !== undefined ? cleanWebsiteUrl : existing.websiteUrl,

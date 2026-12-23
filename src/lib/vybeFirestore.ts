@@ -216,10 +216,12 @@ export async function ensureUserDocuments(
             : fbUser.photoURL && fbUser.photoURL.startsWith('https://')
             ? fbUser.photoURL
             : undefined,
-        coverUrl:
-          typeof data.coverUrl === 'string' && !data.coverUrl.startsWith('blob:')
-            ? data.coverUrl
-            : undefined,
+        ...(typeof data.coverUrl === 'string' &&
+        data.coverUrl.trim().length > 0 &&
+        !data.coverUrl.startsWith('blob:') &&
+        !data.coverUrl.startsWith('data:')
+          ? { coverUrl: data.coverUrl.trim() }
+          : {}),
         interests: Array.isArray(data.interests) ? data.interests : [],
         followingCount: Number(data.followingCount ?? 0),
         followersCount: String(data.followersCount ?? 0),
@@ -333,9 +335,13 @@ export async function updatePublicProfileInFirestore(
     coverUrl?: string;
     subscriptionTier?: UserProfile['subscriptionTier'];
   }
-) {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const userRef = doc(db, 'users', uid);
+    const cleanCoverUrl =
+      typeof patch.coverUrl === 'string'
+        ? patch.coverUrl.trim()
+        : '';
     const sanitizedPatch = {
       ...patch,
       ...(patch.avatarUrl !== undefined
@@ -345,17 +351,17 @@ export async function updatePublicProfileInFirestore(
                 ? ''
                 : !patch.avatarUrl.startsWith('blob:') &&
                   !patch.avatarUrl.startsWith('data:')
-                ? patch.avatarUrl.slice(0, 1000)
+                ? patch.avatarUrl.slice(0, 2000)
                 : undefined,
           }
         : {}),
       ...(patch.coverUrl !== undefined
         ? {
             coverUrl:
-              patch.coverUrl &&
-              !patch.coverUrl.startsWith('blob:') &&
-              !patch.coverUrl.startsWith('data:')
-                ? patch.coverUrl.slice(0, 1000)
+              cleanCoverUrl &&
+              !cleanCoverUrl.startsWith('blob:') &&
+              !cleanCoverUrl.startsWith('data:')
+                ? cleanCoverUrl.slice(0, 2000)
                 : undefined,
           }
         : {}),
@@ -363,17 +369,22 @@ export async function updatePublicProfileInFirestore(
     const cleanedPatch = Object.fromEntries(
       Object.entries(sanitizedPatch).filter(([, value]) => value !== undefined)
     );
-    if (Object.keys(cleanedPatch).length === 0) return;
+    if (Object.keys(cleanedPatch).length === 0) {
+      return { ok: true };
+    }
     await updateDoc(userRef, {
       ...cleanedPatch,
       updatedAt: serverTimestamp(),
     });
+    return { ok: true };
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
       console.warn('Firestore offline while updating public profile; kept local/backend profile.');
-      return;
+      return { ok: false, error: 'You appear to be offline. Profile changes could not be saved to cloud storage yet.' };
     }
-    console.warn('Firestore profile update skipped:', error);
+    console.warn('Firestore profile update failed:', error);
+    const msg = error instanceof Error ? error.message : 'Unable to save profile update to Firestore.';
+    return { ok: false, error: msg };
   }
 }
 
@@ -432,8 +443,11 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
           ? data.avatarUrl
           : undefined,
       coverUrl:
-        typeof data.coverUrl === 'string' && !data.coverUrl.startsWith('blob:')
-          ? data.coverUrl
+        typeof data.coverUrl === 'string' &&
+        data.coverUrl.trim().length > 0 &&
+        !data.coverUrl.startsWith('blob:') &&
+        !data.coverUrl.startsWith('data:')
+          ? data.coverUrl.trim()
           : undefined,
       avatarInitials:
         typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,

@@ -2654,48 +2654,77 @@ export default function App() {
         showToast('Please select a valid cover image from your gallery.', '⚠️');
         return;
       }
+      if (!fbUser) {
+        showToast('Please sign in to upload and save your cover photo.', '🔐');
+        return;
+      }
       try {
-        const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        const authToken = await fbUser.getIdToken();
         const uploaded = await uploadMediaWithFallback({
           file,
           folder: 'covers',
-          uid: fbUser?.uid ?? null,
+          uid: fbUser.uid,
           fileName: file.name || 'cover.jpg',
           authToken,
           visibility: 'public',
+          requirePersistent: true,
+          throwOnServerError: true,
           compressImage: true,
         });
-        const resolvedUrl = uploaded.url;
-        if (!resolvedUrl) {
-          showToast('Unable to upload cover image. Please retry.', '⚠️');
+        const resolvedUrl = (uploaded.url || '').trim();
+        const isPersistent =
+          Boolean(uploaded.storageBacked) &&
+          resolvedUrl.length > 0 &&
+          !resolvedUrl.startsWith('data:') &&
+          !resolvedUrl.startsWith('blob:');
+        if (!isPersistent) {
+          showToast('Cover image upload failed to save to cloud storage. Please retry.', '⚠️');
           return;
         }
-        const persistentUrl =
-          !resolvedUrl.startsWith('data:') && !resolvedUrl.startsWith('blob:')
-            ? resolvedUrl
-            : undefined;
-        setUser((prev) => ({ ...prev, coverUrl: resolvedUrl }));
-        showToast('Profile cover updated!', '🖼️');
 
-        if (fbUser && persistentUrl) {
-          await updatePublicProfileInFirestore(fbUser.uid, {
-            coverUrl: persistentUrl,
-          });
-          void fetch('/api/economy/profile-sync', {
+        const [fsResult, syncResult] = await Promise.all([
+          updatePublicProfileInFirestore(fbUser.uid, {
+            coverUrl: resolvedUrl,
+          }),
+          fetch('/api/economy/profile-sync', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+              Authorization: `Bearer ${authToken}`,
             },
             body: JSON.stringify({
               handle: user.handle,
               displayName: user.name,
-              coverUrl: persistentUrl,
+              coverUrl: resolvedUrl,
             }),
-          }).catch(() => {});
+          })
+            .then((r) => ({ ok: r.ok }))
+            .catch(() => ({ ok: false })),
+        ]);
+
+        if (!fsResult.ok && !syncResult.ok) {
+          showToast(
+            fsResult.error || 'Cover uploaded, but failed to save to your profile. Please retry.',
+            '⚠️'
+          );
+          return;
         }
-      } catch {
-        showToast('Unable to update cover photo. Please try another image.', '⚠️');
+
+        setUser((prev) => ({ ...prev, coverUrl: resolvedUrl }));
+        if (!fsResult.ok) {
+          showToast(
+            'Cover saved to your account, but Firestore profile sync failed. It will resync online.',
+            '⚠️'
+          );
+        } else {
+          showToast('Profile cover updated!', '🖼️');
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to upload cover photo. Please try another image.';
+        showToast(msg, '⚠️');
       }
     },
     [fbUser, showToast, user.handle, user.name]
@@ -3361,7 +3390,10 @@ export default function App() {
               avatarUrl:
                 profilePatch.avatarUrl ||
                 getSavedProfileAvatar(currentUser.uid) ||
-                prev.avatarUrl,
+                (prev.uid === currentUser.uid ? prev.avatarUrl : undefined),
+              coverUrl:
+                profilePatch.coverUrl ||
+                (prev.uid === currentUser.uid ? prev.coverUrl : undefined),
             }));
             applyFirestoreWalletSnapshot(currentUser.uid, ensured.wallet);
 
@@ -3442,6 +3474,7 @@ export default function App() {
                 handle?: string;
                 displayName?: string;
                 avatarUrl?: string;
+                coverUrl?: string;
                 bio?: string;
                 interests?: string[];
                 verified?: boolean;
@@ -3457,12 +3490,23 @@ export default function App() {
               if (serverOfficial && currentUser.uid) {
                 setRuntimeOfficialVybeUid(currentUser.uid);
               }
+              const cleanServerCover =
+                typeof syncData.account.coverUrl === 'string' &&
+                syncData.account.coverUrl.trim().length > 0 &&
+                !syncData.account.coverUrl.startsWith('blob:') &&
+                !syncData.account.coverUrl.startsWith('data:')
+                  ? syncData.account.coverUrl.trim()
+                  : undefined;
               setUser((prev) => ({
                 ...prev,
                 handle: serverOfficial && syncData.account?.handle ? syncData.account.handle : prev.handle,
                 name: serverOfficial && syncData.account?.displayName ? syncData.account.displayName : prev.name,
                 accountStatus: syncData.account?.accountStatus ?? prev.accountStatus,
                 avatarUrl: syncData.account?.avatarUrl || prev.avatarUrl,
+                coverUrl:
+                  profilePatch.coverUrl ||
+                  cleanServerCover ||
+                  (prev.uid === currentUser.uid ? prev.coverUrl : undefined),
                 bio: syncData.account?.bio || prev.bio,
                 verified: serverVerified !== undefined ? serverVerified : prev.verified,
                 interests:
@@ -3471,6 +3515,25 @@ export default function App() {
                     ? syncData.account.interests
                     : prev.interests,
               }));
+              // Keep Firestore and backend coverUrl in sync when one store has a valid saved cover and the other is missing it
+              if (profilePatch.coverUrl && !cleanServerCover) {
+                void fetch('/api/economy/profile-sync', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    handle: resolvedHandle,
+                    displayName: profilePatch.name || currentUser.displayName,
+                    coverUrl: profilePatch.coverUrl,
+                  }),
+                }).catch(() => {});
+              } else if (!profilePatch.coverUrl && cleanServerCover && canSyncFirestore) {
+                void updatePublicProfileInFirestore(currentUser.uid, {
+                  coverUrl: cleanServerCover,
+                }).catch(() => {});
+              }
             }
           }
           const [followRes, bioStat] = await Promise.all([
@@ -6331,7 +6394,7 @@ export default function App() {
       showToast(
         verificationSent
           ? 'Account created! Check your inbox to verify your email.'
-          : 'Account created! Tap Resend Email in the top banner to verify.',
+          : 'Account created! Open Settings → Account Security to resend the verification email.',
         '✉️'
       );
     } catch (err) {
@@ -9533,6 +9596,8 @@ export default function App() {
           matchCandidate?.bio ||
           `${initialName} is creating on Vybe Connect.`,
         avatarUrl: initialAvatar,
+        coverUrl:
+          knownUid && user.uid && knownUid === user.uid ? user.coverUrl : undefined,
         avatarInitials:
           post.avatarInitials || seedMeta?.avatarInitials || getInitials(initialName),
         verified: Boolean(post.verified || seedMeta?.verified),
@@ -9603,6 +9668,7 @@ export default function App() {
             displayName: string;
             bio: string;
             avatarUrl?: string;
+            coverUrl?: string;
             verified: boolean;
             interests: string[];
             followersCount: number;
@@ -9696,6 +9762,8 @@ export default function App() {
             fsCreator?.bio || srvProfile?.bio || prev.bio;
           const resolvedAvatar =
             srvProfile?.avatarUrl || resolvedDirectoryUser?.avatarUrl || prev.avatarUrl;
+          const resolvedCover =
+            fsCreator?.coverUrl || srvProfile?.coverUrl || prev.coverUrl;
           const resolvedInterests =
             fsCreator?.interests && fsCreator.interests.length > 0
               ? fsCreator.interests
@@ -9710,6 +9778,7 @@ export default function App() {
             name: resolvedName,
             bio: resolvedBio,
             avatarUrl: resolvedAvatar,
+            coverUrl: resolvedCover,
             avatarInitials:
               fsCreator?.avatarInitials || getInitials(resolvedName) || prev.avatarInitials,
             verified: isOfficialVybeAccount({
@@ -10172,30 +10241,6 @@ export default function App() {
             )}
           </div>
         </header>
-
-        {needsEmailVerification && fbUser && (
-          <div className="shrink-0 bg-vybeCyan/10 border-b border-vybeCyan/25 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-100">
-            <span>
-              Verify <strong className="text-vybeCyan">{fbUser.email}</strong> to enable full Firestore cloud sync across devices.
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleResendEmailVerification()}
-                className="px-2.5 py-1 rounded-lg bg-vybeCyan/20 hover:bg-vybeCyan/30 text-vybeCyan font-bold cursor-pointer"
-              >
-                Resend Email
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCheckEmailVerification(false)}
-                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold cursor-pointer"
-              >
-                I Verified, Refresh
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Compact Mobile Top Bar on Secondary Sections */}
         {activeSection !== 'home' &&
@@ -11499,7 +11544,8 @@ export default function App() {
             };
           }
           let nextAvatarUrl = user.avatarUrl;
-          let nextCoverUrl = payload.coverRemoved ? undefined : user.coverUrl;
+          let nextCoverUrl = user.coverUrl;
+          let uploadedNewCoverUrl: string | undefined;
           const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
           if (payload.avatarFile) {
             try {
@@ -11526,25 +11572,46 @@ export default function App() {
             }
           }
           if (payload.coverFile) {
+            if (!fbUser) {
+              return {
+                ok: false,
+                error: 'Please sign in to upload and save your cover photo.',
+              };
+            }
             try {
               const upCover = await uploadMediaWithFallback({
                 file: payload.coverFile,
                 folder: 'covers',
-                uid: fbUser?.uid ?? null,
+                uid: fbUser.uid,
                 fileName: payload.coverFile.name || 'cover.jpg',
                 authToken,
                 visibility: 'public',
+                requirePersistent: true,
+                throwOnServerError: true,
                 compressImage: true,
               });
-              if (upCover.url) {
-                nextCoverUrl = upCover.url;
+              const resolvedCoverUrl = (upCover.url || '').trim();
+              const isPersistentCover =
+                Boolean(upCover.storageBacked) &&
+                resolvedCoverUrl.length > 0 &&
+                !resolvedCoverUrl.startsWith('data:') &&
+                !resolvedCoverUrl.startsWith('blob:');
+              if (!isPersistentCover) {
+                return {
+                  ok: false,
+                  error: 'Cover image upload failed to save to cloud storage. Your existing cover was kept.',
+                };
               }
-            } catch {
-              try {
-                nextCoverUrl = await encodeAvatarFileToDataUrl(payload.coverFile);
-              } catch {
-                // ignore cover encode error
-              }
+              uploadedNewCoverUrl = resolvedCoverUrl;
+              nextCoverUrl = resolvedCoverUrl;
+            } catch (err) {
+              return {
+                ok: false,
+                error:
+                  err instanceof Error && err.message
+                    ? `${err.message} Your existing cover was kept.`
+                    : 'Cover image upload failed. Your existing cover was kept.',
+              };
             }
           }
           const persistentAvatarUrl =
@@ -11552,12 +11619,72 @@ export default function App() {
               ? nextAvatarUrl
               : undefined;
           const persistentCoverUrl =
-            nextCoverUrl && !nextCoverUrl.startsWith('data:') && !nextCoverUrl.startsWith('blob:')
+            uploadedNewCoverUrl ||
+            (nextCoverUrl && !nextCoverUrl.startsWith('data:') && !nextCoverUrl.startsWith('blob:')
               ? nextCoverUrl
-              : undefined;
+              : undefined);
           const displayAvatarUrl = persistentAvatarUrl
             ? `${persistentAvatarUrl}${persistentAvatarUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
             : nextAvatarUrl;
+
+          if (fbUser && uploadedNewCoverUrl) {
+            const fsCoverRes = await updatePublicProfileInFirestore(fbUser.uid, {
+              displayName: nextName,
+              username: nextHandle,
+              bio: payload.bio,
+              interests: payload.interests,
+              avatarInitials: getInitials(nextName),
+              ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
+              coverUrl: uploadedNewCoverUrl,
+            });
+            let backendCoverOk = false;
+            try {
+              const token = authToken || (await fbUser.getIdToken());
+              const syncRes = await fetch('/api/economy/profile-sync', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  handle: nextHandle,
+                  explicitUsernameUpdate: nextHandle.toLowerCase() !== user.handle.toLowerCase(),
+                  displayName: nextName,
+                  bio: payload.bio,
+                  interests: payload.interests,
+                  ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
+                  coverUrl: uploadedNewCoverUrl,
+                }),
+              });
+              if (syncRes.ok) {
+                backendCoverOk = true;
+                const syncData = (await syncRes.json()) as {
+                  account?: { verified?: boolean; handle?: string; coverUrl?: string };
+                };
+                if (syncData.account) {
+                  setUser((prev) => ({
+                    ...prev,
+                    handle: syncData.account?.handle || prev.handle,
+                    coverUrl: uploadedNewCoverUrl || syncData.account?.coverUrl || prev.coverUrl,
+                    verified:
+                      typeof syncData.account?.verified === 'boolean'
+                        ? syncData.account.verified
+                        : prev.verified,
+                  }));
+                }
+              }
+            } catch {
+              // Checked below against fsCoverRes.ok
+            }
+            if (!fsCoverRes.ok && !backendCoverOk) {
+              return {
+                ok: false,
+                error:
+                  fsCoverRes.error ||
+                  'Cover uploaded, but failed to save to your profile. Please retry.',
+              };
+            }
+          }
 
           setUser((prev) => ({
             ...prev,
@@ -11569,7 +11696,7 @@ export default function App() {
             socialLink: payload.socialLink,
             interests: payload.interests,
             avatarUrl: displayAvatarUrl,
-            coverUrl: nextCoverUrl,
+            coverUrl: persistentCoverUrl || prev.coverUrl,
           }));
           setPosts((prev) =>
             prev.map((p) =>
@@ -11591,7 +11718,7 @@ export default function App() {
           }
           setEditProfileOpen(false);
           showToast('Profile updated!', '✨');
-          if (fbUser) {
+          if (fbUser && !uploadedNewCoverUrl) {
             await updatePublicProfileInFirestore(fbUser.uid, {
               displayName: nextName,
               username: nextHandle,
@@ -11599,7 +11726,6 @@ export default function App() {
               interests: payload.interests,
               avatarInitials: getInitials(nextName),
               ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-              ...(persistentCoverUrl ? { coverUrl: persistentCoverUrl } : {}),
             });
             try {
               const token = authToken || (await fbUser.getIdToken());
@@ -11616,17 +11742,17 @@ export default function App() {
                   bio: payload.bio,
                   interests: payload.interests,
                   ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-                  ...(persistentCoverUrl ? { coverUrl: persistentCoverUrl } : {}),
                 }),
               });
               if (syncRes.ok) {
                 const syncData = (await syncRes.json()) as {
-                  account?: { verified?: boolean; handle?: string };
+                  account?: { verified?: boolean; handle?: string; coverUrl?: string };
                 };
                 if (syncData.account) {
                   setUser((prev) => ({
                     ...prev,
                     handle: syncData.account?.handle || prev.handle,
+                    coverUrl: syncData.account?.coverUrl || prev.coverUrl,
                     verified:
                       typeof syncData.account?.verified === 'boolean'
                         ? syncData.account.verified

@@ -3754,7 +3754,11 @@ export async function startServer(options?: StartServerOptions) {
       }
 
       const safeAvatarUrl = sanitizeMediaField(req.body?.avatarUrl);
-      const safeCoverUrl = sanitizeMediaField(req.body?.coverUrl);
+      const rawSafeCoverUrl = sanitizeMediaField(req.body?.coverUrl);
+      const safeCoverUrl =
+        typeof rawSafeCoverUrl === 'string' && rawSafeCoverUrl.trim().length > 0
+          ? rawSafeCoverUrl.trim()
+          : undefined;
       const acct = upsertServerUserAccount({
         uid,
         handle: finalHandle,

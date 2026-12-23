@@ -402,6 +402,7 @@ export function ProfileView({
             <img
               src={user.coverUrl}
               alt={`${user.name} cover`}
+              referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />
           ) : (
