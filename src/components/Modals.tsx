@@ -1599,6 +1599,9 @@ export function TopUpModal({
 }
 
 /* 6. AUTH & 18+ TERMS ACCEPTANCE MODAL */
+export const TERMS_CONSENT_ERROR =
+  'Please agree to our Terms of Service, Privacy Policy and Community Guidelines before continuing.';
+
 interface AuthOnboardingModalProps {
   open: boolean;
   required?: boolean;
@@ -1607,15 +1610,20 @@ interface AuthOnboardingModalProps {
   isUnauthorizedDomainError?: boolean;
   onClose: () => void;
   onClearError?: () => void;
-  onEmailLogin?: (email: string, password: string) => Promise<void> | void;
+  onEmailLogin?: (
+    email: string,
+    password: string,
+    consentAccepted: boolean
+  ) => Promise<void> | void;
   onEmailRegister?: (
     email: string,
     password: string,
-    displayName?: string
+    displayName: string | undefined,
+    consentAccepted: boolean
   ) => Promise<void> | void;
   onPasswordReset?: (email: string) => Promise<{ ok: boolean; message: string }>;
   onEmailAuth?: (email: string, password: string) => void;
-  onPhoneEmailAuth?: (emailHint?: string) => void;
+  onPhoneEmailAuth?: (emailHint: string | undefined, consentAccepted: boolean) => void;
   onOpenLegalPortal: () => void;
 }
 
@@ -1635,7 +1643,7 @@ export function AuthOnboardingModal({
   onOpenLegalPortal,
 }: AuthOnboardingModalProps) {
   const [mode, setMode] = useState<'signin' | 'signup' | 'reset'>('signin');
-  const [agreed, setAgreed] = useState(true);
+  const [agreed, setAgreed] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -1647,6 +1655,7 @@ export function AuthOnboardingModal({
   const [activeAction, setActiveAction] = useState<'google' | 'email' | null>(null);
 
   useEffect(() => {
+    setAgreed(false);
     if (!open) {
       setLocalError(null);
       setResetSuccessMsg(null);
@@ -1675,12 +1684,12 @@ export function AuthOnboardingModal({
     setResetSuccessMsg(null);
     onClearError?.();
     if (!agreed) {
-      setLocalError('Please accept the Terms & confirm you are 18 or older.');
+      setLocalError(TERMS_CONSENT_ERROR);
       return;
     }
     const cleanEmail = email.trim();
     setActiveAction('google');
-    onPhoneEmailAuth?.(cleanEmail.includes('@') ? cleanEmail : undefined);
+    onPhoneEmailAuth?.(cleanEmail.includes('@') ? cleanEmail : undefined, agreed);
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
@@ -1691,13 +1700,13 @@ export function AuthOnboardingModal({
     onClearError?.();
 
     const cleanEmail = email.trim();
-    const emailErr = validateEmailInput(cleanEmail);
-    if (emailErr) {
-      setLocalError(emailErr);
-      return;
-    }
 
     if (mode === 'reset') {
+      const emailErr = validateEmailInput(cleanEmail);
+      if (emailErr) {
+        setLocalError(emailErr);
+        return;
+      }
       if (!onPasswordReset) {
         setLocalError('Password reset is unavailable right now.');
         return;
@@ -1717,7 +1726,13 @@ export function AuthOnboardingModal({
     }
 
     if (!agreed) {
-      setLocalError('Please accept the Terms & confirm you are 18 or older.');
+      setLocalError(TERMS_CONSENT_ERROR);
+      return;
+    }
+
+    const emailErr = validateEmailInput(cleanEmail);
+    if (emailErr) {
+      setLocalError(emailErr);
       return;
     }
 
@@ -1734,7 +1749,7 @@ export function AuthOnboardingModal({
       }
       setActiveAction('email');
       if (onEmailRegister) {
-        await onEmailRegister(cleanEmail, password, cleanName || undefined);
+        await onEmailRegister(cleanEmail, password, cleanName || undefined, agreed);
       } else {
         onEmailAuth?.(cleanEmail, password);
       }
@@ -1748,7 +1763,7 @@ export function AuthOnboardingModal({
     }
     setActiveAction('email');
     if (onEmailLogin) {
-      await onEmailLogin(cleanEmail, password);
+      await onEmailLogin(cleanEmail, password, agreed);
     } else {
       onEmailAuth?.(cleanEmail, password);
     }
@@ -1920,9 +1935,10 @@ export function AuthOnboardingModal({
               <div className="space-y-2.5 pt-0.5">
                 <button
                   type="submit"
-                  disabled={!agreed || loading || resetBusy}
+                  disabled={loading || resetBusy}
+                  aria-disabled={!agreed || loading || resetBusy}
                   className={`w-full py-3 min-h-[46px] rounded-2xl font-display font-extrabold text-sm inline-flex items-center justify-center gap-2 transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
-                    agreed && !loading && !resetBusy
+                    !loading && !resetBusy
                       ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
                       : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
                   }`}
@@ -1948,7 +1964,7 @@ export function AuthOnboardingModal({
                     <GoogleSignInButton
                       label="Continue with Google"
                       loading={loading && activeAction === 'google'}
-                      disabled={!agreed || loading || resetBusy}
+                      disabled={loading || resetBusy}
                       onClick={handleGoogleSignInClick}
                       className="w-full py-3 min-h-[48px] text-sm font-bold shadow-[0_0_24px_rgba(255,255,255,0.12)]"
                     />
@@ -1958,9 +1974,10 @@ export function AuthOnboardingModal({
             ) : (
               <button
                 type="submit"
-                disabled={(mode !== 'reset' && !agreed) || loading || resetBusy}
+                disabled={loading || resetBusy}
+                aria-disabled={(mode !== 'reset' && !agreed) || loading || resetBusy}
                 className={`w-full py-3 min-h-[44px] rounded-2xl font-display font-extrabold text-sm inline-flex items-center justify-center gap-2 transition shadow-[0_0_24px_rgba(124,58,237,0.35)] ${
-                  (mode === 'reset' || agreed) && !loading && !resetBusy
+                  !loading && !resetBusy
                     ? 'bg-vybePurple text-white hover:brightness-110 cursor-pointer'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed shadow-none'
                 }`}
@@ -2000,19 +2017,35 @@ export function AuthOnboardingModal({
         {/* Circular Checkbox */}
         {mode !== 'reset' && (
           <div className="flex items-start gap-3">
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={agreed}
-              onClick={() => setAgreed((a) => !a)}
-              className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 mt-0.5 transition cursor-pointer ${
-                agreed
-                  ? 'bg-vybePurple text-white shadow-[0_0_15px_rgba(124,58,237,0.45)]'
-                  : 'border-2 border-zinc-600 bg-transparent text-transparent'
-              }`}
+            <label
+              htmlFor="vybe-auth-terms-checkbox"
+              className="relative inline-flex items-center justify-center shrink-0 mt-0.5 cursor-pointer"
+              aria-label="Agree to Terms of Service, Privacy Policy and Community Guidelines"
             >
-              <Check className="w-3.5 h-3.5 stroke-[3]" />
-            </button>
+              <input
+                id="vybe-auth-terms-checkbox"
+                type="checkbox"
+                checked={agreed}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAgreed(next);
+                  if (next) {
+                    setLocalError((prev) => (prev === TERMS_CONSENT_ERROR ? null : prev));
+                    onClearError?.();
+                  }
+                }}
+                className="sr-only peer"
+              />
+              <span
+                className={`w-6 h-6 rounded-full flex items-center justify-center transition peer-focus-visible:ring-2 peer-focus-visible:ring-vybeCyan/70 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-[#1C1C2B] ${
+                  agreed
+                    ? 'bg-vybePurple text-white shadow-[0_0_15px_rgba(124,58,237,0.45)]'
+                    : 'border-2 border-zinc-600 bg-transparent text-transparent hover:border-zinc-400'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5 stroke-[3]" />
+              </span>
+            </label>
 
             <p className="text-xs text-zinc-300 leading-relaxed">
               I agree to VYBE CONNECT&apos;s{' '}

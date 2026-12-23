@@ -60,6 +60,7 @@ import {
   GiftTrayModal,
   MobileHubDrawer,
   ReportModal,
+  TERMS_CONSENT_ERROR,
   TopUpModal,
 } from './components/Modals';
 import { ProfileView, ProfileViewerEntry } from './components/ProfileView';
@@ -6268,7 +6269,12 @@ export default function App() {
   };
 
   // Auth Actions
-  const handlePhoneEmailAuth = async (emailHint?: string) => {
+  const handlePhoneEmailAuth = async (emailHint?: string, consentAccepted = false) => {
+    if (!consentAccepted) {
+      setAuthError(TERMS_CONSENT_ERROR);
+      setAuthUnauthorizedDomainError(false);
+      return;
+    }
     setAuthLoading(true);
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
@@ -6292,7 +6298,16 @@ export default function App() {
     }
   };
 
-  const handleEmailLogin = async (email: string, password: string) => {
+  const handleEmailLogin = async (
+    email: string,
+    password: string,
+    consentAccepted = false
+  ) => {
+    if (!consentAccepted) {
+      setAuthError(TERMS_CONSENT_ERROR);
+      setAuthUnauthorizedDomainError(false);
+      return;
+    }
     const cleanEmail = email.trim();
     setAuthLoading(true);
     setAuthError(null);
@@ -6324,8 +6339,14 @@ export default function App() {
   const handleEmailRegister = async (
     email: string,
     password: string,
-    displayName?: string
+    displayName?: string,
+    consentAccepted = false
   ) => {
+    if (!consentAccepted) {
+      setAuthError(TERMS_CONSENT_ERROR);
+      setAuthUnauthorizedDomainError(false);
+      return;
+    }
     const cleanEmail = email.trim();
     const cleanDisplayName = displayName?.trim().slice(0, 60) || '';
     setAuthLoading(true);
@@ -6347,7 +6368,7 @@ export default function App() {
         };
         if (checkData.challenge) {
           pendingChallengeRetryRef.current = () => {
-            void handleEmailRegister(email, password, displayName);
+            void handleEmailRegister(email, password, displayName, consentAccepted);
           };
           setHumanChallengeReason(
             checkData.error || 'Please verify you are human before creating an account.'
@@ -10047,12 +10068,16 @@ export default function App() {
               setAuthError(null);
               setAuthUnauthorizedDomainError(false);
             }}
-            onEmailLogin={(email, password) => handleEmailLogin(email, password)}
-            onEmailRegister={(email, password, displayName) =>
-              handleEmailRegister(email, password, displayName)
+            onEmailLogin={(email, password, consentAccepted) =>
+              handleEmailLogin(email, password, consentAccepted)
+            }
+            onEmailRegister={(email, password, displayName, consentAccepted) =>
+              handleEmailRegister(email, password, displayName, consentAccepted)
             }
             onPasswordReset={(email) => handlePasswordReset(email)}
-            onPhoneEmailAuth={(emailHint) => void handlePhoneEmailAuth(emailHint)}
+            onPhoneEmailAuth={(emailHint, consentAccepted) =>
+              void handlePhoneEmailAuth(emailHint, consentAccepted)
+            }
             onOpenLegalPortal={() => setGuestViewingLegal(true)}
           />
         )}
@@ -11796,12 +11821,16 @@ export default function App() {
           setAuthError(null);
           setAuthUnauthorizedDomainError(false);
         }}
-        onEmailLogin={(email, password) => handleEmailLogin(email, password)}
-        onEmailRegister={(email, password, displayName) =>
-          handleEmailRegister(email, password, displayName)
+        onEmailLogin={(email, password, consentAccepted) =>
+          handleEmailLogin(email, password, consentAccepted)
+        }
+        onEmailRegister={(email, password, displayName, consentAccepted) =>
+          handleEmailRegister(email, password, displayName, consentAccepted)
         }
         onPasswordReset={(email) => handlePasswordReset(email)}
-        onPhoneEmailAuth={(emailHint) => void handlePhoneEmailAuth(emailHint)}
+        onPhoneEmailAuth={(emailHint, consentAccepted) =>
+          void handlePhoneEmailAuth(emailHint, consentAccepted)
+        }
         onOpenLegalPortal={() => {
           setAuthModalOpen(false);
           setActiveSection('legal');
