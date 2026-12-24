@@ -92,6 +92,8 @@ export interface UserAvatarProps {
   isOnline?: boolean;
   showOnlineDot?: boolean;
   onlineDotClassName?: string;
+  loading?: 'eager' | 'lazy';
+  onLoadError?: () => void;
   onClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
 }
 
@@ -108,10 +110,13 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   isOnline = false,
   showOnlineDot = false,
   onlineDotClassName = 'w-2.5 h-2.5 -bottom-0.5 -right-0.5',
+  loading = 'lazy',
+  onLoadError,
   onClick,
 }) => {
   const [tick, setTick] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
+  const retriedUidRef = React.useRef<string>('');
 
   useEffect(() => {
     const bump = () => setTick((t) => t + 1);
@@ -147,8 +152,22 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   }, [resolution.shouldFetch, uid]);
 
   useEffect(() => {
+    retriedUidRef.current = '';
+  }, [uid]);
+
+  useEffect(() => {
     setImgFailed(false);
-  }, [resolution.url]);
+  }, [resolution.url, uid]);
+
+  const handleImageError = () => {
+    const cleanUid = String(uid || '').trim();
+    if (cleanUid && retriedUidRef.current !== cleanUid) {
+      retriedUidRef.current = cleanUid;
+      requestUserAvatarFromFirestore(cleanUid, { force: true });
+    }
+    setImgFailed(true);
+    onLoadError?.();
+  };
 
   const displayAlt = alt || name || handle || 'User avatar';
   const showImage = Boolean(resolution.url) && !imgFailed;
@@ -162,10 +181,10 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
         <img
           src={resolution.url}
           alt={displayAlt}
-          loading="lazy"
+          loading={loading}
           decoding="async"
           referrerPolicy="no-referrer"
-          onError={() => setImgFailed(true)}
+          onError={handleImageError}
           className={`h-full w-full rounded-full object-cover ${imgClassName}`}
         />
       ) : (

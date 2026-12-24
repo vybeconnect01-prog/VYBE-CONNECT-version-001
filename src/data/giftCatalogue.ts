@@ -21,8 +21,12 @@ export const DEFAULT_ECONOMY_CONFIG: EconomyConfig = {
   dailySpendingLimitVc: 20000000,
   monthlySpendingLimitVc: 100000000,
   giftsVisible: true,
-  minWithdrawalKes: 500, // Admin-configurable minimum payout in KES
-  maxWithdrawalKes: 500000, // Per-transaction safety cap in KES
+  minWithdrawalKes: 650, // $5.00 USD equivalent at 130 KES/USD
+  maxWithdrawalKes: 1950000, // $15,000.00 USD equivalent at 130 KES/USD
+  minWithdrawalUsd: 5, // Minimum creator withdrawal: $5 USD
+  maxWithdrawalUsd: 15000, // Maximum creator withdrawal per payout: $15,000 USD
+  withdrawalCooldownDays: 7, // Creators may request withdrawals once every 7 days
+  monthlyAutoPayoutDay: 5, // Automatic payout cycle runs on the 5th of every month
   mpesaFeeKes: 25, // M-Pesa B2C gateway fee in KES
   bankFeeKes: 100, // Kenyan Bank transfer settlement fee in KES
   paypalFeePercent: 2.5, // PayPal Payouts percentage fee

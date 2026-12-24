@@ -78,6 +78,20 @@ function normalizeRemoteAvatarUrl(rawUrl?: unknown): string | null {
   return null;
 }
 
+function extractFirestoreAvatarUrl(data: Record<string, unknown> | undefined): unknown {
+  if (!data) return undefined;
+  if (typeof data.avatarUrl === 'string') {
+    const trimmed = data.avatarUrl.trim();
+    if (trimmed === '') return '';
+    if (normalizeRemoteAvatarUrl(trimmed)) return trimmed;
+  }
+  if (typeof data.photoURL === 'string') {
+    const trimmed = data.photoURL.trim();
+    if (normalizeRemoteAvatarUrl(trimmed)) return trimmed;
+  }
+  return data.avatarUrl;
+}
+
 function setFirestoreAvatarEntry(uid: string, rawAvatarUrl: unknown): boolean {
   const cleanUid = uid.trim();
   if (!cleanUid) return false;
@@ -140,7 +154,7 @@ function startActiveUsersSnapshot(): void {
             }
             return;
           }
-          if (setFirestoreAvatarEntry(docUid, data.avatarUrl)) {
+          if (setFirestoreAvatarEntry(docUid, extractFirestoreAvatarUrl(data))) {
             changed = true;
           }
         });
@@ -150,8 +164,9 @@ function startActiveUsersSnapshot(): void {
       },
       (err) => {
         if (!isFirestoreOfflineError(err)) {
-          // Stop broken listener cleanly; per-UID getDoc fallback continues to work.
+          // Stop broken listener cleanly and wake subscribers so per-UID getDoc fallback runs.
           stopActiveUsersSnapshot();
+          notifySubscribers();
         }
       }
     );
@@ -180,8 +195,19 @@ function ensureAuthWatcher(): void {
       if (nextUid === currentAuthUid) return;
       currentAuthUid = nextUid;
       stopActiveUsersSnapshot();
+      // Drop any empty/error cache entries from before auth settled so mounted avatars retry cleanly.
+      let clearedAny = false;
+      firestoreAvatarCache.forEach((entry, key) => {
+        if (!entry.url && !entry.explicitlyCleared) {
+          firestoreAvatarCache.delete(key);
+          clearedAny = true;
+        }
+      });
       if (nextUid) {
         startActiveUsersSnapshot();
+      }
+      if (clearedAny || nextUid) {
+        notifySubscribers();
       }
     });
   } catch {
@@ -283,13 +309,16 @@ export function getResolvedAvatarFromRegistry(
   };
 }
 
-export function requestUserAvatarFromFirestore(uid: string | null | undefined): void {
+export function requestUserAvatarFromFirestore(
+  uid: string | null | undefined,
+  options?: { force?: boolean }
+): void {
   const cleanUid = String(uid || '').trim();
   if (!isLikelyFirebaseUid(cleanUid) || !isFirestoreReachable()) return;
   if (inFlightFetches.has(cleanUid)) return;
 
   const existing = firestoreAvatarCache.get(cleanUid);
-  if (existing && Date.now() - existing.fetchedAt < FETCH_TTL_MS) return;
+  if (!options?.force && existing && Date.now() - existing.fetchedAt < FETCH_TTL_MS) return;
 
   ensureAuthWatcher();
   const promise = (async () => {
@@ -304,7 +333,7 @@ export function requestUserAvatarFromFirestore(uid: string | null | undefined): 
         return;
       }
       const data = snap.data();
-      if (setFirestoreAvatarEntry(cleanUid, data.avatarUrl)) {
+      if (setFirestoreAvatarEntry(cleanUid, extractFirestoreAvatarUrl(data))) {
         notifySubscribers();
       }
     } catch (error) {
@@ -348,7 +377,7 @@ export function subscribeLivePeerAvatar(uid: string | null | undefined): () => v
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data();
-        if (setFirestoreAvatarEntry(cleanUid, data.avatarUrl)) {
+        if (setFirestoreAvatarEntry(cleanUid, extractFirestoreAvatarUrl(data))) {
           notifySubscribers();
         }
       },

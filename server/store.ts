@@ -50,9 +50,12 @@ import {
   CreatorEarningsLedgerEntry,
   CreatorGiftDashboardData,
   CreatorKycProfile,
+  CreatorSavedPayoutMethod,
   CreatorShopItem,
   DiscoverBoostHistoryEntry,
   DiscoverBoostStatus,
+  PayoutScheduleInfo,
+  PayoutScheduleRunRecord,
   EarningsByGiftBreakdown,
   EarningsSummary,
   EconomyConfig,
@@ -912,7 +915,7 @@ function rowToSocialPost(
     authorUid,
     authorHandle: asStr(row.author_handle),
     authorName: asStr(row.author_name),
-    authorAvatarUrl: directAvatar || joinedAvatar,
+    authorAvatarUrl: joinedAvatar || directAvatar,
     authorVerified,
     authorIsOfficial,
     caption: asStr(row.caption),
@@ -2273,13 +2276,29 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
       ? roundCurrency4(patch.coinToKesRate)
       : roundCurrency4(kesPerUsd / vcPerUsd);
 
+  const minWithdrawalUsd = Math.max(
+    1,
+    roundCurrency2(Number(patch.minWithdrawalUsd ?? current.minWithdrawalUsd ?? 5))
+  );
+  const maxWithdrawalUsd = Math.max(
+    minWithdrawalUsd,
+    Math.min(15000, roundCurrency2(Number(patch.maxWithdrawalUsd ?? current.maxWithdrawalUsd ?? 15000)))
+  );
+  const withdrawalCooldownDays = Math.max(
+    1,
+    Math.min(31, Math.round(Number(patch.withdrawalCooldownDays ?? current.withdrawalCooldownDays ?? 7)))
+  );
+  const monthlyAutoPayoutDay = Math.max(
+    1,
+    Math.min(28, Math.round(Number(patch.monthlyAutoPayoutDay ?? current.monthlyAutoPayoutDay ?? 5)))
+  );
   const minWithdrawalKes = Math.max(
-    50,
-    Math.round(Number(patch.minWithdrawalKes ?? current.minWithdrawalKes ?? 500))
+    Math.round(minWithdrawalUsd * kesPerUsd),
+    Math.round(Number(patch.minWithdrawalKes ?? current.minWithdrawalKes ?? Math.round(minWithdrawalUsd * kesPerUsd)))
   );
   const maxWithdrawalKes = Math.max(
     minWithdrawalKes,
-    Math.round(Number(patch.maxWithdrawalKes ?? current.maxWithdrawalKes ?? 500000))
+    Math.round(Number(patch.maxWithdrawalKes ?? current.maxWithdrawalKes ?? Math.round(maxWithdrawalUsd * kesPerUsd)))
   );
   const mpesaFeeKes = Math.max(0, roundCurrency2(Number(patch.mpesaFeeKes ?? current.mpesaFeeKes ?? 25)));
   const bankFeeKes = Math.max(0, roundCurrency2(Number(patch.bankFeeKes ?? current.bankFeeKes ?? 100)));
@@ -2324,6 +2343,10 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
     ),
     minWithdrawalKes,
     maxWithdrawalKes,
+    minWithdrawalUsd,
+    maxWithdrawalUsd,
+    withdrawalCooldownDays,
+    monthlyAutoPayoutDay,
     mpesaFeeKes,
     bankFeeKes,
     paypalFeePercent,
@@ -5590,6 +5613,388 @@ export function sendAuthoritativeGift(params: {
   });
 }
 
+export function maskPayoutDestination(channel: WithdrawalChannel, destination: string): string {
+  const clean = String(destination || '').trim();
+  if (!clean) return 'Not set';
+  if (channel === 'paypal' || clean.includes('@')) {
+    const [local, domain] = clean.split('@');
+    if (!domain) return `${clean.slice(0, 2)}***`;
+    const visible = local.slice(0, Math.min(2, local.length));
+    return `${visible}***@${domain}`;
+  }
+  if (clean.length <= 4) return `****${clean}`;
+  return `${clean.slice(0, 2)}****${clean.slice(-4)}`;
+}
+
+export function getMonthCycleKey(date: Date = new Date()): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+export function getNextMonthlyPayoutDate(now: Date = new Date(), dayOfMonth = 5): Date {
+  const safeDay = Math.max(1, Math.min(28, Math.round(dayOfMonth)));
+  const thisMonthRun = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), safeDay, 9, 0, 0, 0));
+  if (now.getTime() < thisMonthRun.getTime()) {
+    return thisMonthRun;
+  }
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, safeDay, 9, 0, 0, 0));
+}
+
+export function getNextEligibleWithdrawalDate(
+  lastWithdrawalIso: string | null | undefined,
+  cooldownDays = 7,
+  now: Date = new Date()
+): { eligibleNow: boolean; nextAvailableAt: string } {
+  if (!lastWithdrawalIso) {
+    return { eligibleNow: true, nextAvailableAt: now.toISOString() };
+  }
+  const lastMs = Date.parse(lastWithdrawalIso);
+  if (!Number.isFinite(lastMs)) {
+    return { eligibleNow: true, nextAvailableAt: now.toISOString() };
+  }
+  const safeDays = Math.max(1, Math.round(cooldownDays));
+  const nextMs = lastMs + safeDays * 86_400_000;
+  if (now.getTime() >= nextMs) {
+    return { eligibleNow: true, nextAvailableAt: now.toISOString() };
+  }
+  return { eligibleNow: false, nextAvailableAt: new Date(nextMs).toISOString() };
+}
+
+function rowToSavedPayoutMethod(r: SqlRow): CreatorSavedPayoutMethod {
+  let channelDetails: WithdrawalChannelDetails | undefined;
+  const rawDetails = asOptStr(r.channel_details_json);
+  if (rawDetails) {
+    try {
+      channelDetails = JSON.parse(decryptField(rawDetails)) as WithdrawalChannelDetails;
+    } catch {
+      try {
+        channelDetails = JSON.parse(rawDetails) as WithdrawalChannelDetails;
+      } catch {
+        channelDetails = undefined;
+      }
+    }
+  }
+  return {
+    uid: asStr(r.uid),
+    channel: (asStr(r.channel, 'paypal') as WithdrawalChannel),
+    maskedDestination: asStr(r.masked_destination),
+    channelDetails,
+    verificationStatus: asStr(r.verification_status) === 'verified' ? 'verified' : 'unverified',
+    autoPayoutEnabled: Number(r.auto_payout_enabled ?? 1) === 1,
+    verifiedByUid: asOptStr(r.verified_by_uid),
+    verifiedAt: asOptStr(r.verified_at),
+    createdAt: asStr(r.created_at),
+    updatedAt: asStr(r.updated_at),
+  };
+}
+
+export function getCreatorSavedPayoutMethod(uid: string): CreatorSavedPayoutMethod | null {
+  const row = getSqlDb()
+    .prepare('SELECT * FROM creator_payout_methods WHERE uid = ? LIMIT 1')
+    .get(uid) as SqlRow | undefined;
+  return row ? rowToSavedPayoutMethod(row) : null;
+}
+
+export function getCreatorSavedPayoutMethodInternal(
+  uid: string
+): (CreatorSavedPayoutMethod & { destination: string }) | null {
+  const row = getSqlDb()
+    .prepare('SELECT * FROM creator_payout_methods WHERE uid = ? LIMIT 1')
+    .get(uid) as SqlRow | undefined;
+  if (!row) return null;
+  const base = rowToSavedPayoutMethod(row);
+  return {
+    ...base,
+    destination: decryptField(asStr(row.destination)),
+  };
+}
+
+export function upsertCreatorSavedPayoutMethod(params: {
+  uid: string;
+  channel: WithdrawalChannel;
+  destination: string;
+  channelDetails?: WithdrawalChannelDetails;
+  autoPayoutEnabled?: boolean;
+}): CreatorSavedPayoutMethod {
+  const db = getSqlDb();
+  const nowIso = new Date().toISOString();
+  const cleanDest = String(params.destination || '').trim().slice(0, 120);
+  const masked = maskPayoutDestination(params.channel, cleanDest);
+  const encryptedDest = encryptField(cleanDest);
+  const safeDetails: WithdrawalChannelDetails | undefined = params.channelDetails
+    ? {
+        ...params.channelDetails,
+        accountNumberLast4:
+          params.channelDetails.accountNumberLast4 ||
+          (params.channel === 'bank' ? cleanDest.slice(-4) : undefined),
+        paypalEmail: params.channel === 'paypal' ? masked : undefined,
+        phone: params.channel === 'mpesa' ? masked : undefined,
+      }
+    : undefined;
+  const encryptedDetails = safeDetails ? encryptField(JSON.stringify(safeDetails)) : null;
+
+  const existing = db
+    .prepare('SELECT * FROM creator_payout_methods WHERE uid = ? LIMIT 1')
+    .get(params.uid) as SqlRow | undefined;
+
+  // Reset verification only when destination or channel changes.
+  const sameDestination =
+    existing &&
+    asStr(existing.channel) === params.channel &&
+    decryptField(asStr(existing.destination)) === cleanDest;
+  const nextVerification: 'unverified' | 'verified' = sameDestination && asStr(existing?.verification_status) === 'verified'
+    ? 'verified'
+    : 'unverified';
+  const nextAuto = typeof params.autoPayoutEnabled === 'boolean'
+    ? (params.autoPayoutEnabled ? 1 : 0)
+    : existing
+      ? Number(existing.auto_payout_enabled ?? 1)
+      : 1;
+  const verifiedBy = nextVerification === 'verified' ? asOptStr(existing?.verified_by_uid) ?? null : null;
+  const verifiedAt = nextVerification === 'verified' ? asOptStr(existing?.verified_at) ?? null : null;
+
+  db.prepare(
+    `INSERT INTO creator_payout_methods (
+      uid, channel, destination, channel_details_json, masked_destination,
+      verification_status, auto_payout_enabled, verified_by_uid, verified_at,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(uid) DO UPDATE SET
+      channel = excluded.channel,
+      destination = excluded.destination,
+      channel_details_json = excluded.channel_details_json,
+      masked_destination = excluded.masked_destination,
+      verification_status = excluded.verification_status,
+      auto_payout_enabled = excluded.auto_payout_enabled,
+      verified_by_uid = excluded.verified_by_uid,
+      verified_at = excluded.verified_at,
+      updated_at = excluded.updated_at`
+  ).run(
+    params.uid,
+    params.channel,
+    encryptedDest,
+    encryptedDetails,
+    masked,
+    nextVerification,
+    nextAuto,
+    verifiedBy,
+    verifiedAt,
+    existing ? asStr(existing.created_at, nowIso) : nowIso,
+    nowIso
+  );
+
+  return getCreatorSavedPayoutMethod(params.uid)!;
+}
+
+export function adminVerifyCreatorPayoutMethod(params: {
+  uid: string;
+  verified: boolean;
+  actorUid: string;
+}): CreatorSavedPayoutMethod | null {
+  const db = getSqlDb();
+  const existing = db
+    .prepare('SELECT uid FROM creator_payout_methods WHERE uid = ? LIMIT 1')
+    .get(params.uid) as SqlRow | undefined;
+  if (!existing) return null;
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `UPDATE creator_payout_methods
+     SET verification_status = ?, verified_by_uid = ?, verified_at = ?, updated_at = ?
+     WHERE uid = ?`
+  ).run(
+    params.verified ? 'verified' : 'unverified',
+    params.verified ? params.actorUid : null,
+    params.verified ? nowIso : null,
+    nowIso,
+    params.uid
+  );
+  return getCreatorSavedPayoutMethod(params.uid);
+}
+
+export function listAllCreatorSavedPayoutMethods(limit = 150): CreatorSavedPayoutMethod[] {
+  const rows = getSqlDb()
+    .prepare('SELECT * FROM creator_payout_methods ORDER BY updated_at DESC LIMIT ?')
+    .all(limit) as SqlRow[];
+  return rows.map(rowToSavedPayoutMethod);
+}
+
+export function getLastCreatorWithdrawalAt(uid: string): string | null {
+  const row = getSqlDb()
+    .prepare(
+      `SELECT created_at FROM payout_receipts
+       WHERE uid = ? AND status IN ('pending', 'under_review', 'processing', 'completed')
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(uid) as SqlRow | undefined;
+  return row ? asOptStr(row.created_at) ?? null : null;
+}
+
+export function getLastCreatorCompletedPayoutAt(uid: string): string | null {
+  const row = getSqlDb()
+    .prepare(
+      `SELECT COALESCE(updated_at, created_at) AS paid_at FROM payout_receipts
+       WHERE uid = ? AND status = 'completed'
+       ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1`
+    )
+    .get(uid) as SqlRow | undefined;
+  return row ? asOptStr(row.paid_at) ?? null : null;
+}
+
+export function hasCreatorMonthlyPayout(uid: string, cycleKey: string): boolean {
+  const prefix = `auto_monthly_${uid}_${cycleKey}`;
+  const row = getSqlDb()
+    .prepare(
+      `SELECT id FROM payout_receipts
+       WHERE uid = ? AND client_request_id = ?
+         AND status IN ('pending', 'under_review', 'processing', 'completed')
+       LIMIT 1`
+    )
+    .get(uid, prefix) as SqlRow | undefined;
+  return Boolean(row);
+}
+
+export function hasCompletedMonthlyCycleRun(cycleKey: string): boolean {
+  const row = getSqlDb()
+    .prepare(
+      `SELECT id FROM payout_schedule_runs
+       WHERE cycle_key = ? AND mode IN ('live', 'sandbox', 'queued')
+         AND status IN ('completed', 'completed_with_errors')
+       LIMIT 1`
+    )
+    .get(cycleKey) as SqlRow | undefined;
+  return Boolean(row);
+}
+
+function rowToPayoutScheduleRun(r: SqlRow): PayoutScheduleRunRecord {
+  let details: PayoutScheduleRunRecord['details'];
+  const raw = asOptStr(r.details_json);
+  if (raw) {
+    try {
+      details = JSON.parse(raw) as PayoutScheduleRunRecord['details'];
+    } catch {
+      details = undefined;
+    }
+  }
+  return {
+    id: asStr(r.id),
+    cycleKey: asStr(r.cycle_key),
+    mode: asStr(r.mode, 'dry_run') as PayoutScheduleRunRecord['mode'],
+    triggerSource: asStr(r.trigger_source, 'scheduler') as PayoutScheduleRunRecord['triggerSource'],
+    eligibleCount: asNum(r.eligible_count, 0),
+    submittedCount: asNum(r.submitted_count, 0),
+    skippedCount: asNum(r.skipped_count, 0),
+    failedCount: asNum(r.failed_count, 0),
+    totalAmountUsd: roundCurrency2(asNum(r.total_amount_usd, 0)),
+    status: asStr(r.status, 'completed') as PayoutScheduleRunRecord['status'],
+    errorMessage: asOptStr(r.error_message),
+    startedAt: asStr(r.started_at),
+    completedAt: asOptStr(r.completed_at),
+    details,
+  };
+}
+
+export function recordPayoutScheduleRun(run: PayoutScheduleRunRecord): PayoutScheduleRunRecord {
+  getSqlDb()
+    .prepare(
+      `INSERT INTO payout_schedule_runs (
+        id, cycle_key, mode, trigger_source, eligible_count, submitted_count,
+        skipped_count, failed_count, total_amount_usd, details_json,
+        started_at, completed_at, status, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        eligible_count = excluded.eligible_count,
+        submitted_count = excluded.submitted_count,
+        skipped_count = excluded.skipped_count,
+        failed_count = excluded.failed_count,
+        total_amount_usd = excluded.total_amount_usd,
+        details_json = excluded.details_json,
+        completed_at = excluded.completed_at,
+        status = excluded.status,
+        error_message = excluded.error_message`
+    )
+    .run(
+      run.id,
+      run.cycleKey,
+      run.mode,
+      run.triggerSource,
+      run.eligibleCount,
+      run.submittedCount,
+      run.skippedCount,
+      run.failedCount,
+      roundCurrency2(run.totalAmountUsd),
+      run.details ? JSON.stringify(run.details) : null,
+      run.startedAt,
+      run.completedAt ?? null,
+      run.status,
+      run.errorMessage ?? null
+    );
+  return run;
+}
+
+export function listPayoutScheduleRuns(limit = 30): PayoutScheduleRunRecord[] {
+  const rows = getSqlDb()
+    .prepare('SELECT * FROM payout_schedule_runs ORDER BY started_at DESC LIMIT ?')
+    .all(limit) as SqlRow[];
+  return rows.map(rowToPayoutScheduleRun);
+}
+
+export function listEligibleMonthlyPayoutCreators(minKes: number): Array<{
+  uid: string;
+  handle: string;
+  availableEarningsKes: number;
+  method: CreatorSavedPayoutMethod & { destination: string };
+}> {
+  const rows = getSqlDb()
+    .prepare(
+      `SELECT w.uid, w.handle, w.available_earnings_kes, m.*
+       FROM wallets w
+       INNER JOIN creator_payout_methods m ON m.uid = w.uid
+       WHERE w.available_earnings_kes >= ?
+         AND m.auto_payout_enabled = 1
+         AND m.verification_status = 'verified'
+       ORDER BY w.available_earnings_kes DESC`
+    )
+    .all(minKes) as SqlRow[];
+  return rows.map((r) => {
+    const base = rowToSavedPayoutMethod(r);
+    return {
+      uid: asStr(r.uid),
+      handle: asStr(r.handle),
+      availableEarningsKes: roundCurrency2(asNum(r.available_earnings_kes, 0)),
+      method: {
+        ...base,
+        destination: decryptField(asStr(r.destination)),
+      },
+    };
+  });
+}
+
+export function getWithdrawalPolicyBounds(cfg: EconomyConfig = getEconomyConfig()) {
+  const kesPerUsd = Math.max(1, Number(cfg.kesPerUsd ?? 130));
+  const minWithdrawalUsd = Math.max(1, roundCurrency2(Number(cfg.minWithdrawalUsd ?? 5)));
+  const maxWithdrawalUsd = Math.max(
+    minWithdrawalUsd,
+    Math.min(15000, roundCurrency2(Number(cfg.maxWithdrawalUsd ?? 15000)))
+  );
+  const minKes = Math.round(minWithdrawalUsd * kesPerUsd);
+  const maxKes = Math.round(maxWithdrawalUsd * kesPerUsd);
+  const cooldownDays = Math.max(1, Math.min(31, Math.round(Number(cfg.withdrawalCooldownDays ?? 7))));
+  const monthlyAutoPayoutDay = Math.max(
+    1,
+    Math.min(28, Math.round(Number(cfg.monthlyAutoPayoutDay ?? 5)))
+  );
+  return {
+    kesPerUsd,
+    minWithdrawalUsd,
+    maxWithdrawalUsd,
+    minKes,
+    maxKes,
+    cooldownDays,
+    monthlyAutoPayoutDay,
+  };
+}
+
 export function createCreatorWithdrawalRequest(params: {
   uid: string;
   handle: string;
@@ -5600,11 +6005,13 @@ export function createCreatorWithdrawalRequest(params: {
   clientRequestId?: string;
   ageVerifiedConfirmed?: boolean;
   providerMode?: ServerPayoutReceipt['providerMode'];
+  skipCooldownCheck?: boolean;
 }): {
   ok: boolean;
   statusCode?: number;
   duplicate?: boolean;
   error?: string;
+  nextAvailableAt?: string;
   receipt?: ServerPayoutReceipt;
   wallet?: ServerWalletAccount;
   auditLog?: WithdrawalAuditLog;
@@ -5612,7 +6019,9 @@ export function createCreatorWithdrawalRequest(params: {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const cfg = getEconomyConfig();
-    const nowIso = new Date().toISOString();
+    const bounds = getWithdrawalPolicyBounds(cfg);
+    const now = new Date();
+    const nowIso = now.toISOString();
     const cleanReqId =
       typeof params.clientRequestId === 'string' && params.clientRequestId.trim()
         ? params.clientRequestId.trim().slice(0, 120)
@@ -5658,21 +6067,39 @@ export function createCreatorWithdrawalRequest(params: {
       };
     }
 
+    // 7-day withdrawal schedule enforcement (one request every 7 days)
+    if (!params.skipCooldownCheck) {
+      const lastWdAt = getLastCreatorWithdrawalAt(params.uid);
+      const eligibility = getNextEligibleWithdrawalDate(lastWdAt, bounds.cooldownDays, now);
+      if (!eligibility.eligibleNow) {
+        const nextLabel = new Date(eligibility.nextAvailableAt).toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        });
+        return {
+          ok: false,
+          statusCode: 429,
+          nextAvailableAt: eligibility.nextAvailableAt,
+          error: `Withdrawals can be requested once every ${bounds.cooldownDays} days. Your next eligible withdrawal date is ${nextLabel}.`,
+        };
+      }
+    }
+
     const amountKes = roundCurrency2(Number(params.amountKes));
-    const minKes = Math.max(500, Number(cfg.minWithdrawalKes ?? 500));
-    const maxKes = Math.min(500000, Math.max(minKes, Number(cfg.maxWithdrawalKes ?? 500000)));
-    if (!Number.isFinite(amountKes) || amountKes < minKes) {
+    const amountUsd = roundCurrency2(amountKes / bounds.kesPerUsd);
+    if (!Number.isFinite(amountKes) || amountKes < bounds.minKes - 0.01) {
       return {
         ok: false,
         statusCode: 400,
-        error: `Minimum withdrawal threshold is KES ${minKes.toLocaleString('en-US')}.`,
+        error: `Minimum withdrawal is $${bounds.minWithdrawalUsd.toLocaleString('en-US')} USD (KES ${bounds.minKes.toLocaleString('en-US')}).`,
       };
     }
-    if (amountKes > maxKes) {
+    if (amountKes > bounds.maxKes + 0.01 || amountUsd > bounds.maxWithdrawalUsd + 0.01) {
       return {
         ok: false,
         statusCode: 400,
-        error: `Maximum single withdrawal is KES ${maxKes.toLocaleString('en-US')}.`,
+        error: `Maximum withdrawal per payout is $${bounds.maxWithdrawalUsd.toLocaleString('en-US')} USD (KES ${bounds.maxKes.toLocaleString('en-US')}).`,
       };
     }
 
@@ -5691,7 +6118,7 @@ export function createCreatorWithdrawalRequest(params: {
       return {
         ok: false,
         statusCode: 400,
-        error: `Insufficient withdrawable Creator Earnings (Available: KES ${Math.floor(wallet.availableEarningsKes).toLocaleString()}). Purchased VC and Bonus VC are non-withdrawable.`,
+        error: `Insufficient withdrawable Creator Cash Earnings (Available: $${(wallet.availableEarningsKes / bounds.kesPerUsd).toFixed(2)} USD / KES ${Math.floor(wallet.availableEarningsKes).toLocaleString()}). Purchased VC and Bonus VC are non-withdrawable.`,
       };
     }
 
@@ -6013,9 +6440,31 @@ export function getCreatorEarningsDashboardData(
     createdAt: asStr(r.created_at),
   }));
 
-  const minWithdrawalKes = Math.max(500, Number(cfg.minWithdrawalKes ?? 500));
+  const bounds = getWithdrawalPolicyBounds(cfg);
   const paystackTransfersReady = Boolean(providerFlags?.paystackTransfersReady);
   const paypalPayoutsReady = Boolean(providerFlags?.paypalPayoutsReady);
+  const payoutMethod = getCreatorSavedPayoutMethod(uid);
+  const lastWithdrawalAt = getLastCreatorWithdrawalAt(uid);
+  const lastPayoutAt = getLastCreatorCompletedPayoutAt(uid);
+  const now = new Date();
+  const monthlyCycleKey = getMonthCycleKey(now);
+  const monthlyCycleProcessed = hasCreatorMonthlyPayout(uid, monthlyCycleKey);
+  const nextMonthlyPayoutAt = getNextMonthlyPayoutDate(now, bounds.monthlyAutoPayoutDay).toISOString();
+  const manualEligibility = getNextEligibleWithdrawalDate(lastWithdrawalAt, bounds.cooldownDays, now);
+  const payoutSchedule: PayoutScheduleInfo = {
+    nextMonthlyPayoutAt,
+    monthlyAutoPayoutDay: bounds.monthlyAutoPayoutDay,
+    monthlyCycleKey,
+    monthlyCycleProcessed,
+    nextManualWithdrawalAt: manualEligibility.nextAvailableAt,
+    manualCooldownActive: !manualEligibility.eligibleNow,
+    cooldownDays: bounds.cooldownDays,
+    lastWithdrawalAt: lastWithdrawalAt ?? undefined,
+    lastPayoutAt: lastPayoutAt ?? undefined,
+    minWithdrawalUsd: bounds.minWithdrawalUsd,
+    maxWithdrawalUsd: bounds.maxWithdrawalUsd,
+    currency: 'USD',
+  };
 
   const complianceChecklist = [
     {
@@ -6032,6 +6481,14 @@ export function getCreatorEarningsDashboardData(
         kyc.kycStatus === 'verified'
           ? `Verified legal name (${kyc.legalName}) · ID ending ${kyc.idLast4}`
           : 'Submit National ID / Passport details and pass compliance review before payout settlement.',
+    },
+    {
+      id: 'payout_method',
+      label: 'Verified Payout Method',
+      met: Boolean(payoutMethod && payoutMethod.verificationStatus === 'verified'),
+      detail: payoutMethod
+        ? `${payoutMethod.channel.toUpperCase()} (${payoutMethod.maskedDestination}) · ${payoutMethod.verificationStatus === 'verified' ? 'Verified' : 'Pending verification'}`
+        : 'Save and verify a PayPal, Bank, or M-Pesa payout method for automatic monthly payouts.',
     },
     {
       id: 'provider_rails',
@@ -6067,21 +6524,68 @@ export function getCreatorEarningsDashboardData(
     ledger,
     withdrawals,
     auditLogs,
+    payoutMethod,
+    payoutSchedule,
     withdrawalConfig: {
-      minWithdrawalKes,
-      maxWithdrawalKes: Math.min(500000, Math.max(minWithdrawalKes, Number(cfg.maxWithdrawalKes ?? 500000))),
+      minWithdrawalKes: bounds.minKes,
+      maxWithdrawalKes: bounds.maxKes,
+      minWithdrawalUsd: bounds.minWithdrawalUsd,
+      maxWithdrawalUsd: bounds.maxWithdrawalUsd,
+      withdrawalCooldownDays: bounds.cooldownDays,
+      monthlyAutoPayoutDay: bounds.monthlyAutoPayoutDay,
       mpesaFeeKes: Number(cfg.mpesaFeeKes ?? 25),
       bankFeeKes: Number(cfg.bankFeeKes ?? 100),
       paypalFeePercent: Number(cfg.paypalFeePercent ?? 2.5),
       autoPayoutsEnabled: Boolean(cfg.autoPayoutsEnabled),
       requireAdminApprovalAboveKes: Number(cfg.requireAdminApprovalAboveKes ?? 10000),
       requireKycForWithdrawal: Boolean(cfg.requireKycForWithdrawal ?? true),
-      kesPerUsd,
+      kesPerUsd: bounds.kesPerUsd,
       paystackTransfersReady,
       paypalPayoutsReady,
     },
     complianceChecklist,
   };
+}
+
+export function retryFailedCreatorWithdrawal(params: {
+  reference: string;
+  actorUid: string;
+  actorRole: 'creator' | 'admin';
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  receipt?: ServerPayoutReceipt;
+  wallet?: ServerWalletAccount;
+  auditLog?: WithdrawalAuditLog;
+} {
+  const original = getPayoutReceiptByRefOrId(params.reference);
+  if (!original) {
+    return { ok: false, statusCode: 404, error: 'Withdrawal receipt not found.' };
+  }
+  if (params.actorRole !== 'admin' && original.uid !== params.actorUid) {
+    return { ok: false, statusCode: 403, error: 'You may only retry your own failed withdrawals.' };
+  }
+  if (original.status !== 'failed') {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: `Only failed withdrawals can be retried (current status: ${original.status}).`,
+    };
+  }
+  const acct = getUserAccountByUid(original.uid);
+  const retryKey = `retry_${original.reference}_${Date.now()}`;
+  return createCreatorWithdrawalRequest({
+    uid: original.uid,
+    handle: acct?.handle || `@${original.uid.slice(0, 8)}`,
+    amountKes: original.amountKes,
+    channel: original.channel,
+    destination: original.destination,
+    channelDetails: original.channelDetails,
+    clientRequestId: retryKey,
+    providerMode: original.providerMode,
+    skipCooldownCheck: true,
+  });
 }
 
 export function listAllWithdrawalAuditLogs(limit = 150): WithdrawalAuditLog[] {
@@ -6580,10 +7084,24 @@ export function listAdminWithdrawalsOverview() {
     )
     .get() as SqlRow | undefined;
 
+  const bounds = getWithdrawalPolicyBounds();
+  const failedCount = withdrawals.filter((w) => w.status === 'failed').length;
+  const scheduleRuns = listPayoutScheduleRuns(25);
+  const payoutMethods = listAllCreatorSavedPayoutMethods(150);
+  const nextMonthlyPayoutAt = getNextMonthlyPayoutDate(new Date(), bounds.monthlyAutoPayoutDay).toISOString();
+
   return {
     withdrawals,
     auditLogs,
     kycQueue,
+    payoutMethods,
+    scheduleRuns,
+    failedCount,
+    nextMonthlyPayoutAt,
+    minWithdrawalUsd: bounds.minWithdrawalUsd,
+    maxWithdrawalUsd: bounds.maxWithdrawalUsd,
+    cooldownDays: bounds.cooldownDays,
+    monthlyAutoPayoutDay: bounds.monthlyAutoPayoutDay,
     platformRevenueKes: roundCurrency2(asNum(platformRow?.shares, 0)),
     withdrawalFeesKes: roundCurrency2(asNum(platformRow?.fees, 0)),
   };

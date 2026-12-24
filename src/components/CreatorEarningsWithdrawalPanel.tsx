@@ -5,6 +5,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Building2,
+  CalendarClock,
   CheckCircle2,
   Clock,
   Gift,
@@ -13,6 +14,7 @@ import {
   Lock,
   Mail,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -181,14 +183,24 @@ export function CreatorEarningsWithdrawalPanel({
   compactHeader = false,
 }: CreatorEarningsWithdrawalPanelProps) {
   const wConfig = earningsDashboard?.withdrawalConfig;
+  const kesPerUsd = Math.max(1, Number(wConfig?.kesPerUsd ?? config.kesPerUsd ?? 130));
+  const minWithdrawalUsd = Math.max(1, Number(wConfig?.minWithdrawalUsd ?? config.minWithdrawalUsd ?? 5));
+  const maxWithdrawalUsd = Math.max(
+    minWithdrawalUsd,
+    Math.min(15000, Number(wConfig?.maxWithdrawalUsd ?? config.maxWithdrawalUsd ?? 15000))
+  );
+  const cooldownDays = Math.max(1, Number(wConfig?.withdrawalCooldownDays ?? config.withdrawalCooldownDays ?? 7));
+  const monthlyAutoPayoutDay = Math.max(1, Number(wConfig?.monthlyAutoPayoutDay ?? config.monthlyAutoPayoutDay ?? 5));
   const minWithdrawalKes = Math.max(
-    500,
-    Number(wConfig?.minWithdrawalKes ?? config.minWithdrawalKes ?? 500)
+    Math.round(minWithdrawalUsd * kesPerUsd),
+    Number(wConfig?.minWithdrawalKes ?? config.minWithdrawalKes ?? Math.round(minWithdrawalUsd * kesPerUsd))
   );
-  const maxWithdrawalKes = Math.min(
-    500000,
-    Math.max(minWithdrawalKes, Number(wConfig?.maxWithdrawalKes ?? config.maxWithdrawalKes ?? 500000))
+  const maxWithdrawalKes = Math.max(
+    minWithdrawalKes,
+    Number(wConfig?.maxWithdrawalKes ?? config.maxWithdrawalKes ?? Math.round(maxWithdrawalUsd * kesPerUsd))
   );
+  const payoutSchedule = earningsDashboard?.payoutSchedule;
+  const savedPayoutMethod = earningsDashboard?.payoutMethod ?? null;
   const requireAdminApprovalAboveKes = Number(
     wConfig?.requireAdminApprovalAboveKes ?? config.requireAdminApprovalAboveKes ?? 10000
   );
@@ -229,11 +241,46 @@ export function CreatorEarningsWithdrawalPanel({
     useState<PendingWithdrawalConfirmation | null>(null);
   const [confirmModalError, setConfirmModalError] = useState<string | null>(null);
   const [reconcilingRef, setReconcilingRef] = useState<string | null>(null);
+  const [retryingRef, setRetryingRef] = useState<string | null>(null);
+  const [retryNotice, setRetryNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [withdrawError, setWithdrawError] = useState<string | null>(null);
   const [withdrawSuccessNote, setWithdrawSuccessNote] = useState<string | null>(null);
   const [clientRequestId, setClientRequestId] = useState(
     () => `wdreq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   );
+  // Saved auto-payout method state
+  const [methodFormOpen, setMethodFormOpen] = useState(false);
+  const [methodChannel, setMethodChannel] = useState<WithdrawalChannel>(
+    savedPayoutMethod?.channel ?? 'paypal'
+  );
+  const [methodDest, setMethodDest] = useState('');
+  const [methodBankCode, setMethodBankCode] = useState(
+    savedPayoutMethod?.channelDetails?.bankCode || FALLBACK_KENYA_BANKS[0].code
+  );
+  const [methodAccountName, setMethodAccountName] = useState(
+    savedPayoutMethod?.channelDetails?.accountName || user?.name || ''
+  );
+  const [methodAutoEnabled, setMethodAutoEnabled] = useState(
+    savedPayoutMethod ? savedPayoutMethod.autoPayoutEnabled : true
+  );
+  const [methodBusy, setMethodBusy] = useState(false);
+  const [methodNotice, setMethodNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [localSavedMethod, setLocalSavedMethod] = useState(savedPayoutMethod);
+
+  useEffect(() => {
+    setLocalSavedMethod(savedPayoutMethod);
+    if (savedPayoutMethod) {
+      setMethodChannel(savedPayoutMethod.channel);
+      setMethodAutoEnabled(savedPayoutMethod.autoPayoutEnabled);
+      if (savedPayoutMethod.channelDetails?.bankCode) {
+        setMethodBankCode(savedPayoutMethod.channelDetails.bankCode);
+      }
+      if (savedPayoutMethod.channelDetails?.accountName) {
+        setMethodAccountName(savedPayoutMethod.channelDetails.accountName);
+      }
+    }
+  }, [savedPayoutMethod]);
+
   const kycSectionRef = useRef<HTMLDivElement | null>(null);
   const kycLegalNameInputRef = useRef<HTMLInputElement | null>(null);
   const submitLockRef = useRef(false);
@@ -407,6 +454,109 @@ export function CreatorEarningsWithdrawalPanel({
       }
     } finally {
       setKycBusy(false);
+    }
+  };
+
+  const handleSavePayoutMethod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!getAuthToken) return;
+    setMethodNotice(null);
+    const trimmedDest = methodDest.trim();
+    if (!trimmedDest) {
+      setMethodNotice({
+        ok: false,
+        text:
+          methodChannel === 'paypal'
+            ? 'Enter your PayPal email address.'
+            : methodChannel === 'mpesa'
+              ? 'Enter your M-Pesa phone number.'
+              : 'Enter your bank account number.',
+      });
+      return;
+    }
+    setMethodBusy(true);
+    try {
+      const token = await getAuthToken();
+      if (!token) {
+        setMethodNotice({ ok: false, text: 'Please sign in again to save your payout method.' });
+        return;
+      }
+      const bankMeta = kenyaBanks.find((b) => b.code === methodBankCode);
+      const res = await fetch('/api/payouts/method', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          channel: methodChannel,
+          destination: trimmedDest,
+          bankCode: methodChannel === 'bank' ? methodBankCode : undefined,
+          bankName: methodChannel === 'bank' ? bankMeta?.name : undefined,
+          accountName: methodChannel === 'bank' || methodChannel === 'mpesa' ? methodAccountName.trim() : undefined,
+          autoPayoutEnabled: methodAutoEnabled,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        payoutMethod?: typeof savedPayoutMethod;
+        error?: string;
+      };
+      if (!res.ok || !json.payoutMethod) {
+        setMethodNotice({ ok: false, text: json.error || 'Could not save payout method.' });
+        return;
+      }
+      setLocalSavedMethod(json.payoutMethod);
+      setMethodDest('');
+      setMethodFormOpen(false);
+      setMethodNotice({
+        ok: true,
+        text:
+          json.payoutMethod.verificationStatus === 'verified'
+            ? 'Payout method updated and verified for automatic monthly payouts.'
+            : 'Payout method saved securely. Admin verification is required before automatic monthly disbursements.',
+      });
+    } catch {
+      setMethodNotice({ ok: false, text: 'Unable to save payout method right now.' });
+    } finally {
+      setMethodBusy(false);
+    }
+  };
+
+  const handleRetryWithdrawal = async (reference: string) => {
+    if (!getAuthToken) return;
+    setRetryNotice(null);
+    setRetryingRef(reference);
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch(`/api/payouts/retry/${encodeURIComponent(reference)}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        receipt?: WithdrawalRecord;
+        dispatchNote?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.receipt) {
+        setRetryNotice({ ok: false, text: json.error || 'Unable to retry withdrawal.' });
+        return;
+      }
+      setRetryNotice({
+        ok: true,
+        text:
+          json.dispatchNote ||
+          `Retry created (${json.receipt.reference}) — Status: ${json.receipt.status.toUpperCase()}`,
+      });
+      if (onReconcileWithdrawal) {
+        await onReconcileWithdrawal(json.receipt.reference);
+      }
+    } catch {
+      setRetryNotice({ ok: false, text: 'Unable to reach payout retry service.' });
+    } finally {
+      setRetryingRef(null);
     }
   };
 
@@ -750,6 +900,66 @@ export function CreatorEarningsWithdrawalPanel({
         </div>
       </div>
 
+      {/* Automatic Payout Schedule & Limits */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="p-3.5 rounded-xl bg-surface border border-vybeCyan/25 flex items-start gap-2.5">
+          <CalendarClock className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-white">Next Automatic Payout</div>
+            <div className="text-xs font-mono font-extrabold text-vybeCyan mt-0.5">
+              {payoutSchedule?.nextMonthlyPayoutAt
+                ? new Date(payoutSchedule.nextMonthlyPayoutAt).toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric',
+                  })
+                : `${monthlyAutoPayoutDay}th of next month`}
+            </div>
+            <div className="text-[10px] text-zinc-400">
+              {payoutSchedule?.monthlyCycleProcessed
+                ? `Cycle ${payoutSchedule.monthlyCycleKey} already processed`
+                : `Auto-runs on the ${monthlyAutoPayoutDay}th of every month`}
+            </div>
+          </div>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-surface border border-white/10 flex items-start gap-2.5">
+          <Clock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-white">Manual Withdrawal Window</div>
+            <div
+              className={`text-xs font-mono font-extrabold mt-0.5 ${
+                payoutSchedule?.manualCooldownActive ? 'text-amber-300' : 'text-emerald-400'
+              }`}
+            >
+              {payoutSchedule?.manualCooldownActive && payoutSchedule.nextManualWithdrawalAt
+                ? new Date(payoutSchedule.nextManualWithdrawalAt).toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric',
+                  })
+                : 'Available Now'}
+            </div>
+            <div className="text-[10px] text-zinc-400">
+              Once every {cooldownDays} days · failed payouts stay in balance
+            </div>
+          </div>
+        </div>
+
+        <div className="p-3.5 rounded-xl bg-surface border border-white/10 flex items-start gap-2.5">
+          <Wallet className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-white">USD Withdrawal Limits</div>
+            <div className="text-xs font-mono font-extrabold text-white mt-0.5">
+              ${minWithdrawalUsd.toLocaleString()} – ${maxWithdrawalUsd.toLocaleString()} USD
+            </div>
+            <div className="text-[10px] text-zinc-400">
+              KES {minWithdrawalKes.toLocaleString()} – {maxWithdrawalKes.toLocaleString()} eq.
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Revenue Stream Summary: Gifts vs Paid Voice & Video Calls */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 font-mono tabular-nums">
         <div className="p-3.5 rounded-xl bg-surface border border-white/10 flex items-center justify-between gap-3">
@@ -952,9 +1162,135 @@ export function CreatorEarningsWithdrawalPanel({
         </p>
       </div>
 
-      {/* Main Split: KES Withdrawal Form + Earnings by Gifts Received */}
+      {/* Saved Automatic Payout Method */}
+      <div className="rounded-xl bg-card border border-white/10 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display font-bold text-xs sm:text-sm text-white">
+              Saved Payout Method (Automatic Monthly Payouts)
+            </h3>
+            <p className="text-[11px] text-zinc-400">
+              {localSavedMethod
+                ? `${localSavedMethod.channel.toUpperCase()} · ${localSavedMethod.maskedDestination} · ${localSavedMethod.autoPayoutEnabled ? 'Auto-payout ON' : 'Auto-payout OFF'}`
+                : 'No saved payout method yet. Add PayPal, Bank, or M-Pesa for automatic 5th-of-month payouts.'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {localSavedMethod && (
+              <span
+                className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                  localSavedMethod.verificationStatus === 'verified'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                }`}
+              >
+                {localSavedMethod.verificationStatus === 'verified' ? 'Verified' : 'Pending Verification'}
+              </span>
+            )}
+            {getAuthToken && (
+              <button
+                type="button"
+                onClick={() => setMethodFormOpen((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/12 border border-white/10 text-[11px] font-bold text-zinc-200 cursor-pointer transition"
+              >
+                {methodFormOpen ? 'Close' : localSavedMethod ? 'Update Method' : 'Add Payout Method'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {methodNotice && (
+          <div
+            className={`p-2.5 rounded-lg border text-[11px] ${
+              methodNotice.ok
+                ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-200'
+                : 'bg-rose-500/12 border-rose-500/30 text-rose-200'
+            }`}
+          >
+            {methodNotice.text}
+          </div>
+        )}
+
+        {methodFormOpen && (
+          <form onSubmit={(e) => void handleSavePayoutMethod(e)} className="pt-3 border-t border-white/10 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(['paypal', 'bank', 'mpesa'] as const).map((mc) => (
+                <button
+                  key={mc}
+                  type="button"
+                  onClick={() => setMethodChannel(mc)}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold cursor-pointer transition ${
+                    methodChannel === mc
+                      ? 'bg-vybeCyan/15 border-vybeCyan text-vybeCyan'
+                      : 'bg-obsidian border-white/10 text-zinc-300 hover:border-white/25'
+                  }`}
+                >
+                  {mc === 'paypal' ? 'PayPal' : mc === 'bank' ? 'Bank Account' : 'M-Pesa'}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {methodChannel === 'bank' && (
+                <select
+                  value={methodBankCode}
+                  onChange={(e) => setMethodBankCode(e.target.value)}
+                  className="min-h-[40px] bg-obsidian border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                >
+                  {kenyaBanks.map((b) => (
+                    <option key={b.code} value={b.code}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input
+                type={methodChannel === 'paypal' ? 'email' : 'text'}
+                required
+                value={methodDest}
+                onChange={(e) => setMethodDest(e.target.value)}
+                placeholder={
+                  methodChannel === 'paypal'
+                    ? 'PayPal email address'
+                    : methodChannel === 'mpesa'
+                      ? 'M-Pesa phone (e.g. 0712345678)'
+                      : 'Bank account number'
+                }
+                className="min-h-[40px] bg-obsidian border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+              />
+              {(methodChannel === 'bank' || methodChannel === 'mpesa') && (
+                <input
+                  type="text"
+                  required={methodChannel === 'bank'}
+                  value={methodAccountName}
+                  onChange={(e) => setMethodAccountName(e.target.value)}
+                  placeholder="Account holder full name"
+                  className="min-h-[40px] bg-obsidian border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                />
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={methodAutoEnabled}
+                onChange={(e) => setMethodAutoEnabled(e.target.checked)}
+                className="accent-vybeCyan"
+              />
+              <span>Automatically pay out eligible earnings on the {monthlyAutoPayoutDay}th of every month</span>
+            </label>
+            <button
+              type="submit"
+              disabled={methodBusy}
+              className="px-4 py-2 min-h-[38px] rounded-xl bg-vybeCyan text-obsidian font-extrabold text-xs hover:brightness-110 disabled:opacity-60 cursor-pointer transition"
+            >
+              {methodBusy ? 'Saving...' : 'Save Payout Method'}
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* Main Split: Withdrawal Form + Earnings by Gifts Received */}
       <div className={compactHeader ? 'space-y-5' : 'grid grid-cols-1 lg:grid-cols-2 gap-5'}>
-        {/* KES Withdrawal Request Form */}
+        {/* Withdrawal Request Form */}
         <form
           noValidate
           onSubmit={handleWithdrawSubmit}
@@ -963,11 +1299,11 @@ export function CreatorEarningsWithdrawalPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="font-display font-bold text-sm text-white">
-                Withdraw Creator Earnings (KES)
+                Request Creator Withdrawal (USD)
               </h3>
               <p className="text-[11px] text-zinc-400 mt-0.5">
-                Min {formatKesCurrency(minWithdrawalKes)} · Max{' '}
-                {formatKesCurrency(maxWithdrawalKes)}
+                Min ${minWithdrawalUsd.toLocaleString()} USD ({formatKesCurrency(minWithdrawalKes)}) · Max{' '}
+                ${maxWithdrawalUsd.toLocaleString()} USD ({formatKesCurrency(maxWithdrawalKes)})
               </p>
             </div>
             <span
@@ -1420,6 +1756,18 @@ export function CreatorEarningsWithdrawalPanel({
           </div>
         </div>
 
+        {retryNotice && (
+          <div
+            className={`p-2.5 rounded-lg border text-[11px] ${
+              retryNotice.ok
+                ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-200'
+                : 'bg-rose-500/12 border-rose-500/30 text-rose-200'
+            }`}
+          >
+            {retryNotice.text}
+          </div>
+        )}
+
         {historyList.length === 0 ? (
           <p className="text-xs text-zinc-500 py-3">
             No withdrawal requests submitted yet.
@@ -1474,15 +1822,30 @@ export function CreatorEarningsWithdrawalPanel({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                  <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
                     <div className="text-right font-mono tabular-nums">
                       <div className="text-xs font-extrabold text-emerald-400">
-                        {formatKesCurrency(w.amountKes)}
+                        {formatUsdAmount(w.amountUsd ?? internalUnitToUsd(w.amountKes, config))} USD
                       </div>
                       <div className="text-[10px] text-zinc-400">
-                        ~{formatUsdAmount(w.amountUsd ?? internalUnitToUsd(w.amountKes, config))}
+                        {formatKesCurrency(w.amountKes)}
                       </div>
                     </div>
+                    {meta.status === 'failed' && getAuthToken && (
+                      <button
+                        type="button"
+                        disabled={retryingRef === w.reference}
+                        onClick={() => void handleRetryWithdrawal(w.reference)}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[10px] font-bold text-amber-200 inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-50"
+                      >
+                        <RotateCcw
+                          className={`w-3 h-3 ${
+                            retryingRef === w.reference ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>Retry</span>
+                      </button>
+                    )}
                     {canReconcile && (
                       <button
                         type="button"

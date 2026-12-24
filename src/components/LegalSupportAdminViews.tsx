@@ -74,6 +74,7 @@ import {
   AdminPremiumOverview,
   AdminUserRecord,
   CoinPackage,
+  CreatorSavedPayoutMethod,
   EconomyConfig,
   GiftAnimationType,
   GiftCategoryConfig,
@@ -82,6 +83,7 @@ import {
   GiftTier,
   LedgerTransaction,
   ModerationReport,
+  PayoutScheduleRunRecord,
   PremiumPlanConfig,
   ServerPaymentTransactionRecord,
   StoredPlatformSound,
@@ -1712,6 +1714,20 @@ export function AdminDashboardView({
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
   const [serverWithdrawals, setServerWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [withdrawalAuditLogs, setWithdrawalAuditLogs] = useState<WithdrawalAuditLog[]>([]);
+  const [payoutScheduleRuns, setPayoutScheduleRuns] = useState<PayoutScheduleRunRecord[]>([]);
+  const [savedPayoutMethods, setSavedPayoutMethods] = useState<CreatorSavedPayoutMethod[]>([]);
+  const [payoutScheduleMeta, setPayoutScheduleMeta] = useState<{
+    nextMonthlyPayoutAt?: string;
+    failedCount?: number;
+    paypalMode?: string;
+    paystackMode?: string;
+    payoutSchedulerEnabled?: boolean;
+    minWithdrawalUsd?: number;
+    maxWithdrawalUsd?: number;
+    cooldownDays?: number;
+  }>({});
+  const [payoutCycleBusy, setPayoutCycleBusy] = useState<'dry_run' | 'run' | null>(null);
+  const [verifyingMethodUid, setVerifyingMethodUid] = useState<string | null>(null);
   const [withdrawalStatusFilter, setWithdrawalStatusFilter] = useState<'all' | WithdrawalStatus>('all');
   const [settlementRefs, setSettlementRefs] = useState<Record<string, string>>({});
   const [withdrawalActionNotice, setWithdrawalActionNotice] = useState<string | null>(null);
@@ -1826,9 +1842,31 @@ export function AdminDashboardView({
           const wdData = (await wdRes.json()) as {
             withdrawals?: WithdrawalRecord[];
             auditLogs?: WithdrawalAuditLog[];
+            scheduleRuns?: PayoutScheduleRunRecord[];
+            payoutMethods?: CreatorSavedPayoutMethod[];
+            nextMonthlyPayoutAt?: string;
+            failedCount?: number;
+            paypalMode?: string;
+            paystackMode?: string;
+            payoutSchedulerEnabled?: boolean;
+            minWithdrawalUsd?: number;
+            maxWithdrawalUsd?: number;
+            cooldownDays?: number;
           };
           if (Array.isArray(wdData.withdrawals)) setServerWithdrawals(wdData.withdrawals);
           if (Array.isArray(wdData.auditLogs)) setWithdrawalAuditLogs(wdData.auditLogs);
+          if (Array.isArray(wdData.scheduleRuns)) setPayoutScheduleRuns(wdData.scheduleRuns);
+          if (Array.isArray(wdData.payoutMethods)) setSavedPayoutMethods(wdData.payoutMethods);
+          setPayoutScheduleMeta({
+            nextMonthlyPayoutAt: wdData.nextMonthlyPayoutAt,
+            failedCount: wdData.failedCount,
+            paypalMode: wdData.paypalMode,
+            paystackMode: wdData.paystackMode,
+            payoutSchedulerEnabled: wdData.payoutSchedulerEnabled,
+            minWithdrawalUsd: wdData.minWithdrawalUsd,
+            maxWithdrawalUsd: wdData.maxWithdrawalUsd,
+            cooldownDays: wdData.cooldownDays,
+          });
         }
         if (whRes.ok && !cancelled) {
           const whData = (await whRes.json()) as {
@@ -3963,8 +4001,196 @@ export function AdminDashboardView({
                 setWithdrawalActionNotice(`Updated ${w.reference} → ${data.receipt?.status}`);
               };
 
+              const handleRunMonthlyCycle = async (dryRun: boolean) => {
+                setWithdrawalActionNotice(null);
+                const token = await getAuthToken?.();
+                if (!token) return;
+                setPayoutCycleBusy(dryRun ? 'dry_run' : 'run');
+                try {
+                  const res = await fetch('/api/admin/payouts/run-monthly-cycle', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ dryRun }),
+                  });
+                  const data = (await res.json()) as {
+                    ok?: boolean;
+                    run?: PayoutScheduleRunRecord;
+                    error?: string;
+                  };
+                  if (!res.ok || !data.run) {
+                    setWithdrawalActionNotice(data.error || 'Could not run monthly payout cycle.');
+                    return;
+                  }
+                  if (!dryRun) {
+                    setPayoutScheduleRuns((prev) => [data.run!, ...prev]);
+                  }
+                  setWithdrawalActionNotice(
+                    `${dryRun ? 'Dry-run preview' : `Monthly cycle ${data.run.cycleKey} (${data.run.mode})`}: ${data.run.eligibleCount} eligible, ${data.run.submittedCount} submitted, ${data.run.skippedCount} skipped, ${data.run.failedCount} failed ($${data.run.totalAmountUsd.toFixed(2)} USD).`
+                  );
+                } finally {
+                  setPayoutCycleBusy(null);
+                }
+              };
+
+              const handleVerifyPayoutMethod = async (uid: string, verified: boolean) => {
+                setWithdrawalActionNotice(null);
+                const token = await getAuthToken?.();
+                if (!token) return;
+                setVerifyingMethodUid(uid);
+                try {
+                  const res = await fetch(`/api/admin/payout-methods/${encodeURIComponent(uid)}/verify`, {
+                    method: 'PATCH',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ verified }),
+                  });
+                  const data = (await res.json()) as {
+                    payoutMethod?: CreatorSavedPayoutMethod;
+                    error?: string;
+                  };
+                  if (!res.ok || !data.payoutMethod) {
+                    setWithdrawalActionNotice(data.error || 'Unable to update payout method status.');
+                    return;
+                  }
+                  setSavedPayoutMethods((prev) =>
+                    prev.map((m) => (m.uid === uid ? data.payoutMethod! : m))
+                  );
+                  setWithdrawalActionNotice(
+                    `Payout method for ${uid.slice(0, 10)} marked ${verified ? 'VERIFIED' : 'UNVERIFIED'}.`
+                  );
+                } finally {
+                  setVerifyingMethodUid(null);
+                }
+              };
+
               return (
                 <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-4">
+                  {/* Automated Monthly Payout Schedule Monitor */}
+                  <div className="rounded-xl bg-surface border border-white/10 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-display font-bold text-xs sm:text-sm text-white">
+                          Automated Monthly Payout Schedule (5th of Every Month)
+                        </h3>
+                        <p className="text-[11px] text-zinc-400">
+                          Limits: ${payoutScheduleMeta.minWithdrawalUsd ?? 5}–${(payoutScheduleMeta.maxWithdrawalUsd ?? 15000).toLocaleString()} USD · Cooldown: {payoutScheduleMeta.cooldownDays ?? 7} days · Scheduler:{' '}
+                          <strong className={payoutScheduleMeta.payoutSchedulerEnabled !== false ? 'text-emerald-400' : 'text-amber-300'}>
+                            {payoutScheduleMeta.payoutSchedulerEnabled !== false ? 'ON' : 'PAUSED'}
+                          </strong>
+                          {' '}· PayPal: <strong className="text-white">{(payoutScheduleMeta.paypalMode || 'sandbox').toUpperCase()}</strong>
+                          {' '}· Paystack: <strong className="text-white">{(payoutScheduleMeta.paystackMode || 'test').toUpperCase()}</strong>
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(payoutCycleBusy)}
+                          onClick={() => void handleRunMonthlyCycle(true)}
+                          className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/12 border border-white/10 text-[11px] font-bold text-zinc-200 cursor-pointer disabled:opacity-50"
+                        >
+                          {payoutCycleBusy === 'dry_run' ? 'Previewing...' : 'Dry-Run Preview'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(payoutCycleBusy)}
+                          onClick={() => void handleRunMonthlyCycle(false)}
+                          className="px-3 py-1.5 rounded-lg bg-vybeCyan text-obsidian text-[11px] font-extrabold hover:brightness-110 cursor-pointer disabled:opacity-50"
+                        >
+                          {payoutCycleBusy === 'run' ? 'Processing...' : 'Run Monthly Cycle'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                      <div className="p-2.5 rounded-lg bg-obsidian border border-white/8">
+                        <div className="text-zinc-400 font-sans text-[10px]">Next Auto Run</div>
+                        <div className="text-vybeCyan font-bold">
+                          {payoutScheduleMeta.nextMonthlyPayoutAt
+                            ? new Date(payoutScheduleMeta.nextMonthlyPayoutAt).toLocaleDateString('en-US', {
+                                month: 'short',
+                                day: 'numeric',
+                                year: 'numeric',
+                              })
+                            : '5th of month'}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-obsidian border border-white/8">
+                        <div className="text-zinc-400 font-sans text-[10px]">Failed Payouts</div>
+                        <div className={`font-bold ${(payoutScheduleMeta.failedCount ?? 0) > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                          {payoutScheduleMeta.failedCount ?? 0}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-obsidian border border-white/8">
+                        <div className="text-zinc-400 font-sans text-[10px]">Saved Methods</div>
+                        <div className="text-white font-bold">
+                          {savedPayoutMethods.filter((m) => m.verificationStatus === 'verified').length} / {savedPayoutMethods.length} verified
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-obsidian border border-white/8">
+                        <div className="text-zinc-400 font-sans text-[10px]">Recent Runs</div>
+                        <div className="text-white font-bold">{payoutScheduleRuns.length}</div>
+                      </div>
+                    </div>
+
+                    {savedPayoutMethods.length > 0 && (
+                      <div className="space-y-1.5 pt-2 border-t border-white/8">
+                        <div className="text-[10px] font-bold uppercase tracking-wide text-zinc-400">
+                          Creator Saved Payout Methods
+                        </div>
+                        <div className="divide-y divide-white/8 max-h-36 overflow-y-auto no-scrollbar">
+                          {savedPayoutMethods.map((m) => (
+                            <div key={m.uid} className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="font-mono text-zinc-200 truncate">
+                                {m.uid.slice(0, 12)} · {m.channel.toUpperCase()} · {m.maskedDestination} · Auto {m.autoPayoutEnabled ? 'ON' : 'OFF'}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={verifyingMethodUid === m.uid}
+                                onClick={() => void handleVerifyPayoutMethod(m.uid, m.verificationStatus !== 'verified')}
+                                className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                                  m.verificationStatus === 'verified'
+                                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                    : 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                                }`}
+                              >
+                                {verifyingMethodUid === m.uid
+                                  ? '...'
+                                  : m.verificationStatus === 'verified'
+                                    ? 'Verified (Revoke)'
+                                    : 'Verify Method'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {payoutScheduleRuns.length > 0 && (
+                      <div className="space-y-1 pt-2 border-t border-white/8">
+                        <div className="text-[10px] font-bold uppercase tracking-wide text-zinc-400">
+                          Recent Automated Payout Cycle Logs
+                        </div>
+                        <div className="divide-y divide-white/8 max-h-32 overflow-y-auto no-scrollbar text-[11px] font-mono">
+                          {payoutScheduleRuns.slice(0, 5).map((r) => (
+                            <div key={r.id} className="py-1 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-zinc-200">
+                                {r.cycleKey} · {r.mode.toUpperCase()} · {r.triggerSource}
+                              </span>
+                              <span className="text-zinc-400">
+                                {r.submittedCount} sent · {r.skippedCount} skip · {r.failedCount} fail · ${r.totalAmountUsd.toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="font-display font-bold text-sm text-white">

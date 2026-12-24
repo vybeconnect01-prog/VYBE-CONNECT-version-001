@@ -220,6 +220,11 @@ import {
   upsertUserE2eeKeyBundle,
   upsertUserPresenceState,
   upsertUserPushToken,
+  adminVerifyCreatorPayoutMethod,
+  getCreatorSavedPayoutMethod,
+  getWithdrawalPolicyBounds,
+  retryFailedCreatorWithdrawal,
+  upsertCreatorSavedPayoutMethod,
   verifyAndCreditPaymentTransaction,
   verifyLedgerAndAuditIntegrity,
   verifySecurityPinHash,
@@ -229,6 +234,11 @@ import {
   type ServerDirectMessageRecord,
   type ServerUserNotificationRecord,
 } from './server/store';
+import {
+  isMonthlyPayoutDueWindow,
+  runMonthlyAutomatedPayoutCycle,
+  type MonthlyPayoutSchedulerDeps,
+} from './server/payoutScheduler';
 import {
   fetchPaystackKenyaBanks,
   getPaystackSecretKey,
@@ -6055,6 +6065,51 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
+  const buildMonthlySchedulerDeps = (): MonthlyPayoutSchedulerDeps => {
+    const ppCfg = inspectPayPalConfig();
+    const psCfg = inspectPaystackSecretKey();
+    return {
+      paypalPayoutsEnabled: isPayPalPayoutsEnabled(),
+      paypalMode: ppCfg.mode === 'live' ? 'live' : 'sandbox',
+      paystackTransfersEnabled: isPaystackTransfersEnabled(),
+      paystackMode: psCfg.mode === 'live' ? 'live' : 'test',
+      dispatchPayPalPayout: async ({ reference, recipientEmail, netKes, kesPerUsd, note }) => {
+        const res = await initiatePayPalPayout({
+          reference,
+          netKes,
+          kesPerUsd,
+          recipientEmail,
+          note,
+        });
+        return {
+          ok: res.ok,
+          providerReference: res.providerReference,
+          providerStatus: res.providerStatus,
+          nextStatus: res.nextStatus,
+          error: res.error,
+        };
+      },
+      dispatchPaystackTransfer: async ({ reference, channel, destination, accountName, bankCode, netKes, reason }) => {
+        const res = await initiatePaystackWithdrawalTransfer({
+          reference,
+          netAmountKes: netKes,
+          channel,
+          destination,
+          accountName,
+          bankCode,
+          reason,
+        });
+        return {
+          ok: res.ok,
+          providerReference: res.providerReference,
+          providerStatus: res.providerStatus,
+          nextStatus: res.nextStatus === 'processing' ? 'processing' : undefined,
+          error: res.error,
+        };
+      },
+    };
+  };
+
   app.get(
     '/api/admin/withdrawals',
     requireFirebaseAuth,
@@ -6064,11 +6119,61 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const overview = listAdminWithdrawalsOverview();
+      const ppCfg = inspectPayPalConfig();
+      const psCfg = inspectPaystackSecretKey();
       res.json({
         ...overview,
         paystackTransfersReady: isPaystackTransfersEnabled(),
         paypalPayoutsReady: isPayPalPayoutsEnabled(),
+        paypalMode: ppCfg.mode,
+        paystackMode: psCfg.mode,
+        payoutSchedulerEnabled: process.env.PAYOUT_SCHEDULER_ENABLED !== 'false',
       });
+    }
+  );
+
+  app.patch(
+    '/api/admin/payout-methods/:uid/verify',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const targetUid = String(req.params.uid || '').trim();
+      if (!targetUid) {
+        res.status(400).json({ error: 'Creator UID is required.' });
+        return;
+      }
+      const { verified } = (req.body || {}) as { verified?: boolean };
+      const updated = adminVerifyCreatorPayoutMethod({
+        uid: targetUid,
+        verified: Boolean(verified),
+        actorUid: req.authUser?.uid || 'admin',
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'No saved payout method found for this creator.' });
+        return;
+      }
+      res.json({ ok: true, payoutMethod: updated });
+    }
+  );
+
+  app.post(
+    '/api/admin/payouts/run-monthly-cycle',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const { dryRun } = (req.body || {}) as { dryRun?: boolean };
+      const result = await runMonthlyAutomatedPayoutCycle({
+        deps: buildMonthlySchedulerDeps(),
+        triggerSource: 'admin_manual',
+        dryRun: Boolean(dryRun),
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+      });
+      if (!result.ok) {
+        res.status(409).json({ error: result.skippedReason || 'Unable to run monthly payout cycle.', run: result.run });
+        return;
+      }
+      res.json({ ok: true, run: result.run });
     }
   );
 
@@ -7280,7 +7385,10 @@ export async function startServer(options?: StartServerOptions) {
       });
 
       if (!creation.ok || !creation.receipt) {
-        res.status(creation.statusCode || 400).json({ error: creation.error });
+        res.status(creation.statusCode || 400).json({
+          error: creation.error,
+          ...(creation.nextAvailableAt ? { nextAvailableAt: creation.nextAvailableAt } : {}),
+        });
         return;
       }
 
@@ -7363,6 +7471,189 @@ export async function startServer(options?: StartServerOptions) {
         },
         wallet: finalWallet,
         auditLog: creation.auditLog,
+        dispatchNote,
+      });
+    }
+  );
+
+  app.get(
+    '/api/payouts/method',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid || '';
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.json({ payoutMethod: getCreatorSavedPayoutMethod(uid) });
+    }
+  );
+
+  app.post(
+    '/api/payouts/method',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid || '';
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const { channel, destination, bankCode, bankName, accountName, autoPayoutEnabled } = (req.body || {}) as {
+        channel?: WithdrawalChannel;
+        destination?: string;
+        bankCode?: string;
+        bankName?: string;
+        accountName?: string;
+        autoPayoutEnabled?: boolean;
+      };
+      if (channel !== 'mpesa' && channel !== 'bank' && channel !== 'paypal') {
+        res.status(400).json({ error: 'Select a valid payout method: PayPal, Bank Account, or M-Pesa.' });
+        return;
+      }
+      const rawDest = String(destination || '').trim();
+      let normalizedDest = rawDest;
+      let details: WithdrawalChannelDetails | undefined;
+
+      if (channel === 'mpesa') {
+        const check = normalizeKenyanMpesaPhone(rawDest);
+        if (!check.ok) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+        normalizedDest = check.msisdn;
+        details = { accountName: accountName?.trim() || undefined };
+      } else if (channel === 'paypal') {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawDest)) {
+          res.status(400).json({ error: 'Enter a valid PayPal email address.' });
+          return;
+        }
+        normalizedDest = rawDest.toLowerCase();
+        details = {};
+      } else {
+        const cleanAcct = rawDest.replace(/\s+/g, '');
+        if (
+          cleanAcct.length < 6 ||
+          cleanAcct.length > 32 ||
+          !String(bankCode || '').trim() ||
+          String(accountName || '').trim().length < 3
+        ) {
+          res.status(400).json({
+            error: 'Select a bank and enter a valid account number and account holder name.',
+          });
+          return;
+        }
+        normalizedDest = cleanAcct;
+        details = {
+          bankCode: String(bankCode).trim(),
+          bankName: String(bankName || bankCode).trim(),
+          accountName: String(accountName).trim(),
+          accountNumberLast4: cleanAcct.slice(-4),
+        };
+      }
+
+      const saved = upsertCreatorSavedPayoutMethod({
+        uid,
+        channel,
+        destination: normalizedDest,
+        channelDetails: details,
+        autoPayoutEnabled: typeof autoPayoutEnabled === 'boolean' ? autoPayoutEnabled : undefined,
+      });
+      res.json({ ok: true, payoutMethod: saved });
+    }
+  );
+
+  app.post(
+    '/api/payouts/retry/:reference',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid || '';
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const reference = String(req.params.reference || '').trim();
+      const actorRole = isVerifiedAdmin(req.authUser) ? 'admin' : 'creator';
+      const retried = retryFailedCreatorWithdrawal({
+        reference,
+        actorUid: uid,
+        actorRole,
+      });
+      if (!retried.ok || !retried.receipt) {
+        res.status(retried.statusCode || 400).json({ error: retried.error || 'Retry failed.' });
+        return;
+      }
+
+      const cfg = getEconomyConfig();
+      const kesPerUsd = Math.max(1, cfg.kesPerUsd || 130);
+      let finalReceipt = retried.receipt;
+      let finalWallet = retried.wallet;
+      let dispatchNote: string | undefined;
+
+      // Auto-dispatch retry only when enabled, not under_review, and provider rail is live-configured.
+      if (cfg.autoPayoutsEnabled && finalReceipt.status === 'pending') {
+        const deps = buildMonthlySchedulerDeps();
+        const railReady =
+          finalReceipt.channel === 'paypal' ? deps.paypalPayoutsEnabled : deps.paystackTransfersEnabled;
+        if (railReady) {
+          const dispatch =
+            finalReceipt.channel === 'paypal'
+              ? await deps.dispatchPayPalPayout({
+                  reference: finalReceipt.reference,
+                  recipientEmail: finalReceipt.destination,
+                  netKes: finalReceipt.netAmountKes,
+                  amountUsd: Math.round((finalReceipt.netAmountKes / kesPerUsd) * 100) / 100,
+                  kesPerUsd,
+                  note: `Vybe Connect payout retry (${finalReceipt.reference})`,
+                })
+              : await deps.dispatchPaystackTransfer({
+                  reference: finalReceipt.reference,
+                  channel: finalReceipt.channel === 'bank' ? 'bank' : 'mpesa',
+                  destination: finalReceipt.destination,
+                  accountName: finalReceipt.channelDetails?.accountName || finalReceipt.kycSnapshot?.legalName || 'Creator',
+                  bankCode: finalReceipt.channelDetails?.bankCode,
+                  netKes: finalReceipt.netAmountKes,
+                  reason: `Vybe Connect payout retry (${finalReceipt.reference})`,
+                });
+          if (dispatch.ok && dispatch.providerReference) {
+            const moved = transitionWithdrawalStatus({
+              idOrRef: finalReceipt.reference,
+              nextStatus: 'processing',
+              actorUid: uid,
+              actorRole,
+              providerReference: dispatch.providerReference,
+              providerStatus: dispatch.providerStatus,
+              verifiedProviderConfirmation: false,
+              note: `Retry submitted to ${finalReceipt.channel.toUpperCase()} provider.`,
+            });
+            if (moved.ok && moved.receipt) {
+              finalReceipt = moved.receipt;
+              finalWallet = moved.wallet || finalWallet;
+            }
+          } else {
+            const failed = transitionWithdrawalStatus({
+              idOrRef: finalReceipt.reference,
+              nextStatus: 'failed',
+              actorUid: 'system_retry',
+              actorRole: 'system',
+              failureReason: dispatch.error || 'Provider payout retry failed.',
+              note: 'Retry failed at provider; funds returned to available creator earnings.',
+            });
+            if (failed.ok && failed.receipt) {
+              finalReceipt = failed.receipt;
+              finalWallet = failed.wallet || finalWallet;
+            }
+            dispatchNote = dispatch.error || 'Retry failed at provider; funds remain in your available balance.';
+          }
+        }
+      }
+
+      res.status(201).json({
+        ok: true,
+        receipt: {
+          ...finalReceipt,
+          amountUsd: Math.round((finalReceipt.amountKes / kesPerUsd) * 100) / 100,
+        },
+        wallet: finalWallet,
         dispatchNote,
       });
     }
@@ -7782,8 +8073,25 @@ export async function startServer(options?: StartServerOptions) {
   }, PRESENCE_REAP_INTERVAL_MS);
   presenceReaperTimer.unref?.();
 
+  // Automated 5th-of-month creator payout scheduler (checked hourly; idempotent per YYYY-MM cycle)
+  const PAYOUT_SCHEDULER_INTERVAL_MS = 60 * 60 * 1000;
+  const payoutSchedulerTimer = setInterval(() => {
+    if (process.env.PAYOUT_SCHEDULER_ENABLED === 'false') return;
+    if (process.env.VYBE_NO_AUTO_START === '1') return;
+    const bounds = getWithdrawalPolicyBounds();
+    if (!isMonthlyPayoutDueWindow(new Date(), bounds.monthlyAutoPayoutDay)) return;
+    void runMonthlyAutomatedPayoutCycle({
+      deps: buildMonthlySchedulerDeps(),
+      triggerSource: 'scheduler',
+    }).catch((err) => {
+      console.error('[payoutScheduler] Monthly payout cycle error:', err);
+    });
+  }, PAYOUT_SCHEDULER_INTERVAL_MS);
+  payoutSchedulerTimer.unref?.();
+
   server.on('close', () => {
     clearInterval(presenceReaperTimer);
+    clearInterval(payoutSchedulerTimer);
   });
 
   function isAuthorizedRoomHost(ws: WebSocket, peerId: string, roomId: string): boolean {
@@ -9195,6 +9503,7 @@ export async function startServer(options?: StartServerOptions) {
     wss,
     close: async () => {
       clearInterval(presenceReaperTimer);
+      clearInterval(payoutSchedulerTimer);
       for (const client of wss.clients) {
         try {
           client.close();

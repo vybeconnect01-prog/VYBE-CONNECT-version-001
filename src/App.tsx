@@ -373,9 +373,37 @@ export default function App() {
   const [isWarmRefresh] = useState<boolean>(
     () => isAppBootedInSession() || isBrowserPageReload()
   );
+  const [introPhase, setIntroPhase] = useState<'showing' | 'fading' | 'done'>(() =>
+    isWarmRefresh ? 'done' : 'showing'
+  );
+  const [introMinDone, setIntroMinDone] = useState<boolean>(() => isWarmRefresh);
 
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [authInitialized, setAuthInitialized] = useState(false);
+
+  // Ensure the original animated introduction stays visible for a full beat on fresh launches
+  // instead of flashing away in ~50ms when cached auth resolves immediately.
+  useEffect(() => {
+    if (isWarmRefresh) return;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const minMs = prefersReduced ? 350 : 1400;
+    const timer = window.setTimeout(() => setIntroMinDone(true), minMs);
+    return () => window.clearTimeout(timer);
+  }, [isWarmRefresh]);
+
+  useEffect(() => {
+    if (introPhase === 'done') return;
+    if (introPhase === 'showing') {
+      if (!authInitialized || !introMinDone) return;
+      setIntroPhase('fading');
+      return;
+    }
+    const timer = window.setTimeout(() => setIntroPhase('done'), 320);
+    return () => window.clearTimeout(timer);
+  }, [introPhase, authInitialized, introMinDone]);
   const [guestViewingLegal, setGuestViewingLegal] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -3377,10 +3405,21 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     let unsubAuth: (() => void) | null = null;
+    let authListenerStarted = false;
+    let authDidEmit = false;
+
+    const authInitSafetyTimer = window.setTimeout(() => {
+      if (cancelled || authDidEmit) return;
+      markAppBootedInSession();
+      setAuthInitialized(true);
+    }, 6000);
 
     const startAuthListener = () => {
-      if (cancelled) return;
+      if (cancelled || authListenerStarted) return;
+      authListenerStarted = true;
       unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
+        authDidEmit = true;
+        window.clearTimeout(authInitSafetyTimer);
         const syncSeq = ++authSyncSeqRef.current;
         const nextUid = currentUser?.uid ?? null;
         const prevUid = prevAuthUidRef.current;
@@ -3877,10 +3916,16 @@ export default function App() {
     });
     };
 
-    void ensureAuthPersistence().finally(startAuthListener);
+    const persistenceSafetyTimer = window.setTimeout(startAuthListener, 3000);
+    void ensureAuthPersistence().finally(() => {
+      window.clearTimeout(persistenceSafetyTimer);
+      startAuthListener();
+    });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(persistenceSafetyTimer);
+      window.clearTimeout(authInitSafetyTimer);
       unsubAuth?.();
       unsubWalletRef.current?.();
       unsubWalletRef.current = null;
@@ -10443,9 +10488,14 @@ export default function App() {
   const showSignedOutScreen =
     (authInitialized && !fbUser) || (!authInitialized && isWarmRefresh && !hasCachedSessionHint());
 
-  if (!authInitialized && !isWarmRefresh) {
-    return (
-      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
+  const introOverlay =
+    introPhase !== 'done' ? (
+      <div
+        aria-label="Vybe Connect introduction"
+        className={`fixed inset-0 z-[200] flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden transition-opacity duration-300 ${
+          introPhase === 'fading' ? 'opacity-0 pointer-events-none' : 'opacity-100'
+        }`}
+      >
         <div className="flex flex-col items-center gap-3 animate-pulse">
           <VybeLogo size="splash" rounded="2xl" glow />
           <div className="flex flex-col items-center leading-none">
@@ -10466,12 +10516,16 @@ export default function App() {
           </p>
         </div>
       </div>
-    );
+    ) : null;
+
+  if (!authInitialized && !isWarmRefresh) {
+    return introOverlay;
   }
 
   if (showSignedOutScreen) {
     return (
       <div className="relative flex flex-col h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
+        {introOverlay}
         {/* Toast Notification Banner */}
         <div
           aria-live="polite"
@@ -10562,6 +10616,7 @@ export default function App() {
 
   return (
     <div className="relative flex h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
+      {introOverlay}
       {/* Toast Notification Banner */}
       <div
         aria-live="polite"

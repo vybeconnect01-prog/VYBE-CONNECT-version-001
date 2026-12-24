@@ -44,6 +44,7 @@ import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { VybeLogo } from './VybeLogo';
+import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface HeartBurst {
@@ -803,8 +804,9 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
-  const resolvedCreatorAvatarUrl =
-    post.authorAvatarUrl || (post.isMine ? currentUserAvatarUrl : undefined);
+  const resolvedCreatorAvatarUrl = post.isMine
+    ? currentUserAvatarUrl || post.authorAvatarUrl
+    : post.authorAvatarUrl;
   const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
 
   return (
@@ -958,11 +960,14 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
           >
             <UserAvatar
+              key={post.authorUid || post.id}
               uid={post.authorUid}
               handle={post.handle}
               name={post.authorName}
               src={resolvedCreatorAvatarUrl}
               sizeClass="w-full h-full"
+              loading={inMediaWindow ? 'eager' : 'lazy'}
+              onLoadError={() => onAvatarError(post.id)}
             />
           </button>
           {!post.isMine && (
@@ -1398,6 +1403,28 @@ export function FeedView({
       onLoadMoreForYou();
     }
   }, [feedMode, hasMoreForYou, loadingMoreForYou, onLoadMoreForYou, visiblePosts.length, activeIndex]);
+
+  // Keep live Firestore profile pictures bound by creator Firebase UID for the active and adjacent Feed videos.
+  const activeCreatorWindowKey = useMemo(() => {
+    if (feedMode === 'live' || visiblePosts.length === 0) return '';
+    const uids = new Set<string>();
+    for (let i = Math.max(0, activeIndex - 1); i <= Math.min(visiblePosts.length - 1, activeIndex + 1); i++) {
+      const authorUid = String(visiblePosts[i]?.authorUid || '').trim();
+      if (authorUid) uids.add(authorUid);
+    }
+    return Array.from(uids).sort().join('|');
+  }, [feedMode, visiblePosts, activeIndex]);
+
+  useEffect(() => {
+    if (!activeCreatorWindowKey) return;
+    const unsubs = activeCreatorWindowKey
+      .split('|')
+      .filter(Boolean)
+      .map((uid) => subscribeLivePeerAvatar(uid));
+    return () => {
+      unsubs.forEach((unsub) => unsub());
+    };
+  }, [activeCreatorWindowKey]);
 
   // Programmatically scroll ONLY when activePostId changed outside touch/scroll IntersectionObserver
   // (e.g., jumping to a post from Discover/Profile or changing feedMode), preventing scroll-fight lag.

@@ -638,11 +638,11 @@ async function runTests() {
         status: 'verified',
       });
 
-      // Below KES 500 minimum rejected
+      // Below $5 USD (KES 650) minimum rejected
       const tooLow = createCreatorWithdrawalRequest({
         uid: creatorUid,
         handle: '@wd_sandbox_creator',
-        amountKes: 499,
+        amountKes: 649,
         channel: 'mpesa',
         destination: '254712345678',
         clientRequestId: 'wd_test_low',
@@ -651,11 +651,11 @@ async function runTests() {
       assert.equal(tooLow.ok, false);
       assert.equal(tooLow.statusCode, 400);
 
-      // Above KES 500,000 maximum rejected
+      // Above $15,000 USD (KES 1,950,000) maximum rejected
       const tooHigh = createCreatorWithdrawalRequest({
         uid: creatorUid,
         handle: '@wd_sandbox_creator',
-        amountKes: 500001,
+        amountKes: 1950001,
         channel: 'bank',
         destination: '0110099887766',
         clientRequestId: 'wd_test_high',
@@ -714,34 +714,61 @@ async function runTests() {
       assert.equal(idempotentRetry.receipt?.reference, created.receipt?.reference);
       assert.equal(idempotentRetry.wallet?.availableEarningsKes, 24000);
 
-      // Burst duplicate with different clientRequestId within 60s is blocked (409)
-      const burstDup = createCreatorWithdrawalRequest({
+      // Second request within 7 days is blocked by the weekly withdrawal schedule (429)
+      const cooldownBlocked = createCreatorWithdrawalRequest({
         uid: creatorUid,
         handle: '@wd_sandbox_creator',
         amountKes: 1000,
         channel: 'mpesa',
         destination: '254712345678',
-        clientRequestId: 'wd_test_burst_dup',
+        clientRequestId: 'wd_test_cooldown_block',
         ageVerifiedConfirmed: true,
       });
-      assert.equal(burstDup.ok, false);
-      assert.equal(burstDup.statusCode, 409);
+      assert.equal(cooldownBlocked.ok, false);
+      assert.equal(cooldownBlocked.statusCode, 429);
+      assert.ok(cooldownBlocked.nextAvailableAt);
 
-      // High-value withdrawal (>= KES 10,000) enters under_review (never completed)
+      // Separate verified creator: high-value withdrawal (>= KES 10,000) enters under_review (never completed)
+      const highUid = 'uid_wd_sandbox_2';
+      upsertServerUserAccount({
+        uid: highUid,
+        handle: '@wd_sandbox_high',
+        displayName: 'Sandbox High Creator',
+        email: 'sandbox.high@example.com',
+        ageVerified: true,
+      });
+      ensureServerWallet(highUid, '@wd_sandbox_high');
+      getSqlDb()
+        .prepare(
+          `UPDATE wallets
+           SET total_earnings_kes = 25000, available_earnings_kes = 25000, pending_earnings_kes = 0, withdrawn_kes = 0
+           WHERE uid = ?`
+        )
+        .run(highUid);
+      submitCreatorKycVerification({
+        uid: highUid,
+        legalName: 'Sandbox High Legal',
+        idNumber: '87654321',
+        phone: '254711223344',
+        country: 'Kenya',
+        ageVerifiedConfirmed: true,
+      });
+      adminReviewCreatorKyc({ uid: highUid, status: 'verified' });
+
       const highReview = createCreatorWithdrawalRequest({
-        uid: creatorUid,
-        handle: '@wd_sandbox_creator',
+        uid: highUid,
+        handle: '@wd_sandbox_high',
         amountKes: 12000,
         channel: 'bank',
         destination: '0110099887766',
-        channelDetails: { bankCode: '01', bankName: 'KCB', accountName: 'Sandbox Creator Legal' },
+        channelDetails: { bankCode: '01', bankName: 'KCB', accountName: 'Sandbox High Legal' },
         clientRequestId: 'wd_test_review_1',
         ageVerifiedConfirmed: true,
       });
       assert.equal(highReview.ok, true);
       assert.equal(highReview.receipt?.status, 'under_review');
-      assert.equal(highReview.wallet?.availableEarningsKes, 12000);
-      assert.equal(highReview.wallet?.pendingEarningsKes, 13000);
+      assert.equal(highReview.wallet?.availableEarningsKes, 13000);
+      assert.equal(highReview.wallet?.pendingEarningsKes, 12000);
 
       // Cannot mark withdrawal completed without verified payment settlement confirmation
       const unverifiedComplete = transitionWithdrawalStatus({
@@ -753,18 +780,26 @@ async function runTests() {
       });
       assert.equal(unverifiedComplete.ok, false);
 
-      // Both withdrawals appear in creator dashboard history & hash-chained ledger remains valid
+      // Withdrawals appear in creator dashboards & hash-chained ledger remains valid
       const dashboard = getCreatorEarningsDashboardData(creatorUid, '@wd_sandbox_creator');
       assert.ok(dashboard.withdrawals.some((w) => w.reference === created.receipt?.reference));
-      assert.ok(dashboard.withdrawals.some((w) => w.reference === highReview.receipt?.reference));
+      assert.equal(dashboard.payoutSchedule?.manualCooldownActive, true);
+      assert.equal(dashboard.payoutSchedule?.minWithdrawalUsd, 5);
+      assert.equal(dashboard.payoutSchedule?.maxWithdrawalUsd, 15000);
+      const highDashboard = getCreatorEarningsDashboardData(highUid, '@wd_sandbox_high');
+      assert.ok(highDashboard.withdrawals.some((w) => w.reference === highReview.receipt?.reference));
       const ledgerRows = getSqlDb()
         .prepare("SELECT reference, delta_amount, balance_after FROM wallet_ledger WHERE uid = ? AND entry_type = 'withdrawal_reserve' ORDER BY rowid ASC")
         .all(creatorUid) as Array<{ reference: string; delta_amount: number; balance_after: number }>;
-      assert.equal(ledgerRows.length, 2);
+      assert.equal(ledgerRows.length, 1);
       assert.equal(ledgerRows[0].delta_amount, -1000);
       assert.equal(ledgerRows[0].balance_after, 24000);
-      assert.equal(ledgerRows[1].delta_amount, -12000);
-      assert.equal(ledgerRows[1].balance_after, 12000);
+      const highLedgerRows = getSqlDb()
+        .prepare("SELECT reference, delta_amount, balance_after FROM wallet_ledger WHERE uid = ? AND entry_type = 'withdrawal_reserve' ORDER BY rowid ASC")
+        .all(highUid) as Array<{ reference: string; delta_amount: number; balance_after: number }>;
+      assert.equal(highLedgerRows.length, 1);
+      assert.equal(highLedgerRows[0].delta_amount, -12000);
+      assert.equal(highLedgerRows[0].balance_after, 13000);
       const integrity = verifyLedgerAndAuditIntegrity();
       assert.equal(integrity.walletLedgerValid, true);
     });

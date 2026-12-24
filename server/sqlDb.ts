@@ -183,6 +183,40 @@ export function getSqlDb(): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_payout_receipts_uid ON payout_receipts(uid, created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS creator_payout_methods (
+      uid TEXT PRIMARY KEY,
+      channel TEXT NOT NULL,
+      destination TEXT NOT NULL,
+      channel_details_json TEXT,
+      masked_destination TEXT NOT NULL,
+      verification_status TEXT NOT NULL DEFAULT 'unverified',
+      auto_payout_enabled INTEGER NOT NULL DEFAULT 1,
+      verified_by_uid TEXT,
+      verified_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_creator_payout_methods_status ON creator_payout_methods(verification_status, auto_payout_enabled);
+
+    CREATE TABLE IF NOT EXISTS payout_schedule_runs (
+      id TEXT PRIMARY KEY,
+      cycle_key TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      trigger_source TEXT NOT NULL,
+      eligible_count INTEGER NOT NULL DEFAULT 0,
+      submitted_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      total_amount_usd REAL NOT NULL DEFAULT 0,
+      details_json TEXT,
+      started_at TEXT NOT NULL,
+      completed_at TEXT,
+      status TEXT NOT NULL,
+      error_message TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_payout_schedule_runs_cycle ON payout_schedule_runs(cycle_key, mode, status);
+    CREATE INDEX IF NOT EXISTS idx_payout_schedule_runs_started ON payout_schedule_runs(started_at DESC);
+
     CREATE TABLE IF NOT EXISTS webhook_logs (
       id TEXT PRIMARY KEY,
       event TEXT NOT NULL,

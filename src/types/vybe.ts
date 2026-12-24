@@ -255,6 +255,10 @@ export interface EconomyConfig {
   giftsVisible: boolean;
   minWithdrawalKes?: number;
   maxWithdrawalKes?: number;
+  minWithdrawalUsd?: number;
+  maxWithdrawalUsd?: number;
+  withdrawalCooldownDays?: number;
+  monthlyAutoPayoutDay?: number;
   mpesaFeeKes?: number;
   bankFeeKes?: number;
   paypalFeePercent?: number;
@@ -1064,6 +1068,60 @@ export interface ComplianceRequirementItem {
   detail: string;
 }
 
+export interface CreatorSavedPayoutMethod {
+  uid: string;
+  channel: WithdrawalChannel;
+  maskedDestination: string;
+  channelDetails?: WithdrawalChannelDetails;
+  verificationStatus: 'unverified' | 'verified';
+  autoPayoutEnabled: boolean;
+  verifiedByUid?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PayoutScheduleInfo {
+  nextMonthlyPayoutAt: string;
+  monthlyAutoPayoutDay: number;
+  monthlyCycleKey: string;
+  monthlyCycleProcessed: boolean;
+  nextManualWithdrawalAt: string;
+  manualCooldownActive: boolean;
+  cooldownDays: number;
+  lastWithdrawalAt?: string;
+  lastPayoutAt?: string;
+  minWithdrawalUsd: number;
+  maxWithdrawalUsd: number;
+  currency: 'USD';
+}
+
+export interface PayoutScheduleRunRecord {
+  id: string;
+  cycleKey: string;
+  mode: 'dry_run' | 'sandbox' | 'live' | 'queued';
+  triggerSource: 'scheduler' | 'admin_manual';
+  eligibleCount: number;
+  submittedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  totalAmountUsd: number;
+  status: 'running' | 'completed' | 'completed_with_errors' | 'failed';
+  errorMessage?: string;
+  startedAt: string;
+  completedAt?: string;
+  details?: Array<{
+    uid: string;
+    handle: string;
+    channel: string;
+    amountUsd: number;
+    amountKes: number;
+    action: 'submitted' | 'dry_run' | 'queued' | 'skipped' | 'failed';
+    reference?: string;
+    reason?: string;
+  }>;
+}
+
 export interface CreatorEarningsDashboardData {
   wallet: WalletState;
   kyc: CreatorKycProfile;
@@ -1071,9 +1129,15 @@ export interface CreatorEarningsDashboardData {
   ledger: CreatorEarningsLedgerEntry[];
   withdrawals: WithdrawalRecord[];
   auditLogs: WithdrawalAuditLog[];
+  payoutMethod?: CreatorSavedPayoutMethod | null;
+  payoutSchedule?: PayoutScheduleInfo;
   withdrawalConfig: {
     minWithdrawalKes: number;
     maxWithdrawalKes: number;
+    minWithdrawalUsd: number;
+    maxWithdrawalUsd: number;
+    withdrawalCooldownDays: number;
+    monthlyAutoPayoutDay: number;
     mpesaFeeKes: number;
     bankFeeKes: number;
     paypalFeePercent: number;
