@@ -253,16 +253,19 @@ import {
   buildVybeUrl,
   clearLastRoute,
   clearScrollPositions,
+  clearUserUiSnapshot,
   hasCachedSessionHint,
   isAppBootedInSession,
   markAppBootedInSession,
   parseVybeRoute,
   readCreatorRouteSnapshot,
   readScrollPosition,
+  readUserUiSnapshot,
   resolveInitialVybeRoute,
   saveCreatorRouteSnapshot,
   saveLastRoute,
   saveScrollPosition,
+  saveUserUiSnapshot,
   setCachedSessionHint,
 } from './lib/router';
 
@@ -420,10 +423,70 @@ export default function App() {
     }
   }, [activeSection, viewedCreator]);
 
-  const [user, setUser] = useState<UserProfile>(() => ({
-    ...INITIAL_USER,
-    avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
-  }));
+  const [user, setUser] = useState<UserProfile>(() => {
+    const cached = hasCachedSessionHint() ? readUserUiSnapshot() : null;
+    if (cached && cached.uid) {
+      return {
+        ...INITIAL_USER,
+        uid: cached.uid,
+        name: cached.name || INITIAL_USER.name,
+        handle: cached.handle || INITIAL_USER.handle,
+        avatarUrl: cached.avatarUrl || getSavedProfileAvatar(cached.uid),
+        coverUrl: cached.coverUrl || INITIAL_USER.coverUrl,
+        bio: cached.bio ?? INITIAL_USER.bio,
+        location: cached.location ?? INITIAL_USER.location,
+        country: cached.country ?? INITIAL_USER.country,
+        verified: Boolean(cached.verified),
+        followersCount:
+          typeof cached.followersCount === 'string'
+            ? cached.followersCount
+            : INITIAL_USER.followersCount,
+        followingCount:
+          typeof cached.followingCount === 'number'
+            ? cached.followingCount
+            : INITIAL_USER.followingCount,
+        likesCount:
+          typeof cached.likesCount === 'string'
+            ? cached.likesCount
+            : INITIAL_USER.likesCount,
+      };
+    }
+    return {
+      ...INITIAL_USER,
+      avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
+    };
+  });
+  useEffect(() => {
+    if (!fbUser?.uid || user.uid !== fbUser.uid) return;
+    saveUserUiSnapshot({
+      uid: user.uid,
+      name: user.name,
+      handle: user.handle,
+      avatarUrl: user.avatarUrl,
+      coverUrl: user.coverUrl,
+      bio: user.bio,
+      location: user.location,
+      country: user.country,
+      verified: user.verified,
+      followersCount: user.followersCount,
+      followingCount: user.followingCount,
+      likesCount: user.likesCount,
+    });
+  }, [
+    fbUser?.uid,
+    user.uid,
+    user.name,
+    user.handle,
+    user.avatarUrl,
+    user.coverUrl,
+    user.bio,
+    user.location,
+    user.country,
+    user.verified,
+    user.followersCount,
+    user.followingCount,
+    user.likesCount,
+  ]);
   const [wallet, setWallet] = useState<WalletState>(EMPTY_WALLET);
   const walletSyncRef = useRef(createWalletSyncController());
   const [earningsSummary, setEarningsSummary] = useState<EarningsSummary | null>(null);
@@ -3358,6 +3421,9 @@ export default function App() {
         setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
         setBiometricSetupOpen(false);
         setLoginBiometricUnlocked(false);
+        clearUserUiSnapshot();
+        clearLastRoute();
+        clearScrollPositions();
         setUser({
           ...INITIAL_USER,
           avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
@@ -6949,6 +7015,7 @@ export default function App() {
     setLoginBiometricUnlocked(false);
     setBiometricSetupOpen(false);
     setGuestViewingLegal(false);
+    clearUserUiSnapshot();
     clearLastRoute();
     clearScrollPositions();
     await signOut(auth);
@@ -10366,53 +10433,39 @@ export default function App() {
     google_search: 'Discover',
   };
 
-  if (!authInitialized) {
-    // Only display the full-screen splash screen during genuine first startup.
-    // On page refreshes or warm session restoration, preserve the exact current route shell without redirecting or flashing login.
-    if (!isWarmRefresh) {
-      return (
-        <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
-          <div className="flex flex-col items-center gap-3 animate-pulse">
-            <VybeLogo size="splash" rounded="2xl" glow />
-            <div className="flex flex-col items-center leading-none">
-              <div className="flex items-center gap-1.5">
-                <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
-                  VYBE
-                </span>
-                <span className="font-display font-extrabold text-xl text-vybeCyan tracking-tight">
-                  CONNECT
-                </span>
-              </div>
-              <span className="text-[11px] font-medium lowercase tracking-[0.28em] text-white text-center mt-1">
-                africa
+  // Keep the official full-screen splash screen ONLY for a genuine first launch (no prior boot/session hint).
+  // On normal browser refreshes for signed-in users, render the active route shell directly with zero splash-screen interruption
+  // while Firebase Auth silently verifies the session in the background.
+  const showSignedOutScreen =
+    (authInitialized && !fbUser) || (!authInitialized && isWarmRefresh && !hasCachedSessionHint());
+
+  if (!authInitialized && !isWarmRefresh) {
+    return (
+      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
+        <div className="flex flex-col items-center gap-3 animate-pulse">
+          <VybeLogo size="splash" rounded="2xl" glow />
+          <div className="flex flex-col items-center leading-none">
+            <div className="flex items-center gap-1.5">
+              <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
+                VYBE
+              </span>
+              <span className="font-display font-extrabold text-xl text-vybeCyan tracking-tight">
+                CONNECT
               </span>
             </div>
-            <p className="text-xs text-zinc-400 tracking-wide mt-1">
-              WATCH • CONNECT • CHAT • CREATE • EARN
-            </p>
+            <span className="text-[11px] font-medium lowercase tracking-[0.28em] text-white text-center mt-1">
+              africa
+            </span>
           </div>
-        </div>
-      );
-    }
-
-    // Neutral application loading screen during warm refresh / session restoration:
-    // never renders Feed, a fake 0-coin sidebar, or "Refreshing Feed..." copy.
-    return (
-      <div
-        role="status"
-        aria-live="polite"
-        aria-label="Loading Vybe Connect"
-        className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden"
-      >
-        <div className="flex flex-col items-center gap-4">
-          <VybeLogo size="xl" rounded="2xl" glow />
-          <div className="w-6 h-6 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
+          <p className="text-xs text-zinc-400 tracking-wide mt-1">
+            WATCH • CONNECT • CHAT • CREATE • EARN
+          </p>
         </div>
       </div>
     );
   }
 
-  if (!fbUser) {
+  if (showSignedOutScreen) {
     return (
       <div className="relative flex flex-col h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
         {/* Toast Notification Banner */}
@@ -11557,7 +11610,13 @@ export default function App() {
             />
           )}
 
-          {activeSection === 'admin' && (
+          {activeSection === 'admin' && !authInitialized && (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <div className="w-6 h-6 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
+            </div>
+          )}
+
+          {activeSection === 'admin' && authInitialized && (
             <AdminDashboardView
               isAdmin={isAdmin}
               uid={fbUser?.uid ?? null}

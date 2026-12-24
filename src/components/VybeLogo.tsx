@@ -1,7 +1,7 @@
 import React from 'react';
 
 export const OFFICIAL_VYBE_LOGO_SRC =
-  '/assets/aistudio/file_00000000fcc4821190296d050fae756a_12cbab89.png';
+  '/assets/aistudio/file_000000004df88230a6b0c228d7c031ad_e77270cc.webp';
 
 export type VybeLogoSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'splash';
 

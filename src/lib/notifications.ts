@@ -165,8 +165,8 @@ export function showSystemMessageNotification(params: {
   try {
     const notif = new window.Notification(params.title, {
       body: params.body,
-      icon: params.icon || '/pwa-192x192.png',
-      badge: '/pwa-96x96.png',
+      icon: params.icon || '/pwa-192x192.png?v=2',
+      badge: '/pwa-96x96.png?v=2',
       tag: `vybe-dm-${params.dedupKey}`,
       renotify: false,
     } as NotificationOptions);

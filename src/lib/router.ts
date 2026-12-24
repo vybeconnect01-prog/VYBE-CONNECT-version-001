@@ -275,7 +275,75 @@ const SESSION_HINT_KEY = 'vybe_auth_session_hint_v1';
 const CREATOR_SNAPSHOT_KEY = 'vybe_last_creator_route_v1';
 const LAST_ROUTE_KEY = 'vybe_last_route_v1';
 const SCROLL_POSITIONS_KEY = 'vybe_scroll_positions_v1';
+const USER_UI_SNAPSHOT_KEY = 'vybe_user_ui_snapshot_v1';
 const MAX_SCROLL_ENTRIES = 30;
+
+export interface CachedUserUiSnapshot {
+  uid: string;
+  name?: string;
+  handle?: string;
+  avatarUrl?: string;
+  coverUrl?: string;
+  bio?: string;
+  location?: string;
+  country?: string;
+  verified?: boolean;
+  followersCount?: string;
+  followingCount?: number;
+  likesCount?: string;
+}
+
+export function saveUserUiSnapshot(snapshot: CachedUserUiSnapshot | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (!snapshot || !snapshot.uid) {
+      window.localStorage.removeItem(USER_UI_SNAPSHOT_KEY);
+      return;
+    }
+    const clean: CachedUserUiSnapshot = {
+      uid: snapshot.uid,
+      name: snapshot.name,
+      handle: snapshot.handle,
+      avatarUrl: snapshot.avatarUrl,
+      coverUrl: snapshot.coverUrl,
+      bio: snapshot.bio,
+      location: snapshot.location,
+      country: snapshot.country,
+      verified: Boolean(snapshot.verified),
+      followersCount:
+        typeof snapshot.followersCount === 'string' ? snapshot.followersCount : undefined,
+      followingCount:
+        typeof snapshot.followingCount === 'number' ? snapshot.followingCount : undefined,
+      likesCount: typeof snapshot.likesCount === 'string' ? snapshot.likesCount : undefined,
+    };
+    window.localStorage.setItem(USER_UI_SNAPSHOT_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function readUserUiSnapshot(): CachedUserUiSnapshot | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(USER_UI_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedUserUiSnapshot>;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid.trim()) return null;
+    return parsed as CachedUserUiSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export function clearUserUiSnapshot(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(USER_UI_SNAPSHOT_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
 
 export function isAppBootedInSession(): boolean {
   try {
