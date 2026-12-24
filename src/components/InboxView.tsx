@@ -641,7 +641,7 @@ export function InboxView({
   );
 
   useEffect(() => {
-    if (!requestedDrawerMode) return;
+    if (!requestedDrawerMode || requestedDrawerMode.seq === 0) return;
     if (requestedThreadTarget?.threadId && requestedDrawerMode.mode === 'none') {
       return;
     }

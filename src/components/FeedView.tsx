@@ -43,6 +43,7 @@ import { MotionCanvas } from './MotionCanvas';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { VybeLogo } from './VybeLogo';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface HeartBurst {
@@ -1587,7 +1588,8 @@ export function FeedView({
       <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none">
         {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search & Friends */}
         <div className="flex items-center justify-between gap-2 pb-1">
-          <div className="flex items-center gap-1 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
+          <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
+            <VybeLogo size="xs" rounded="md" />
             <span className="font-display font-extrabold italic text-sm tracking-tight text-white">
               VYBE
             </span>

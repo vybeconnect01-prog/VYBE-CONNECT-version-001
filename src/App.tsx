@@ -145,6 +145,7 @@ import {
   HumanChallengeData,
   HumanVerificationModal,
 } from './components/HumanVerificationModal';
+import { VybeLogo } from './components/VybeLogo';
 import {
   acknowledgeFirestoreMessagesDelivered,
   addCommentIfRemoteVideo,
@@ -250,12 +251,18 @@ import {
 } from './utils/conversation';
 import {
   buildVybeUrl,
+  clearLastRoute,
+  clearScrollPositions,
   hasCachedSessionHint,
   isAppBootedInSession,
   markAppBootedInSession,
   parseVybeRoute,
   readCreatorRouteSnapshot,
+  readScrollPosition,
+  resolveInitialVybeRoute,
   saveCreatorRouteSnapshot,
+  saveLastRoute,
+  saveScrollPosition,
   setCachedSessionHint,
 } from './lib/router';
 
@@ -341,13 +348,22 @@ function encodeAvatarFileToDataUrl(file: File): Promise<string> {
 }
 
 export default function App() {
-  const initialRoute = useMemo(
+  const initialRouteResolution = useMemo(
     () =>
       typeof window !== 'undefined'
-        ? parseVybeRoute(window.location.pathname, window.location.search, window.location.hash)
-        : { section: 'home' as AppSection, hasPaymentCallback: false },
+        ? resolveInitialVybeRoute(
+            window.location.pathname,
+            window.location.search,
+            window.location.hash
+          )
+        : {
+            route: { section: 'home' as AppSection, hasPaymentCallback: false },
+            restoredFromSession: false,
+            resolvedUrl: '/',
+          },
     []
   );
+  const initialRoute = initialRouteResolution.route;
   const [isWarmRefresh] = useState<boolean>(
     () => isAppBootedInSession() || hasCachedSessionHint()
   );
@@ -387,7 +403,12 @@ export default function App() {
     seq: number;
   } | null>(null);
   const creatorLoadSeqRef = useRef(0);
-  const feedScrollTopRef = useRef<number>(0);
+  const feedScrollTopRef = useRef<number>(
+    initialRoute.section === 'home'
+      ? readScrollPosition(initialRouteResolution.resolvedUrl || '/')
+      : 0
+  );
+  const mainContainerRef = useRef<HTMLElement | null>(null);
   const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
@@ -1030,8 +1051,11 @@ export default function App() {
     if (!hasMountedUrlSyncRef.current) {
       hasMountedUrlSyncRef.current = true;
       lastSyncedUrlRef.current = `${window.location.pathname}${window.location.search}`;
-      // Normalize legacy query routes (e.g. ?openThread=...) without creating extra history entries
-      if (window.location.search.includes('openThread=')) {
+      // Restore address bar immediately when a shell/iframe reload landed on bare / or normalize legacy ?openThread=...
+      if (
+        initialRouteResolution.restoredFromSession ||
+        window.location.search.includes('openThread=')
+      ) {
         try {
           window.history.replaceState({ vybeRoute: true }, '', nextUrl);
           lastSyncedUrlRef.current = nextUrl;
@@ -1039,16 +1063,19 @@ export default function App() {
           // ignore history API errors
         }
       }
+      saveLastRoute(nextUrl);
       return;
     }
 
     if (isHandlingPopStateRef.current) {
       isHandlingPopStateRef.current = false;
       lastSyncedUrlRef.current = `${window.location.pathname}${window.location.search}`;
+      saveLastRoute(lastSyncedUrlRef.current);
       return;
     }
 
     const currentFull = `${window.location.pathname}${window.location.search}`;
+    saveLastRoute(nextUrl);
     if (nextUrl === currentFull || nextUrl === lastSyncedUrlRef.current) {
       return;
     }
@@ -1074,7 +1101,41 @@ export default function App() {
     viewedCreator?.uid,
     viewedCreator?.handle,
     discoverQuery,
+    initialRouteResolution.restoredFromSession,
   ]);
+  // Persist & restore scroll position for secondary scrollable views on refresh/route switch
+  useEffect(() => {
+    const container = mainContainerRef.current;
+    if (!container || activeSection === 'home' || !authInitialized || !fbUser) return;
+    const routeKey = lastSyncedUrlRef.current || `${window.location.pathname}${window.location.search}`;
+    const savedTop = readScrollPosition(routeKey);
+    let rafId = 0;
+    if (savedTop > 0) {
+      rafId = window.requestAnimationFrame(() => {
+        const scroller = container.querySelector<HTMLElement>('.overflow-y-auto');
+        if (scroller && scroller.scrollTop === 0) {
+          scroller.scrollTop = savedTop;
+        }
+      });
+    }
+    let saveTimer = 0;
+    const handleScroll = (ev: Event) => {
+      const target = ev.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (!target.classList.contains('overflow-y-auto')) return;
+      window.clearTimeout(saveTimer);
+      const top = target.scrollTop;
+      saveTimer = window.setTimeout(() => {
+        saveScrollPosition(routeKey, top);
+      }, 120);
+    };
+    container.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.clearTimeout(saveTimer);
+      container.removeEventListener('scroll', handleScroll, { capture: true });
+    };
+  }, [activeSection, authInitialized, fbUser, profileTab, activeInboxThreadId, selectedCommunityId]);
   const [customSounds, setCustomSounds] = useState<string[]>([]);
   const [storedSounds, setStoredSounds] = useState<StoredPlatformSound[]>([]);
   const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
@@ -3246,29 +3307,33 @@ export default function App() {
     void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
   }, [hydrateServerFeed]);
 
-  // Ensure auth persistence is configured on startup so sessions survive page reloads & restarts
+  // Ensure auth persistence settles BEFORE subscribing to auth state so sessions and routes restore in deterministic order
   useEffect(() => {
-    void ensureAuthPersistence();
-  }, []);
+    let cancelled = false;
+    let unsubAuth: (() => void) | null = null;
 
-  // 2. Firebase Auth state & Firestore account hydration
-  useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
-      const syncSeq = ++authSyncSeqRef.current;
-      const nextUid = currentUser?.uid ?? null;
-      const prevUid = prevAuthUidRef.current;
-      const isAccountSwitch = prevUid !== null && prevUid !== nextUid;
-      if (prevUid !== nextUid) {
-        prevAuthUidRef.current = nextUid;
-        walletSyncRef.current.setActiveAccount(nextUid);
-        setWallet(EMPTY_WALLET);
-        setLoginBiometricUnlocked(false);
-        setThreads(INITIAL_MESSAGES);
-        // Preserve deep-linked / refreshed inbox thread during initial session restoration; only clear on account switch or sign-out
-        if (isAccountSwitch || !nextUid) {
-          setPendingInboxThread(null);
-          setActiveInboxThreadId(null);
-        }
+    const startAuthListener = () => {
+      if (cancelled) return;
+      unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
+        const syncSeq = ++authSyncSeqRef.current;
+        const nextUid = currentUser?.uid ?? null;
+        const prevUid = prevAuthUidRef.current;
+        const isAccountSwitch = prevUid !== null && prevUid !== nextUid;
+        if (prevUid !== nextUid) {
+          prevAuthUidRef.current = nextUid;
+          walletSyncRef.current.setActiveAccount(nextUid);
+          setWallet(EMPTY_WALLET);
+          setLoginBiometricUnlocked(false);
+          setThreads(INITIAL_MESSAGES);
+          // Preserve deep-linked / refreshed inbox thread during initial session restoration; only clear on account switch or sign-out
+          if (isAccountSwitch || !nextUid) {
+            setPendingInboxThread(null);
+            setActiveInboxThreadId(null);
+            if (isAccountSwitch) {
+              clearLastRoute();
+              clearScrollPositions();
+            }
+          }
         unresolvedPeerKeysRef.current.clear();
         presenceMapRef.current = {};
         setPresenceMap({});
@@ -3741,9 +3806,13 @@ export default function App() {
         console.error('Failed to sync authenticated profile:', err);
       }
     });
+    };
+
+    void ensureAuthPersistence().finally(startAuthListener);
 
     return () => {
-      unsubAuth();
+      cancelled = true;
+      unsubAuth?.();
       unsubWalletRef.current?.();
       unsubWalletRef.current = null;
     };
@@ -6880,6 +6949,8 @@ export default function App() {
     setLoginBiometricUnlocked(false);
     setBiometricSetupOpen(false);
     setGuestViewingLegal(false);
+    clearLastRoute();
+    clearScrollPositions();
     await signOut(auth);
     showToast('Signed out safely', '👋');
   };
@@ -10302,6 +10373,7 @@ export default function App() {
       return (
         <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
           <div className="flex flex-col items-center gap-3 animate-pulse">
+            <VybeLogo size="splash" rounded="2xl" glow />
             <div className="flex flex-col items-center leading-none">
               <div className="flex items-center gap-1.5">
                 <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
@@ -10323,56 +10395,18 @@ export default function App() {
       );
     }
 
+    // Neutral application loading screen during warm refresh / session restoration:
+    // never renders Feed, a fake 0-coin sidebar, or "Refreshing Feed..." copy.
     return (
-      <div className="relative flex h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
-        <DesktopSidebar
-          activeSection={activeSection}
-          feedMode={feedMode}
-          unreadCount={0}
-          pendingFriendRequestsCount={0}
-          purchasedCoins={0}
-          bonusCoins={0}
-          availableEarningsKes={0}
-          user={user}
-          isAdmin={false}
-          giftsVisible={economyConfig.giftsVisible}
-          onNavigate={setActiveSection}
-          onSwitchFeedMode={setFeedMode}
-          onOpenCreate={() => {}}
-          onOpenTopUp={() => {}}
-        />
-        <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-          <header className="shrink-0 h-12 bg-[#10101B]/95 border-b border-white/10 px-4 flex items-center justify-between">
-            <span className="font-display font-extrabold text-sm text-white">
-              {sectionLabel[activeSection]}
-            </span>
-            <span className="w-4 h-4 rounded-full border-2 border-vybeCyan/30 border-t-vybeCyan animate-spin" />
-          </header>
-          <main className="flex-1 flex items-center justify-center p-6">
-            <div className="flex flex-col items-center gap-3 text-center">
-              <div className="w-7 h-7 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
-              <p className="text-xs font-medium text-zinc-400">
-                Refreshing {sectionLabel[activeSection]}...
-              </p>
-            </div>
-          </main>
-          <nav
-            aria-label="Primary navigation"
-            className="lg:hidden relative z-40 min-h-[58px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-2 grid grid-cols-5 items-center shrink-0"
-          >
-            {(['home', 'discover', 'creator', 'inbox', 'profile'] as AppSection[]).map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => setActiveSection(sec)}
-                className={`text-[10px] font-bold py-2 rounded-lg transition cursor-pointer ${
-                  activeSection === sec ? 'text-vybeCyan' : 'text-zinc-500'
-                }`}
-              >
-                {sectionLabel[sec]}
-              </button>
-            ))}
-          </nav>
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label="Loading Vybe Connect"
+        className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden"
+      >
+        <div className="flex flex-col items-center gap-4">
+          <VybeLogo size="xl" rounded="2xl" glow />
+          <div className="w-6 h-6 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
         </div>
       </div>
     );
@@ -10412,18 +10446,21 @@ export default function App() {
                 <ArrowLeft className="w-4 h-4 text-vybeCyan" />
                 <span>Back to Sign In</span>
               </button>
-              <div className="flex flex-col items-center leading-none">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-display font-extrabold italic text-sm text-white">
-                    VYBE
-                  </span>
-                  <span className="font-display font-extrabold text-xs text-vybeCyan">
-                    CONNECT
+              <div className="flex items-center gap-2">
+                <VybeLogo size="sm" rounded="md" />
+                <div className="flex flex-col items-center leading-none">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-display font-extrabold italic text-sm text-white">
+                      VYBE
+                    </span>
+                    <span className="font-display font-extrabold text-xs text-vybeCyan">
+                      CONNECT
+                    </span>
+                  </div>
+                  <span className="text-[8px] font-medium lowercase tracking-[0.26em] text-white text-center mt-0.5">
+                    africa
                   </span>
                 </div>
-                <span className="text-[8px] font-medium lowercase tracking-[0.26em] text-white text-center mt-0.5">
-                  africa
-                </span>
               </div>
             </header>
             <div className="flex-1 overflow-hidden">
@@ -10725,7 +10762,7 @@ export default function App() {
           </div>
         )}
 
-        <main className="relative flex-1 w-full overflow-hidden flex items-center justify-center">
+        <main ref={mainContainerRef} className="relative flex-1 w-full overflow-hidden flex items-center justify-center">
           {activeSection === 'home' && (
             <div className="w-full h-full lg:flex lg:items-center lg:justify-center">
               <div className="w-full h-full lg:max-w-[540px] lg:border-x lg:border-white/8 overflow-hidden">
@@ -10889,6 +10926,8 @@ export default function App() {
                   savedScrollTop={feedScrollTopRef.current}
                   onScrollPositionChange={(scrollTop) => {
                     feedScrollTopRef.current = scrollTop;
+                    const feedKey = buildVybeUrl({ section: 'home', feedMode });
+                    saveScrollPosition(feedKey, scrollTop);
                   }}
                 />
               </div>

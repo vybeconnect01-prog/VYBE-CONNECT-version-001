@@ -273,6 +273,9 @@ export function buildVybeUrl(input: {
 const APP_BOOTED_KEY = 'vybe_app_booted_v1';
 const SESSION_HINT_KEY = 'vybe_auth_session_hint_v1';
 const CREATOR_SNAPSHOT_KEY = 'vybe_last_creator_route_v1';
+const LAST_ROUTE_KEY = 'vybe_last_route_v1';
+const SCROLL_POSITIONS_KEY = 'vybe_scroll_positions_v1';
+const MAX_SCROLL_ENTRIES = 30;
 
 export function isAppBootedInSession(): boolean {
   try {
@@ -307,6 +310,128 @@ export function setCachedSessionHint(signedIn: boolean): void {
       window.localStorage.setItem(SESSION_HINT_KEY, '1');
     } else {
       window.localStorage.removeItem(SESSION_HINT_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function saveLastRoute(url: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const trimmed = (url || '').trim();
+    if (!trimmed.startsWith('/')) return;
+    // Strip transient payment callback parameters from the saved fallback route
+    const [pathPart, searchPart = ''] = trimmed.split('?');
+    if (searchPart && hasPaymentCallbackParams(`?${searchPart}`)) {
+      const cleaned = new URLSearchParams(searchPart);
+      for (const key of PAYMENT_CALLBACK_KEYS) {
+        cleaned.delete(key);
+      }
+      const qs = cleaned.toString();
+      window.sessionStorage.setItem(LAST_ROUTE_KEY, qs ? `${pathPart}?${qs}` : pathPart || '/');
+      return;
+    }
+    window.sessionStorage.setItem(LAST_ROUTE_KEY, trimmed);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function readLastRoute(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.sessionStorage.getItem(LAST_ROUTE_KEY);
+    if (!raw || !raw.startsWith('/')) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function clearLastRoute(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(LAST_ROUTE_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function resolveInitialVybeRoute(
+  pathname: string,
+  search = '',
+  hash = ''
+): { route: ParsedVybeRoute; restoredFromSession: boolean; resolvedUrl: string } {
+  const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
+  const cleanSearch = (search || '').trim();
+  const cleanHash = (hash || '').trim();
+  const isBareRoot = cleanPath === '/' && !cleanSearch && !cleanHash;
+
+  if (isBareRoot) {
+    const saved = readLastRoute();
+    if (saved && saved !== '/') {
+      const qIdx = saved.indexOf('?');
+      const savedPath = qIdx >= 0 ? saved.slice(0, qIdx) : saved;
+      const savedSearch = qIdx >= 0 ? saved.slice(qIdx) : '';
+      return {
+        route: parseVybeRoute(savedPath, savedSearch, ''),
+        restoredFromSession: true,
+        resolvedUrl: saved,
+      };
+    }
+  }
+
+  return {
+    route: parseVybeRoute(pathname, search, hash),
+    restoredFromSession: false,
+    resolvedUrl: `${cleanPath}${cleanSearch}`,
+  };
+}
+
+function readAllScrollPositions(): Record<string, number> {
+  try {
+    if (typeof window === 'undefined') return {};
+    const raw = window.sessionStorage.getItem(SCROLL_POSITIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveScrollPosition(routeKey: string, scrollTop: number): void {
+  try {
+    if (typeof window === 'undefined' || !routeKey) return;
+    const safeTop = Math.max(0, Math.round(Number(scrollTop) || 0));
+    const map = readAllScrollPositions();
+    delete map[routeKey];
+    map[routeKey] = safeTop;
+    const keys = Object.keys(map);
+    if (keys.length > MAX_SCROLL_ENTRIES) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_SCROLL_ENTRIES)) {
+        delete map[oldKey];
+      }
+    }
+    window.sessionStorage.setItem(SCROLL_POSITIONS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+export function readScrollPosition(routeKey: string): number {
+  if (!routeKey) return 0;
+  const map = readAllScrollPositions();
+  const val = map[routeKey];
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function clearScrollPositions(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem(SCROLL_POSITIONS_KEY);
     }
   } catch {
     // ignore storage restrictions

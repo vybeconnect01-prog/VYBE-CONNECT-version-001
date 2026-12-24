@@ -1,4 +1,5 @@
 import React from 'react';
+import { VybeLogo } from './VybeLogo';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -30,6 +31,7 @@ export class ErrorBoundary extends React.Component<
       return (
         <div className="min-h-screen bg-[#10101B] text-white flex items-center justify-center p-6">
           <div className="max-w-md w-full bg-[#1C1C2B] border border-white/15 rounded-3xl p-6 text-center space-y-4">
+            <VybeLogo size="xl" rounded="xl" glow className="mx-auto" />
             <h1 className="font-display font-extrabold text-xl text-vybeCyan">
               VYBE CONNECT
             </h1>

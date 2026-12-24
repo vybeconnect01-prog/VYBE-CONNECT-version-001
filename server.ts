@@ -5390,8 +5390,9 @@ export async function startServer(options?: StartServerOptions) {
           errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
           errorMessage: 'Server SMTP/Resend not configured; falling back to Firebase Auth client SDK.',
         });
-        res.status(503).json({
+        res.status(200).json({
           ok: false,
+          status: 'unconfigured',
           fallbackToFirebaseClient: true,
           code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
           error: providerStatus.note,
@@ -5506,8 +5507,9 @@ export async function startServer(options?: StartServerOptions) {
           errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
           errorMessage: 'Server SMTP/Resend not configured; falling back to Firebase Auth client SDK.',
         });
-        res.status(503).json({
+        res.status(200).json({
           ok: false,
+          status: 'unconfigured',
           fallbackToFirebaseClient: true,
           code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
           error: providerStatus.note,

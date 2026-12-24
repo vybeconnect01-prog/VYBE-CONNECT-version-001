@@ -32,6 +32,7 @@ import {
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { VybeLogo } from './VybeLogo';
 import {
   getCurrentAuthHostname,
   isLocalIpAliasHost,
@@ -1789,18 +1790,21 @@ export function AuthOnboardingModal({
     >
       <div className="w-full max-w-md bg-[#1C1C2B] border border-white/15 rounded-3xl p-6 shadow-2xl animate-slide-up space-y-4 my-auto">
         <div className="flex items-center justify-between">
-          <div className="inline-flex flex-col items-center">
-            <div className="flex items-center gap-1.5">
-              <span className="font-display font-extrabold italic text-lg text-white">
-                VYBE
-              </span>
-              <span className="font-display font-extrabold text-base text-vybeCyan">
-                CONNECT
+          <div className="inline-flex items-center gap-2.5">
+            <VybeLogo size="lg" rounded="xl" glow />
+            <div className="inline-flex flex-col items-center">
+              <div className="flex items-center gap-1.5">
+                <span className="font-display font-extrabold italic text-lg text-white">
+                  VYBE
+                </span>
+                <span className="font-display font-extrabold text-base text-vybeCyan">
+                  CONNECT
+                </span>
+              </div>
+              <span className="text-[10px] font-semibold tracking-[0.26em] text-white lowercase -mt-0.5">
+                africa
               </span>
             </div>
-            <span className="text-[10px] font-semibold tracking-[0.26em] text-white lowercase -mt-0.5">
-              africa
-            </span>
           </div>
           {!required && (
             <button

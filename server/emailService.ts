@@ -324,7 +324,13 @@ export function recordEmailDeliveryLog(params: {
     ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
     ...(safeErrorMsg ? { error: safeErrorMsg } : {}),
   };
-  if (params.status === 'accepted' || params.status === 'submitted_enumeration_protected') {
+  const isExpectedFallback =
+    params.status === 'unconfigured' && params.provider === 'firebase_auth';
+  if (
+    params.status === 'accepted' ||
+    params.status === 'submitted_enumeration_protected' ||
+    isExpectedFallback
+  ) {
     console.log('[EmailDelivery]', JSON.stringify(logPayload));
   } else {
     console.warn('[EmailDelivery]', JSON.stringify(logPayload));

@@ -26,6 +26,7 @@ import { PWAInstallButton } from './PWAInstallBanner';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { VybeLogo } from './VybeLogo';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface DesktopSidebarProps {
@@ -82,14 +83,17 @@ export function DesktopSidebar({
             onNavigate('home');
             onSwitchFeedMode('foryou');
           }}
-          className="text-left mb-3 px-1 cursor-pointer flex items-center gap-1"
+          className="text-left mb-3 px-1 cursor-pointer flex items-center gap-2"
         >
-          <span className="font-display font-extrabold italic text-base tracking-tight text-white">
-            VYBE
-          </span>
-          <span className="font-display font-extrabold text-sm tracking-wide text-vybeCyan">
-            CONNECT
-          </span>
+          <VybeLogo size="md" rounded="lg" />
+          <div className="flex items-center gap-1">
+            <span className="font-display font-extrabold italic text-base tracking-tight text-white">
+              VYBE
+            </span>
+            <span className="font-display font-extrabold text-sm tracking-wide text-vybeCyan">
+              CONNECT
+            </span>
+          </div>
         </button>
 
         {/* Core Social Navigation */}
