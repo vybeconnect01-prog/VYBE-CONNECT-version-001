@@ -363,6 +363,22 @@ export function markAppBootedInSession(): void {
   }
 }
 
+export function isBrowserPageReload(): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof window.performance === 'undefined') {
+      return false;
+    }
+    const entries = window.performance.getEntriesByType?.('navigation');
+    if (Array.isArray(entries) && entries.length > 0) {
+      const navEntry = entries[0] as PerformanceNavigationTiming;
+      return navEntry?.type === 'reload';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function hasCachedSessionHint(): boolean {
   try {
     return typeof window !== 'undefined' && window.localStorage.getItem(SESSION_HINT_KEY) === '1';

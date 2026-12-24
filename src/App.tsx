@@ -256,6 +256,7 @@ import {
   clearUserUiSnapshot,
   hasCachedSessionHint,
   isAppBootedInSession,
+  isBrowserPageReload,
   markAppBootedInSession,
   parseVybeRoute,
   readCreatorRouteSnapshot,
@@ -367,8 +368,10 @@ export default function App() {
     []
   );
   const initialRoute = initialRouteResolution.route;
+  // Show the original animated introduction on every genuine fresh launch (new tab / reopened app),
+  // even for returning signed-in users. Only skip it on normal page refreshes within an active session.
   const [isWarmRefresh] = useState<boolean>(
-    () => isAppBootedInSession() || hasCachedSessionHint()
+    () => isAppBootedInSession() || isBrowserPageReload()
   );
 
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
@@ -10433,9 +10436,10 @@ export default function App() {
     google_search: 'Discover',
   };
 
-  // Keep the official full-screen splash screen ONLY for a genuine first launch (no prior boot/session hint).
-  // On normal browser refreshes for signed-in users, render the active route shell directly with zero splash-screen interruption
-  // while Firebase Auth silently verifies the session in the background.
+  // Keep the official full-screen animated introduction for every genuine fresh app launch
+  // (whether signed in or signed out). On normal browser refreshes within an active session,
+  // skip the intro and render the active route shell (or sign-in screen) directly while
+  // Firebase Auth silently verifies the session in the background.
   const showSignedOutScreen =
     (authInitialized && !fbUser) || (!authInitialized && isWarmRefresh && !hasCachedSessionHint());
 
