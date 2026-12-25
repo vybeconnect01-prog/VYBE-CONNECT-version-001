@@ -1421,7 +1421,7 @@ export async function sendMessageToFirestore(params: {
   }
 
   if (!isGroup && !resolvedRecipientUid) {
-    // Non-Firebase seed/preview threads don't have a real recipient UID; server SQLite handles them.
+    // Threads without a resolved Firebase recipient UID fall back to the authoritative server API.
     return null;
   }
 

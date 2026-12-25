@@ -15,8 +15,8 @@ export function isGroupConversationId(threadId: string | null | undefined): bool
 }
 
 /**
- * Distinguishes real Firebase Auth / account UIDs from handle or seed placeholders
- * such as "@briangathura", "creator-zuri", "profile_...", or "guest-preview".
+ * Distinguishes real Firebase Auth / account UIDs from handle or legacy placeholder IDs
+ * such as "@handle", "creator-...", "profile_...", or "guest-preview".
  */
 export function isLikelyFirebaseUid(value: string | null | undefined): boolean {
   const clean = String(value || '').trim();
