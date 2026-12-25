@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Film, ImageOff } from 'lucide-react';
 import { resolveFirebaseStorageDownloadUrl } from '../lib/mediaUpload';
+import { isDirectlyPlayableVideoUrl } from '../utils/videoUrl';
 
 interface ResilientPostMediaProps {
   mediaUrl?: string;
@@ -44,7 +45,13 @@ export const ResilientPostMedia = React.memo(function ResilientPostMedia({
   preferVideoElement = false,
 }: ResilientPostMediaProps) {
   const safePoster = isPublicRenderableUrl(posterUrl) ? posterUrl : undefined;
-  const safeMedia = isPublicRenderableUrl(mediaUrl) ? mediaUrl : undefined;
+  const safeMedia = isPublicRenderableUrl(mediaUrl)
+    ? mediaType === 'video'
+      ? isDirectlyPlayableVideoUrl(mediaUrl, storagePath)
+        ? mediaUrl
+        : undefined
+      : mediaUrl
+    : undefined;
 
   const [resolvedUrl, setResolvedUrl] = useState<string | undefined>(() => {
     if (mediaType === 'video') {
@@ -129,6 +136,9 @@ export const ResilientPostMedia = React.memo(function ResilientPostMedia({
         poster={safePoster}
         muted
         playsInline
+        disablePictureInPicture
+        disableRemotePlayback
+        controlsList="nodownload noplaybackrate noremoteplayback"
         preload="metadata"
         draggable={false}
         onError={handleError}

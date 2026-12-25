@@ -452,6 +452,9 @@ export function WhatsAppStatusRow({
                 src={currentSlide.url}
                 autoPlay
                 playsInline
+                disablePictureInPicture
+                disableRemotePlayback
+                controlsList="nodownload noplaybackrate noremoteplayback"
                 className="max-h-full w-full object-contain"
               />
             )}

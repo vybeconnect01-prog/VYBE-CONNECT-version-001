@@ -92,7 +92,14 @@ import {
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
-import { claimAudioFocus, releaseAudioFocus } from './lib/mediaPlaybackManager';
+import {
+  claimAudioFocus,
+  pauseAndReleaseMediaElement,
+  registerMediaElement,
+  releaseAudioFocus,
+  stopAllPlayback,
+  unregisterMediaElement,
+} from './lib/mediaPlaybackManager';
 import { SoundsDiscoverView } from './components/SoundsDiscoverView';
 import {
   DEFAULT_PREMIUM_PLAN_CONFIG,
@@ -5689,6 +5696,73 @@ export default function App() {
     [posts, activePostId]
   );
   const lastAudioPostIdRef = useRef<string | null>(null);
+  const postsRef = useRef(posts);
+  postsRef.current = posts;
+  const fbUserRef = useRef(fbUser);
+  fbUserRef.current = fbUser;
+
+  const handleRecoveredMediaUrl = useCallback(
+    (
+      postId: string,
+      patch: {
+        mediaUrl?: string;
+        posterUrl?: string;
+        storagePath?: string;
+        videoStatus?: 'ready' | 'failed';
+      }
+    ) => {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                ...(patch.mediaUrl ? { mediaUrl: patch.mediaUrl } : {}),
+                ...(patch.posterUrl ? { posterUrl: patch.posterUrl } : {}),
+                ...(patch.storagePath ? { storagePath: patch.storagePath } : {}),
+                ...(patch.videoStatus ? { videoStatus: patch.videoStatus } : {}),
+              }
+            : p
+        )
+      );
+      const target = postsRef.current.find((p) => p.id === postId);
+      const authUser = fbUserRef.current;
+      if (
+        authUser &&
+        (target?.authorUid === authUser.uid ||
+          authUser.email === 'vybeconnect01@gmail.com')
+      ) {
+        void authUser
+          .getIdToken()
+          .then((token) =>
+            fetch(`/api/social/posts/${encodeURIComponent(postId)}/refresh-media-url`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify(patch),
+            })
+          )
+          .catch(() => {});
+        if (authUser.emailVerified && !target?.isPrivate) {
+          void updateVideoMediaUrlIfRemote(postId, patch).catch(() => {});
+        }
+      }
+    },
+    []
+  );
+
+  // Stop every feed video/audio immediately when navigating off the Home Feed
+  useEffect(() => {
+    if (activeSection !== 'home') {
+      stopAllPlayback();
+      if (phoneAudioRef.current) {
+        pauseAndReleaseMediaElement(phoneAudioRef.current, { releaseSource: true });
+      }
+      vybeSoundEngine.stop();
+      releaseAudioFocus('home-bg-audio');
+    }
+  }, [activeSection]);
 
   useEffect(() => {
     setActivePhoneAudioUrl(null);
@@ -5700,7 +5774,7 @@ export default function App() {
     lastAudioPostIdRef.current = activePost?.id ?? null;
 
     if (postSwitched && audioEl) {
-      audioEl.pause();
+      pauseAndReleaseMediaElement(audioEl);
       try {
         audioEl.currentTime = 0;
       } catch {
@@ -5718,11 +5792,13 @@ export default function App() {
       !feedActivePostPaused &&
       !createModalOpen &&
       !globalSearchOpen &&
+      !topUpOpen &&
+      !mobileHubOpen &&
       isTabVisible;
 
     if (!shouldPlayOnHome) {
       if (audioEl) {
-        audioEl.pause();
+        pauseAndReleaseMediaElement(audioEl, { releaseSource: activeSection !== 'home' });
       }
       vybeSoundEngine.stop();
       releaseAudioFocus('home-bg-audio');
@@ -5747,6 +5823,7 @@ export default function App() {
       0,
       Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
     );
+    const isVideoPost = activePost?.mediaType === 'video';
 
     if (resolvedAudioUrl && audioEl) {
       vybeSoundEngine.stop();
@@ -5763,15 +5840,21 @@ export default function App() {
           // ignore before metadata
         }
       }
+      audioEl.muted = musicVol === 0;
       audioEl.volume = musicVol;
       if (musicVol === 0) {
-        audioEl.pause();
+        pauseAndReleaseMediaElement(audioEl);
         releaseAudioFocus('home-bg-audio');
       } else {
-        claimAudioFocus('home-bg-audio', () => {
-          audioEl.pause();
-          vybeSoundEngine.stop();
-        });
+        // When overlaid on a video post, preserve the active <video> element instead of pausing it
+        claimAudioFocus(
+          'home-bg-audio',
+          () => {
+            if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
+            vybeSoundEngine.stop();
+          },
+          { preserveFeedVideo: isVideoPost }
+        );
         void audioEl.play().catch(() => {
           // Playback waiting for user gesture
         });
@@ -5780,7 +5863,15 @@ export default function App() {
     }
 
     if (audioEl) {
-      audioEl.pause();
+      pauseAndReleaseMediaElement(audioEl, { releaseSource: true });
+    }
+
+    // Video posts without an explicit separate audio track own their own native audio cleanly.
+    // Never start the Web Audio synth or steal audio focus from an active <video>.
+    if (isVideoPost) {
+      vybeSoundEngine.stop();
+      releaseAudioFocus('home-bg-audio');
+      return;
     }
 
     if (musicVol === 0) {
@@ -5794,7 +5885,7 @@ export default function App() {
       activePost?.themeIndex ?? 0
     );
     claimAudioFocus('home-bg-audio', () => {
-      if (phoneAudioRef.current) phoneAudioRef.current.pause();
+      if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
       vybeSoundEngine.stop();
     });
     vybeSoundEngine.setVolume(musicVol);
@@ -5806,7 +5897,10 @@ export default function App() {
     feedActivePostPaused,
     createModalOpen,
     globalSearchOpen,
+    topUpOpen,
+    mobileHubOpen,
     activePost?.id,
+    activePost?.mediaType,
     activePost?.themeIndex,
     activePost?.sound,
     activePost?.soundId,
@@ -5821,11 +5915,12 @@ export default function App() {
   useEffect(() => {
     const stopAllHomeAudio = () => {
       if (phoneAudioRef.current) {
-        phoneAudioRef.current.pause();
+        pauseAndReleaseMediaElement(phoneAudioRef.current);
       }
       vybeSoundEngine.stop();
       releaseAudioFocus('home-bg-audio');
     };
+    registerMediaElement('home-bg-audio', phoneAudioRef.current, stopAllHomeAudio, 'feed_audio');
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
         stopAllHomeAudio();
@@ -5836,7 +5931,11 @@ export default function App() {
     return () => {
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pagehide', stopAllHomeAudio);
-      stopAllHomeAudio();
+      unregisterMediaElement('home-bg-audio');
+      if (phoneAudioRef.current) {
+        pauseAndReleaseMediaElement(phoneAudioRef.current, { releaseSource: true });
+      }
+      vybeSoundEngine.stop();
     };
   }, []);
 
@@ -10695,7 +10794,7 @@ export default function App() {
       <audio
         ref={phoneAudioRef}
         loop
-        preload="auto"
+        preload="metadata"
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           const startSec = activePost?.soundStartSec ?? 0;
@@ -10912,7 +11011,7 @@ export default function App() {
                   onSwitchFeedMode={setFeedMode}
                   onActivePostChange={setActivePostId}
                   onActivePostPausedChange={setFeedActivePostPaused}
-                  externalPaused={createModalOpen || globalSearchOpen}
+                  externalPaused={activeSection !== 'home' || createModalOpen || globalSearchOpen || topUpOpen || mobileHubOpen}
                   onToggleSound={() => setSoundEnabled((s) => !s)}
                   onToggleLike={handleToggleLike}
                   onDoubleTapLike={handleDoubleTapLike}
@@ -10956,44 +11055,7 @@ export default function App() {
                     setRequestedPromoteTarget({ postId, seq: Date.now() });
                     setActiveSection('creator');
                   }}
-                  onRecoveredMediaUrl={(postId, patch) => {
-                    setPosts((prev) =>
-                      prev.map((p) =>
-                        p.id === postId
-                          ? {
-                              ...p,
-                              ...(patch.mediaUrl ? { mediaUrl: patch.mediaUrl } : {}),
-                              ...(patch.posterUrl ? { posterUrl: patch.posterUrl } : {}),
-                              ...(patch.storagePath ? { storagePath: patch.storagePath } : {}),
-                              ...(patch.videoStatus ? { videoStatus: patch.videoStatus } : {}),
-                            }
-                          : p
-                      )
-                    );
-                    const target = posts.find((p) => p.id === postId);
-                    if (
-                      fbUser &&
-                      (target?.authorUid === fbUser.uid ||
-                        fbUser.email === 'vybeconnect01@gmail.com')
-                    ) {
-                      void fbUser
-                        .getIdToken()
-                        .then((token) =>
-                          fetch(`/api/social/posts/${encodeURIComponent(postId)}/refresh-media-url`, {
-                            method: 'POST',
-                            headers: {
-                              'Content-Type': 'application/json',
-                              Authorization: `Bearer ${token}`,
-                            },
-                            body: JSON.stringify(patch),
-                          })
-                        )
-                        .catch(() => {});
-                      if (fbUser.emailVerified && !target?.isPrivate) {
-                        void updateVideoMediaUrlIfRemote(postId, patch).catch(() => {});
-                      }
-                    }
-                  }}
+                  onRecoveredMediaUrl={handleRecoveredMediaUrl}
                   onOpenMusicDiscover={() => {
                     setDiscoverQuery('');
                     setActiveSection('sounds');

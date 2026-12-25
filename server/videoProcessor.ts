@@ -949,6 +949,8 @@ export function sendBufferWithByteRange(
     res.setHeader(k, v);
   }
   res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Vary', 'Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length');
 
   if (parsed.status === 416) {
     res.setHeader('Content-Range', `bytes */${total}`);
@@ -1003,6 +1005,8 @@ export function sendFileWithByteRange(
     res.setHeader(k, v);
   }
   res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Vary', 'Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length');
   res.setHeader('ETag', `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`);
   res.setHeader('Last-Modified', stat.mtime.toUTCString());
 

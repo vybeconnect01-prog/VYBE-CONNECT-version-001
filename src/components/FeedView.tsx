@@ -27,8 +27,14 @@ import {
 import {
   claimAudioFocus,
   getPersistedVolume,
+  pauseAndReleaseMediaElement,
+  registerMediaElement,
   releaseAudioFocus,
+  setActiveFeedVideoId,
+  stopAllPlayback,
+  unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
+import { classifyVideoUrl } from '../utils/videoUrl';
 import { VIBE_THEMES } from '../data/seedData';
 import {
   AppSection,
@@ -158,27 +164,18 @@ interface ManagedFeedVideoProps {
   ) => void;
 }
 
-function pauseAllOtherFeedVideos(currentEl: HTMLVideoElement): void {
-  if (typeof document === 'undefined') return;
-  const nodes = document.querySelectorAll<HTMLVideoElement>('video[data-feed-video="true"]');
-  nodes.forEach((node) => {
-    if (node !== currentEl && !node.paused) {
-      try {
-        node.pause();
-      } catch {
-        // ignore pause errors
-      }
-    }
-  });
-}
+const INITIAL_LOAD_TIMEOUT_MS = 12_000;
+const STALL_BUFFER_TIMEOUT_MS = 15_000;
 
 async function diagnoseVideoLoadError(
   resolvedUrl: string | null,
   rawSrc: string,
-  mediaErrorCode?: number
+  mediaErrorCode?: number,
+  storagePath?: string
 ): Promise<string> {
-  if (!rawSrc || rawSrc.startsWith('blob:')) {
-    return 'This video was saved with an expired temporary link and needs to be re-uploaded.';
+  const classification = classifyVideoUrl(rawSrc, storagePath);
+  if (!classification.playable && classification.reason) {
+    return classification.reason;
   }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return 'No internet connection. Tap Retry when you are back online.';
@@ -247,8 +244,24 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const recoveryAttemptedRef = useRef(false);
   const autoRetryDoneRef = useRef(false);
   const autoRetryTimerRef = useRef<number | null>(null);
+  const watchdogTimerRef = useRef<number | null>(null);
+  const onRecoveredMediaUrlRef = useRef(onRecoveredMediaUrl);
+  const onMarkUnavailableRef = useRef(onMarkUnavailable);
+  const onMediaErrorRef = useRef(onMediaError);
+  const getAuthTokenRef = useRef(getAuthToken);
+  onRecoveredMediaUrlRef.current = onRecoveredMediaUrl;
+  onMarkUnavailableRef.current = onMarkUnavailable;
+  onMediaErrorRef.current = onMediaError;
+  getAuthTokenRef.current = getAuthToken;
+
+  const isActiveRef = useRef(isActive);
+  const isPausedRef = useRef(isPaused);
+  isActiveRef.current = isActive;
+  isPausedRef.current = isPaused;
+
+  const initialClassification = classifyVideoUrl(src, storagePath);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
-    if (videoStatus === 'failed' || isMarkedUnavailable) return null;
+    if (videoStatus === 'failed' || isMarkedUnavailable || !initialClassification.playable) return null;
     return src && !src.startsWith('/api/media/private/') && !src.startsWith('blob:') ? src : null;
   });
   const [resolvedPoster, setResolvedPoster] = useState<string | undefined>(() =>
@@ -259,17 +272,51 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const [retryNonce, setRetryNonce] = useState(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [videoError, setVideoError] = useState<string | null>(() =>
-    videoStatus === 'failed' || isMarkedUnavailable
-      ? 'Video file is unavailable or was removed from storage.'
-      : null
-  );
+  const [videoError, setVideoError] = useState<string | null>(() => {
+    if (videoStatus === 'failed' || isMarkedUnavailable) {
+      return 'Video file is unavailable or was removed from storage.';
+    }
+    if (!initialClassification.playable) {
+      return initialClassification.reason || 'Video could not be loaded. Tap Retry.';
+    }
+    return null;
+  });
   const watchRef = useRef<{ lastTime: number; pendingSec: number; totalSec: number; completed: boolean }>({
     lastTime: 0,
     pendingSec: 0,
     totalSec: 0,
     completed: false,
   });
+
+  const clearWatchdog = useCallback(() => {
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+  }, []);
+
+  const armWatchdog = useCallback(
+    (timeoutMs: number, reasonFallback: string) => {
+      clearWatchdog();
+      if (typeof window === 'undefined') return;
+      watchdogTimerRef.current = window.setTimeout(() => {
+        watchdogTimerRef.current = null;
+        const el = videoRef.current;
+        if (!isActiveRef.current || isPausedRef.current) return;
+        if (el && el.readyState >= 2 && !el.paused && el.currentTime > 0) {
+          setHasFirstFrame(true);
+          setIsBuffering(false);
+          return;
+        }
+        setIsBuffering(false);
+        setVideoError(reasonFallback);
+        if (el) {
+          pauseAndReleaseMediaElement(el);
+        }
+      }, timeoutMs);
+    },
+    [clearWatchdog]
+  );
 
   // Set inline playback vendor attributes for older Android WebViews / mobile browsers
   useEffect(() => {
@@ -278,29 +325,34 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     el.setAttribute('webkit-playsinline', 'true');
     el.setAttribute('x5-playsinline', 'true');
     el.setAttribute('x5-video-player-type', 'h5');
-  }, []);
+    el.setAttribute('controlslist', 'nodownload noplaybackrate noremoteplayback');
+    el.setAttribute('disableremoteplayback', 'true');
+  }, [resolvedSrc]);
 
   // Reset recovery state whenever the source post changes
   useEffect(() => {
     recoveryAttemptedRef.current = false;
     autoRetryDoneRef.current = false;
+    clearWatchdog();
     if (autoRetryTimerRef.current !== null) {
       window.clearTimeout(autoRetryTimerRef.current);
       autoRetryTimerRef.current = null;
     }
-  }, [postId, src]);
+  }, [postId, src, clearWatchdog]);
 
-  // Clear pending retry timer on unmount
+  // Clear pending retry and watchdog timers on unmount
   useEffect(() => {
     return () => {
+      clearWatchdog();
       if (autoRetryTimerRef.current !== null) {
         window.clearTimeout(autoRetryTimerRef.current);
         autoRetryTimerRef.current = null;
       }
     };
-  }, []);
+  }, [clearWatchdog]);
 
-  // Resolve playback URL (including short-lived signed stream tokens for private encrypted videos)
+  // Resolve playback URL (validates direct playability and prevents infinite spinners on webpage links)
+  // Uses callback refs so unrelated parent re-renders NEVER reset playback or flash spinners.
   useEffect(() => {
     let cancelled = false;
 
@@ -312,47 +364,47 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       return;
     }
 
-    setVideoError(null);
-    setHasFirstFrame(false);
-    setIsBuffering(Boolean(isActive && !isPaused));
+    const classification = classifyVideoUrl(src, storagePath);
+    const hasRecoverableStoragePath = Boolean(
+      storagePath && (storagePath.startsWith('vybe-uploads/') || storagePath.startsWith('vybe-chat/'))
+    );
 
-    if (!src) {
-      if (storagePath && storagePath.startsWith('vybe-uploads/')) {
-        void resolveFirebaseStorageDownloadUrl(storagePath).then((recoveredUrl) => {
-          if (cancelled) return;
-          if (recoveredUrl) {
-            setResolvedSrc(recoveredUrl);
-            onMarkUnavailable(postId, false);
-            onRecoveredMediaUrl?.(postId, { mediaUrl: recoveredUrl, storagePath, videoStatus: 'ready' });
-          } else {
-            setIsBuffering(false);
-            setVideoError('Video file is unavailable or was removed from storage.');
-            onMarkUnavailable(postId, true);
-          }
-        });
-        return () => {
-          cancelled = true;
-        };
-      }
+    if (!classification.playable && !(hasRecoverableStoragePath && (classification.kind === 'missing' || classification.kind === 'expired_blob'))) {
       setResolvedSrc(null);
+      setHasFirstFrame(false);
       setIsBuffering(false);
-      setVideoError('Video file is unavailable or was removed from storage.');
-      onMarkUnavailable(postId, true);
+      setVideoError(
+        classification.reason || 'This video link cannot be played directly in the feed.'
+      );
+      if (classification.kind !== 'external_webpage') {
+        onMarkUnavailableRef.current(postId, true);
+      }
       return;
     }
-    if (src.startsWith('blob:')) {
-      if (storagePath && storagePath.startsWith('vybe-uploads/')) {
+
+    setVideoError(null);
+    setHasFirstFrame(false);
+    setIsBuffering(Boolean(isActiveRef.current && !isPausedRef.current));
+
+    if (!src || src.startsWith('blob:')) {
+      if (hasRecoverableStoragePath && storagePath) {
         void resolveFirebaseStorageDownloadUrl(storagePath).then((recoveredUrl) => {
           if (cancelled) return;
           if (recoveredUrl) {
             setResolvedSrc(recoveredUrl);
-            onMarkUnavailable(postId, false);
-            onRecoveredMediaUrl?.(postId, { mediaUrl: recoveredUrl, storagePath, videoStatus: 'ready' });
+            onMarkUnavailableRef.current(postId, false);
+            onRecoveredMediaUrlRef.current?.(postId, {
+              mediaUrl: recoveredUrl,
+              storagePath,
+              videoStatus: 'ready',
+            });
           } else {
             setResolvedSrc(null);
             setIsBuffering(false);
-            setVideoError('This video was stored temporarily and is no longer available.');
-            onMarkUnavailable(postId, true);
+            setVideoError(
+              classification.reason || 'Video file is unavailable or was removed from storage.'
+            );
+            onMarkUnavailableRef.current(postId, true);
           }
         });
         return () => {
@@ -361,13 +413,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       }
       setResolvedSrc(null);
       setIsBuffering(false);
-      setVideoError('This video was stored temporarily and is no longer available.');
-      onMarkUnavailable(postId, true);
+      setVideoError(
+        classification.reason || 'Video file is unavailable or was removed from storage.'
+      );
+      onMarkUnavailableRef.current(postId, true);
       return;
     }
     if (src.startsWith('/api/media/private/')) {
       setResolvedSrc(null);
-      void requestPrivateMediaStreamUrl(src, getAuthToken).then((signedUrl) => {
+      void requestPrivateMediaStreamUrl(src, getAuthTokenRef.current).then((signedUrl) => {
         if (cancelled) return;
         if (!signedUrl) {
           setIsBuffering(false);
@@ -392,7 +446,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     return () => {
       cancelled = true;
     };
-  }, [src, postId, retryNonce, getAuthToken, storagePath, videoStatus, isMarkedUnavailable, onMarkUnavailable, onRecoveredMediaUrl]);
+  }, [src, postId, retryNonce, storagePath, videoStatus, isMarkedUnavailable]);
 
   // Resolve poster URL when private
   useEffect(() => {
@@ -406,34 +460,56 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       return;
     }
     setResolvedPoster(undefined);
-    void requestPrivateMediaStreamUrl(posterUrl, getAuthToken).then((signedUrl) => {
+    void requestPrivateMediaStreamUrl(posterUrl, getAuthTokenRef.current).then((signedUrl) => {
       if (!cancelled && signedUrl) setResolvedPoster(signedUrl);
     });
     return () => {
       cancelled = true;
     };
-  }, [posterUrl, getAuthToken, retryNonce]);
+  }, [posterUrl, retryNonce]);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    const clampedVol = Math.max(0, Math.min(1, Number.isFinite(videoVolume) ? videoVolume : 1));
+    const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
+    const clampedVol = Math.max(0, Math.min(1, baseVol));
     const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
     el.volume = shouldMute ? 0 : clampedVol;
     el.muted = shouldMute;
   }, [soundEnabled, isActive, videoVolume]);
 
+  // Register this <video> element with the centralized playback controller so only one plays at a time
+  useEffect(() => {
+    const el = videoRef.current;
+    const focusId = `feed-video-${postId}`;
+    const stopThisVideo = () => {
+      clearWatchdog();
+      setIsBuffering(false);
+      if (el) {
+        pauseAndReleaseMediaElement(el);
+      }
+    };
+    registerMediaElement(focusId, el, stopThisVideo, 'feed_video');
+    return () => {
+      clearWatchdog();
+      unregisterMediaElement(focusId);
+      pauseAndReleaseMediaElement(el, { releaseSource: true });
+    };
+  }, [postId, resolvedSrc, clearWatchdog]);
+
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     const focusId = `feed-video-${postId}`;
+    const stopThisVideo = () => {
+      clearWatchdog();
+      setIsBuffering(false);
+      pauseAndReleaseMediaElement(el);
+    };
+
     if (isActive && !isPaused && resolvedSrc && !videoError) {
-      pauseAllOtherFeedVideos(el);
-      claimAudioFocus(focusId, () => {
-        if (!el.paused) {
-          el.pause();
-        }
-      });
+      setActiveFeedVideoId(postId);
+      claimAudioFocus(focusId, stopThisVideo);
       const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
       const clampedVol = Math.max(0, Math.min(1, baseVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
@@ -442,6 +518,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       if (el.readyState >= 2) {
         setHasFirstFrame(true);
         setIsBuffering(false);
+        clearWatchdog();
+      } else {
+        setIsBuffering(true);
+        armWatchdog(
+          INITIAL_LOAD_TIMEOUT_MS,
+          'This video is taking too long to load. Check your connection and tap Retry.'
+        );
       }
       const playPromise = el.play();
       if (playPromise && typeof playPromise.catch === 'function') {
@@ -449,21 +532,27 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           // If unmuted autoplay was blocked before user gesture, retry muted so video never freezes
           if (!el.muted) {
             el.muted = true;
-            void el.play().catch(() => {});
+            void el.play().catch(() => {
+              clearWatchdog();
+              setIsBuffering(false);
+            });
+          } else {
+            clearWatchdog();
+            setIsBuffering(false);
           }
         });
       }
     } else {
+      clearWatchdog();
       releaseAudioFocus(focusId);
       setIsBuffering(false);
-      if (!el.paused) {
-        el.pause();
-      }
+      pauseAndReleaseMediaElement(el);
     }
     return () => {
+      clearWatchdog();
       releaseAudioFocus(focusId);
     };
-  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError]);
+  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError, armWatchdog, clearWatchdog]);
 
   // Pause playback immediately if browser tab or mobile app moves to the background
   useEffect(() => {
@@ -471,28 +560,14 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     const handleVis = () => {
       const el = videoRef.current;
       if (!el) return;
-      if (document.hidden && !el.paused) {
-        el.pause();
+      if (document.hidden) {
+        clearWatchdog();
+        pauseAndReleaseMediaElement(el);
       }
     };
     document.addEventListener('visibilitychange', handleVis);
     return () => document.removeEventListener('visibilitychange', handleVis);
-  }, []);
-
-  // Release hardware video decoder buffers immediately when this slide leaves the active window
-  useEffect(() => {
-    const el = videoRef.current;
-    return () => {
-      if (!el) return;
-      try {
-        el.pause();
-        el.removeAttribute('src');
-        el.load();
-      } catch {
-        // Ignore cleanup errors
-      }
-    };
-  }, []);
+  }, [clearWatchdog]);
 
   return (
     <>
@@ -527,24 +602,70 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           loop
           playsInline
           disablePictureInPicture
+          disableRemotePlayback
+          controlsList="nodownload noplaybackrate noremoteplayback"
           draggable={false}
           onDragStart={(e) => e.preventDefault()}
           muted={!soundEnabled || !isActive || (videoVolume ?? 1) === 0}
           onLoadStart={() => {
-            if (isActive && !isPaused) setIsBuffering(true);
+            if (isActive && !isPaused) {
+              setIsBuffering(true);
+              armWatchdog(
+                INITIAL_LOAD_TIMEOUT_MS,
+                'This video is taking too long to load. Check your connection and tap Retry.'
+              );
+            }
+          }}
+          onLoadedMetadata={(e) => {
+            const el = e.currentTarget;
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              clearWatchdog();
+            }
+            if (el.readyState >= 2) {
+              setHasFirstFrame(true);
+              setIsBuffering(false);
+              setVideoError(null);
+            }
           }}
           onLoadedData={() => {
+            clearWatchdog();
             setHasFirstFrame(true);
             setIsBuffering(false);
             setVideoError(null);
           }}
           onCanPlay={() => {
+            clearWatchdog();
             setIsBuffering(false);
           }}
           onWaiting={() => {
-            if (isActive && !isPaused) setIsBuffering(true);
+            if (isActive && !isPaused) {
+              setIsBuffering(true);
+              armWatchdog(
+                STALL_BUFFER_TIMEOUT_MS,
+                'Playback stalled due to a slow or interrupted stream. Tap Retry.'
+              );
+            }
+          }}
+          onStalled={() => {
+            if (isActive && !isPaused && !hasFirstFrame) {
+              armWatchdog(
+                STALL_BUFFER_TIMEOUT_MS,
+                'Video stream stalled before playback could start. Tap Retry.'
+              );
+            }
+          }}
+          onSuspend={() => {
+            if (videoRef.current && videoRef.current.readyState >= 2) {
+              clearWatchdog();
+              setIsBuffering(false);
+            }
+          }}
+          onAbort={() => {
+            clearWatchdog();
+            setIsBuffering(false);
           }}
           onPlaying={() => {
+            clearWatchdog();
             setHasFirstFrame(true);
             setIsBuffering(false);
             setVideoError(null);
@@ -576,6 +697,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             }
           }}
           onError={(e) => {
+            clearWatchdog();
             setIsBuffering(false);
             const code = e.currentTarget.error?.code;
             const seq = ++errorSeqRef.current;
@@ -586,15 +708,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
               recoveryAttemptedRef.current = true;
               const tryRecovery = async (): Promise<boolean> => {
                 // 1a) Refresh Firebase Storage download URL via storagePath
-                if (storagePath && storagePath.startsWith('vybe-uploads/')) {
+                if (storagePath && (storagePath.startsWith('vybe-uploads/') || storagePath.startsWith('vybe-chat/'))) {
                   const freshUrl = await resolveFirebaseStorageDownloadUrl(storagePath);
                   if (errorSeqRef.current !== seq) return true;
                   if (freshUrl && freshUrl !== currentFailedSrc) {
                     setVideoError(null);
                     setIsBuffering(true);
                     setResolvedSrc(freshUrl);
-                    onMarkUnavailable(postId, false);
-                    onRecoveredMediaUrl?.(postId, {
+                    onMarkUnavailableRef.current(postId, false);
+                    onRecoveredMediaUrlRef.current?.(postId, {
                       mediaUrl: freshUrl,
                       storagePath,
                       videoStatus: 'ready',
@@ -620,8 +742,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
                     setIsBuffering(true);
                     setResolvedSrc(cacheSafe);
                     if (rec.posterUrl) setResolvedPoster(rec.posterUrl);
-                    onMarkUnavailable(postId, false);
-                    onRecoveredMediaUrl?.(postId, {
+                    onMarkUnavailableRef.current(postId, false);
+                    onRecoveredMediaUrlRef.current?.(postId, {
                       mediaUrl: rec.mediaUrl,
                       posterUrl: rec.posterUrl,
                       storagePath: rec.storagePath,
@@ -636,13 +758,14 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
               void tryRecovery().then((didRecover) => {
                 if (didRecover || errorSeqRef.current !== seq) return;
                 // Step 2: Diagnose exact failure reason
-                void diagnoseVideoLoadError(resolvedSrc, src, code).then((friendlyMsg) => {
+                void diagnoseVideoLoadError(resolvedSrc, src, code, storagePath).then((friendlyMsg) => {
                   if (errorSeqRef.current !== seq) return;
                   const isPermanent404 =
                     friendlyMsg.includes('unavailable or was removed') ||
-                    friendlyMsg.includes('expired temporary link');
+                    friendlyMsg.includes('expired temporary link') ||
+                    friendlyMsg.includes('external webpage');
                   // Step 3: 1 bounded auto-retry on transient network failure only
-                  if (!isPermanent404 && code === 2 && !autoRetryDoneRef.current && isActive) {
+                  if (!isPermanent404 && code === 2 && !autoRetryDoneRef.current && isActiveRef.current) {
                     autoRetryDoneRef.current = true;
                     setIsBuffering(true);
                     autoRetryTimerRef.current = window.setTimeout(() => {
@@ -655,26 +778,27 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
                   setVideoError(friendlyMsg);
                   if (isPermanent404) {
                     setResolvedSrc(null);
-                    onMarkUnavailable(postId, true);
+                    onMarkUnavailableRef.current(postId, true);
                   }
                 });
               });
               return;
             }
 
-            void diagnoseVideoLoadError(resolvedSrc, src, code).then((friendlyMsg) => {
+            void diagnoseVideoLoadError(resolvedSrc, src, code, storagePath).then((friendlyMsg) => {
               if (errorSeqRef.current !== seq) return;
               const isPermanent404 =
                 friendlyMsg.includes('unavailable or was removed') ||
-                friendlyMsg.includes('expired temporary link');
+                friendlyMsg.includes('expired temporary link') ||
+                friendlyMsg.includes('external webpage');
               setVideoError(friendlyMsg);
               if (isPermanent404) {
                 setResolvedSrc(null);
-                onMarkUnavailable(postId, true);
+                onMarkUnavailableRef.current(postId, true);
               }
             });
             if (!src) {
-              onMediaError(postId);
+              onMediaErrorRef.current(postId);
             }
           }}
           className={`absolute inset-0 w-full h-full object-cover pointer-events-none select-none touch-pan-y transition-opacity duration-150 ${
@@ -1448,6 +1572,26 @@ export function FeedView({
     }
   }, [activePostId, feedMode, savedScrollTop]);
 
+  const visiblePostIdsKey = useMemo(
+    () => visiblePosts.map((p) => p.id).join('|'),
+    [visiblePosts]
+  );
+
+  // Stop all feed playback whenever switching into Live mode, pausing externally, or unmounting FeedView
+  useEffect(() => {
+    if (feedMode === 'live' || externalPaused) {
+      setActiveFeedVideoId(null);
+      stopAllPlayback(feedMode === 'live' ? 'live-stream' : undefined);
+    }
+  }, [feedMode, externalPaused]);
+
+  useEffect(() => {
+    return () => {
+      setActiveFeedVideoId(null);
+      stopAllPlayback();
+    };
+  }, []);
+
   useEffect(() => {
     if (feedMode === 'live') return;
     const container = containerRef.current;
@@ -1456,25 +1600,50 @@ export function FeedView({
     const items = container.querySelectorAll<HTMLElement>('[data-post-id]');
     if (items.length === 0) return;
 
+    const ratios = new Map<string, number>();
+
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
-            const id = entry.target.getAttribute('data-post-id');
-            if (id && id !== lastObservedPostIdRef.current) {
-              lastObservedPostIdRef.current = id;
-              setPausedPosts({});
-              onActivePostChange(id);
-            }
+          const id = entry.target.getAttribute('data-post-id');
+          if (!id) continue;
+          if (entry.isIntersecting) {
+            ratios.set(id, entry.intersectionRatio);
+          } else {
+            ratios.delete(id);
           }
         }
+
+        let bestId: string | null = null;
+        let bestRatio = 0;
+        ratios.forEach((ratio, id) => {
+          if (ratio > bestRatio) {
+            bestRatio = ratio;
+            bestId = id;
+          }
+        });
+
+        if (bestId && bestRatio >= 0.55) {
+          if (bestId !== lastObservedPostIdRef.current) {
+            lastObservedPostIdRef.current = bestId;
+            setPausedPosts({});
+            setActiveFeedVideoId(bestId);
+            onActivePostChange(bestId);
+          }
+        } else if (lastObservedPostIdRef.current && (ratios.get(lastObservedPostIdRef.current) ?? 0) < 0.35) {
+          // Immediately pause the departing video while scrolling past it before the next slide locks in
+          setActiveFeedVideoId(null);
+        }
       },
-      { root: container, threshold: 0.6 }
+      { root: container, threshold: [0, 0.25, 0.5, 0.6, 0.85, 1] }
     );
 
     items.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
-  }, [feedMode, visiblePosts.length, onActivePostChange]);
+    return () => {
+      ratios.clear();
+      observer.disconnect();
+    };
+  }, [feedMode, visiblePostIdsKey, onActivePostChange]);
 
   const scrollByStep = useCallback(
     (direction: -1 | 1) => {
