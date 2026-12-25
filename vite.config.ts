@@ -112,7 +112,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          cacheId: 'vybe-connect-v2',
+          cacheId: 'vybe-connect-v3',
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,

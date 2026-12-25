@@ -810,6 +810,9 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'user_accounts', 'social_link', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'user_accounts', 'interests_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumnExists(db, 'user_accounts', 'verified', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'user_accounts', 'allow_messages_from', "TEXT NOT NULL DEFAULT 'everyone'");
+  ensureColumnExists(db, 'user_accounts', 'profile_visibility', "TEXT NOT NULL DEFAULT 'public'");
+  ensureColumnExists(db, 'user_accounts', 'language', "TEXT NOT NULL DEFAULT 'English'");
 
   ensureColumnExists(db, 'social_posts', 'author_avatar_url', 'TEXT');
   ensureColumnExists(db, 'social_posts', 'sound_id', 'TEXT');
@@ -827,6 +830,8 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'social_posts', 'file_size_bytes', 'INTEGER');
   ensureColumnExists(db, 'social_posts', 'video_status', "TEXT DEFAULT 'ready'");
   ensureColumnExists(db, 'social_posts', 'client_request_id', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'saves', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'social_posts', 'shares', 'INTEGER NOT NULL DEFAULT 0');
 
   ensureColumnExists(db, 'platform_sounds', 'artist', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'platform_sounds', 'album', "TEXT NOT NULL DEFAULT ''");
@@ -1143,6 +1148,15 @@ export function getSqlDb(): DatabaseSync {
       PRIMARY KEY (post_id, uid)
     );
     CREATE INDEX IF NOT EXISTS idx_post_reposts_post ON post_reposts(post_id);
+
+    CREATE TABLE IF NOT EXISTS post_saves (
+      post_id TEXT NOT NULL,
+      uid TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (post_id, uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_post_saves_post ON post_saves(post_id);
+    CREATE INDEX IF NOT EXISTS idx_post_saves_uid_created ON post_saves(uid, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS post_views (
       post_id TEXT NOT NULL,

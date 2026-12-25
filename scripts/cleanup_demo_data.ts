@@ -111,6 +111,7 @@ function restoreFromBackup(dbPath: string, backupPath: string) {
     'user_presence',
     'post_likes',
     'post_reposts',
+    'post_saves',
     'post_views',
     'watch_history',
     'profile_views',
@@ -153,6 +154,10 @@ function main() {
   const backupPath = getArgValue('--backup=');
   const restorePath = getArgValue('--restore=');
   const dbPath = resolveDbPath();
+
+  if (apply && !backupPath) {
+    throw new Error('Refusing to run --apply without --backup=<path.json> so deletions stay reversible.');
+  }
 
   if (restorePath) {
     restoreFromBackup(dbPath, path.resolve(restorePath));
@@ -200,18 +205,55 @@ function main() {
     ? 'AND uid NOT IN (SELECT uid FROM wallets WHERE purchased_coins > 0 OR total_earnings_kes > 0)'
     : '';
 
+  const potentialUsers = db
+    .prepare(
+      `SELECT u.uid, u.handle, u.email${
+        hasWallets
+          ? ', COALESCE(w.purchased_coins, 0) AS purchased_coins, COALESCE(w.total_earnings_kes, 0) AS total_earnings_kes'
+          : ', 0 AS purchased_coins, 0 AS total_earnings_kes'
+      }
+       FROM user_accounts u
+       ${hasWallets ? 'LEFT JOIN wallets w ON w.uid = u.uid' : ''}
+       WHERE u.uid = 'official-vybeconnect01'
+          OR u.uid IN (${placeholders(DEMO_UIDS)})
+          OR lower(u.handle) IN (${placeholders(lowerHandles)})`
+    )
+    .all(...DEMO_UIDS, ...lowerHandles) as Array<Record<string, unknown>>;
+
+  const protectedUids = new Set<string>(['official-vybeconnect01']);
+  const protectedHandles = new Set<string>(['@vybeconnect01']);
+  for (const row of potentialUsers) {
+    const uid = String(row.uid || '');
+    const email = String(row.email || '').trim().toLowerCase();
+    const hasRealEmail = Boolean(
+      email &&
+        !email.endsWith('@example.com') &&
+        !email.endsWith('@test.local') &&
+        !email.endsWith('@vybe.test')
+    );
+    const hasValue = Number(row.purchased_coins || 0) > 0 || Number(row.total_earnings_kes || 0) > 0;
+    if (uid === 'official-vybeconnect01' || hasRealEmail || hasValue) {
+      if (uid) protectedUids.add(uid);
+      const h = String(row.handle || '').trim().toLowerCase();
+      if (h) protectedHandles.add(h);
+    }
+  }
+
   const dummyUsers = db
     .prepare(
       `SELECT * FROM user_accounts
        WHERE uid != 'official-vybeconnect01'
          AND (uid IN (${placeholders(DEMO_UIDS)}) OR lower(handle) IN (${placeholders(lowerHandles)}))
-         AND (email = '' OR email LIKE '%@example.com' OR email LIKE '%@test.local')
+         AND (email = '' OR lower(email) LIKE '%@example.com' OR lower(email) LIKE '%@test.local' OR lower(email) LIKE '%@vybe.test')
          ${walletGuard}`
     )
     .all(...DEMO_UIDS, ...lowerHandles) as Array<Record<string, unknown>>;
 
   const targetUids = dummyUsers.map((u) => String(u.uid));
-  const safeUidPool = Array.from(new Set([...DEMO_UIDS, ...targetUids]));
+  const rawUidPool = Array.from(new Set([...DEMO_UIDS, ...targetUids])).filter((u) => !protectedUids.has(u));
+  const rawHandlePool = lowerHandles.filter((h) => !protectedHandles.has(h));
+  const safeUidPool = rawUidPool.length > 0 ? rawUidPool : ['__none__'];
+  const safeHandles = rawHandlePool.length > 0 ? rawHandlePool : ['__none__'];
 
   const demoMessages = tableExists(db, 'direct_messages')
     ? (db
@@ -220,12 +262,10 @@ function main() {
            WHERE thread_id IN (${placeholders(DEMO_THREAD_IDS)})
               OR sender_uid IN (${placeholders(safeUidPool)})
               OR recipient_uid IN (${placeholders(safeUidPool)})
-              OR lower(sender_handle) IN (${placeholders(lowerHandles)})
-              OR lower(recipient_handle) IN (${placeholders(lowerHandles)})
-              OR text = 'Shared studio snapshot.jpg'
-              OR ((sender_uid IS NULL OR sender_uid = '') AND (recipient_uid IS NULL OR recipient_uid = ''))`
+              OR lower(sender_handle) IN (${placeholders(safeHandles)})
+              OR lower(recipient_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...DEMO_THREAD_IDS, ...safeUidPool, ...safeUidPool, ...lowerHandles, ...lowerHandles) as Array<
+        .all(...DEMO_THREAD_IDS, ...safeUidPool, ...safeUidPool, ...safeHandles, ...safeHandles) as Array<
         Record<string, unknown>
       >)
     : [];
@@ -238,9 +278,9 @@ function main() {
               OR (source_message_id IS NOT NULL AND source_message_id != '' AND source_message_id NOT IN (SELECT id FROM direct_messages))
               OR thread_id IN (${placeholders(DEMO_THREAD_IDS)})
               OR sender_uid IN (${placeholders(safeUidPool)})
-              OR lower(sender_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(sender_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...DEMO_THREAD_IDS, ...safeUidPool, ...lowerHandles) as Array<Record<string, unknown>>)
+        .all(...DEMO_THREAD_IDS, ...safeUidPool, ...safeHandles) as Array<Record<string, unknown>>)
     : [];
 
   const demoPosts = tableExists(db, 'social_posts')
@@ -249,9 +289,9 @@ function main() {
           `SELECT * FROM social_posts
            WHERE (id IN (${placeholders(DEMO_POST_IDS)}) AND author_uid IN (${placeholders(safeUidPool)}))
               OR author_uid IN (${placeholders(safeUidPool)})
-              OR lower(author_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(author_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...DEMO_POST_IDS, ...safeUidPool, ...safeUidPool, ...lowerHandles) as Array<
+        .all(...DEMO_POST_IDS, ...safeUidPool, ...safeUidPool, ...safeHandles) as Array<
         Record<string, unknown>
       >)
     : [];
@@ -271,10 +311,10 @@ function main() {
            WHERE id LIKE 'fr_seed_%'
               OR requester_uid IN (${placeholders(safeUidPool)})
               OR target_uid IN (${placeholders(safeUidPool)})
-              OR lower(requester_handle) IN (${placeholders(lowerHandles)})
-              OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(requester_handle) IN (${placeholders(safeHandles)})
+              OR lower(target_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...safeUidPool, ...safeUidPool, ...lowerHandles, ...lowerHandles) as Array<Record<string, unknown>>)
+        .all(...safeUidPool, ...safeUidPool, ...safeHandles, ...safeHandles) as Array<Record<string, unknown>>)
     : [];
 
   const follows = tableExists(db, 'follows')
@@ -282,9 +322,9 @@ function main() {
         .prepare(
           `SELECT * FROM follows
            WHERE follower_uid IN (${placeholders(safeUidPool)})
-              OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(target_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...safeUidPool, ...lowerHandles) as Array<Record<string, unknown>>)
+        .all(...safeUidPool, ...safeHandles) as Array<Record<string, unknown>>)
     : [];
 
   const userPresence = tableExists(db, 'user_presence')
@@ -305,6 +345,12 @@ function main() {
         .all(...safeUidPool) as Array<Record<string, unknown>>)
     : [];
 
+  const postSaves = tableExists(db, 'post_saves')
+    ? (db
+        .prepare(`SELECT * FROM post_saves WHERE uid IN (${placeholders(safeUidPool)})`)
+        .all(...safeUidPool) as Array<Record<string, unknown>>)
+    : [];
+
   const postViews = tableExists(db, 'post_views')
     ? (db
         .prepare(`SELECT * FROM post_views WHERE uid IN (${placeholders(safeUidPool)})`)
@@ -317,9 +363,9 @@ function main() {
           `SELECT * FROM watch_history
            WHERE uid IN (${placeholders(safeUidPool)})
               OR creator_uid IN (${placeholders(safeUidPool)})
-              OR lower(creator_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(creator_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...safeUidPool, ...safeUidPool, ...lowerHandles) as Array<Record<string, unknown>>)
+        .all(...safeUidPool, ...safeUidPool, ...safeHandles) as Array<Record<string, unknown>>)
     : [];
 
   const profileViews = tableExists(db, 'profile_views')
@@ -328,9 +374,9 @@ function main() {
           `SELECT * FROM profile_views
            WHERE viewer_uid IN (${placeholders(safeUidPool)})
               OR target_uid IN (${placeholders(safeUidPool)})
-              OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+              OR lower(target_handle) IN (${placeholders(safeHandles)})`
         )
-        .all(...safeUidPool, ...safeUidPool, ...lowerHandles) as Array<Record<string, unknown>>)
+        .all(...safeUidPool, ...safeUidPool, ...safeHandles) as Array<Record<string, unknown>>)
     : [];
 
   const recommendationEvents = tableExists(db, 'recommendation_events')
@@ -353,6 +399,7 @@ function main() {
       user_presence: userPresence,
       post_likes: postLikes,
       post_reposts: postReposts,
+      post_saves: postSaves,
       post_views: postViews,
       watch_history: watchHistory,
       profile_views: profileViews,
@@ -382,11 +429,13 @@ function main() {
           userPresence: userPresence.length,
           postLikes: postLikes.length,
           postReposts: postReposts.length,
+          postSaves: postSaves.length,
           postViews: postViews.length,
           watchHistory: watchHistory.length,
           profileViews: profileViews.length,
           recommendationEvents: recommendationEvents.length,
         },
+        protectedAccountsSkipped: protectedUids.size - 1,
         sampleDemoUsers: dummyUsers.slice(0, 10).map((u) => ({
           uid: u.uid,
           handle: u.handle,
@@ -413,12 +462,10 @@ function main() {
              WHERE thread_id IN (${placeholders(DEMO_THREAD_IDS)})
                 OR sender_uid IN (${placeholders(safeUidPool)})
                 OR recipient_uid IN (${placeholders(safeUidPool)})
-                OR lower(sender_handle) IN (${placeholders(lowerHandles)})
-                OR lower(recipient_handle) IN (${placeholders(lowerHandles)})
-                OR text = 'Shared studio snapshot.jpg'
-                OR ((sender_uid IS NULL OR sender_uid = '') AND (recipient_uid IS NULL OR recipient_uid = ''))`
+                OR lower(sender_handle) IN (${placeholders(safeHandles)})
+                OR lower(recipient_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...DEMO_THREAD_IDS, ...safeUidPool, ...safeUidPool, ...lowerHandles, ...lowerHandles)
+          .run(...DEMO_THREAD_IDS, ...safeUidPool, ...safeUidPool, ...safeHandles, ...safeHandles)
       : { changes: 0 };
 
     const delNotifs = tableExists(db, 'user_notifications')
@@ -429,9 +476,9 @@ function main() {
                 OR (source_message_id IS NOT NULL AND source_message_id != '' AND source_message_id NOT IN (SELECT id FROM direct_messages))
                 OR thread_id IN (${placeholders(DEMO_THREAD_IDS)})
                 OR sender_uid IN (${placeholders(safeUidPool)})
-                OR lower(sender_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(sender_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...DEMO_THREAD_IDS, ...safeUidPool, ...lowerHandles)
+          .run(...DEMO_THREAD_IDS, ...safeUidPool, ...safeHandles)
       : { changes: 0 };
 
     const delPostComments =
@@ -447,9 +494,9 @@ function main() {
             `DELETE FROM social_posts
              WHERE (id IN (${placeholders(DEMO_POST_IDS)}) AND author_uid IN (${placeholders(safeUidPool)}))
                 OR author_uid IN (${placeholders(safeUidPool)})
-                OR lower(author_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(author_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...DEMO_POST_IDS, ...safeUidPool, ...safeUidPool, ...lowerHandles)
+          .run(...DEMO_POST_IDS, ...safeUidPool, ...safeUidPool, ...safeHandles)
       : { changes: 0 };
 
     const delFriendships = tableExists(db, 'friendships')
@@ -459,10 +506,10 @@ function main() {
              WHERE id LIKE 'fr_seed_%'
                 OR requester_uid IN (${placeholders(safeUidPool)})
                 OR target_uid IN (${placeholders(safeUidPool)})
-                OR lower(requester_handle) IN (${placeholders(lowerHandles)})
-                OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(requester_handle) IN (${placeholders(safeHandles)})
+                OR lower(target_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...safeUidPool, ...safeUidPool, ...lowerHandles, ...lowerHandles)
+          .run(...safeUidPool, ...safeUidPool, ...safeHandles, ...safeHandles)
       : { changes: 0 };
 
     const delFollows = tableExists(db, 'follows')
@@ -470,9 +517,9 @@ function main() {
           .prepare(
             `DELETE FROM follows
              WHERE follower_uid IN (${placeholders(safeUidPool)})
-                OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(target_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...safeUidPool, ...lowerHandles)
+          .run(...safeUidPool, ...safeHandles)
       : { changes: 0 };
 
     const delPresence = tableExists(db, 'user_presence')
@@ -493,6 +540,12 @@ function main() {
           .run(...safeUidPool)
       : { changes: 0 };
 
+    const delSaves = tableExists(db, 'post_saves')
+      ? db
+          .prepare(`DELETE FROM post_saves WHERE uid IN (${placeholders(safeUidPool)})`)
+          .run(...safeUidPool)
+      : { changes: 0 };
+
     const delViews = tableExists(db, 'post_views')
       ? db
           .prepare(`DELETE FROM post_views WHERE uid IN (${placeholders(safeUidPool)})`)
@@ -505,9 +558,9 @@ function main() {
             `DELETE FROM watch_history
              WHERE uid IN (${placeholders(safeUidPool)})
                 OR creator_uid IN (${placeholders(safeUidPool)})
-                OR lower(creator_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(creator_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...safeUidPool, ...safeUidPool, ...lowerHandles)
+          .run(...safeUidPool, ...safeUidPool, ...safeHandles)
       : { changes: 0 };
 
     const delProfileViews = tableExists(db, 'profile_views')
@@ -516,9 +569,9 @@ function main() {
             `DELETE FROM profile_views
              WHERE viewer_uid IN (${placeholders(safeUidPool)})
                 OR target_uid IN (${placeholders(safeUidPool)})
-                OR lower(target_handle) IN (${placeholders(lowerHandles)})`
+                OR lower(target_handle) IN (${placeholders(safeHandles)})`
           )
-          .run(...safeUidPool, ...safeUidPool, ...lowerHandles)
+          .run(...safeUidPool, ...safeUidPool, ...safeHandles)
       : { changes: 0 };
 
     const delRecEvents = tableExists(db, 'recommendation_events')
@@ -531,11 +584,11 @@ function main() {
       .prepare(
         `DELETE FROM user_accounts
          WHERE uid != 'official-vybeconnect01'
-           AND (uid IN (${placeholders(DEMO_UIDS)}) OR lower(handle) IN (${placeholders(lowerHandles)}))
-           AND (email = '' OR email LIKE '%@example.com' OR email LIKE '%@test.local')
+           AND (uid IN (${placeholders(safeUidPool)}) OR lower(handle) IN (${placeholders(safeHandles)}))
+           AND (email = '' OR lower(email) LIKE '%@example.com' OR lower(email) LIKE '%@test.local' OR lower(email) LIKE '%@vybe.test')
            ${walletGuard}`
       )
-      .run(...DEMO_UIDS, ...lowerHandles);
+      .run(...safeUidPool, ...safeHandles);
 
     db.exec('COMMIT');
     console.log(
@@ -552,6 +605,7 @@ function main() {
             userPresence: Number(delPresence.changes ?? 0),
             postLikes: Number(delLikes.changes ?? 0),
             postReposts: Number(delReposts.changes ?? 0),
+            postSaves: Number(delSaves.changes ?? 0),
             postViews: Number(delViews.changes ?? 0),
             watchHistory: Number(delWatch.changes ?? 0),
             profileViews: Number(delProfileViews.changes ?? 0),

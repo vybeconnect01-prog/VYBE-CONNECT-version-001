@@ -189,6 +189,9 @@ export interface ServerUserAccount {
   interests?: string[];
   verified?: boolean;
   isOfficialAccount?: boolean;
+  allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
+  profileVisibility?: 'public' | 'followers';
+  language?: string;
   vipDepositLimitUsd?: number;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   kycLegalName?: string;
@@ -314,6 +317,11 @@ export interface ServerSocialPostRecord {
   likes: number;
   views: number;
   reposts?: number;
+  saves?: number;
+  shares?: number;
+  likedByMe?: boolean;
+  savedByMe?: boolean;
+  repostedByMe?: boolean;
   comments: Array<{ id: string; userHandle: string; text: string; createdAt: string }>;
   createdAt: string;
 }
@@ -563,6 +571,15 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
     interests,
     verified: isOfficial,
     isOfficialAccount: isOfficial,
+    allowMessagesFrom:
+      asStr(row.allow_messages_from, 'everyone') === 'followers'
+        ? 'followers'
+        : asStr(row.allow_messages_from, 'everyone') === 'nobody'
+        ? 'nobody'
+        : 'everyone',
+    profileVisibility:
+      asStr(row.profile_visibility, 'public') === 'followers' ? 'followers' : 'public',
+    language: asStr(row.language, 'English').trim() || 'English',
     vipDepositLimitUsd: asNum(row.vip_deposit_limit_usd, 500),
     kycStatus,
     kycLegalName: decryptField(asStr(row.kyc_legal_name, '')),
@@ -957,6 +974,8 @@ function rowToSocialPost(
     likes: asNum(row.likes, 0),
     views: asNum(row.views, 0),
     reposts: asNum(row.reposts, 0),
+    saves: asNum(row.saves, 0),
+    shares: asNum(row.shares, 0),
     comments,
     createdAt: asStr(row.created_at),
   };
@@ -1627,62 +1646,238 @@ const KNOWN_SEEDED_DUMMY_UIDS = [
   'guest-preview',
 ];
 
+const KNOWN_SEEDED_HANDLES = [
+  '@zuri_decks',
+  '@dj_kairo_nbo',
+  '@tobiwaves',
+  '@milasolaire',
+  '@amina_ke',
+  '@tasha_v',
+  '@dev_sam',
+  '@nia_glow',
+  '@kofi_builds',
+];
+
+const KNOWN_SEEDED_THREAD_IDS = [
+  'dm-zuri',
+  'dm-kairo',
+  'dm-tobi',
+  'dm-mila',
+  'grp-builders',
+];
+
 const KNOWN_SEEDED_POST_IDS = ['v1', 'v2', 'v3', 'v4'];
 const KNOWN_SEEDED_SHOP_IDS = ['shop_lut_pack', 'shop_ringlight_kit'];
 
 /**
  * Idempotent, non-destructive purge of legacy seeded/dummy records.
- * Strictly preserves all legitimate user accounts, real posts, real messages,
- * media assets, and all financial/wallet/payment/gift/payout records.
+ * Matches known seeded IDs AND exact legacy seeded handles, strictly guarded
+ * so genuine human accounts (real email, non-zero wallet/earnings, or official
+ * @vybeconnect01) are never touched. Cascades cleanup across messages,
+ * notifications, presence, posts, friendships, follows, and analytics tables.
  */
 export function purgeSeededAndFakeDataIfNeeded(): {
   removedDummyUsers: number;
   removedSeededPosts: number;
   removedSeededFriendships: number;
   removedSeededShopItems: number;
+  removedSeededMessages: number;
+  removedSeededNotifications: number;
 } {
   const db = getSqlDb();
   const uidPlaceholders = KNOWN_SEEDED_DUMMY_UIDS.map(() => '?').join(',');
+  const handlePlaceholders = KNOWN_SEEDED_HANDLES.map(() => '?').join(',');
+  const threadPlaceholders = KNOWN_SEEDED_THREAD_IDS.map(() => '?').join(',');
   const postPlaceholders = KNOWN_SEEDED_POST_IDS.map(() => '?').join(',');
   const shopPlaceholders = KNOWN_SEEDED_SHOP_IDS.map(() => '?').join(',');
 
   return runInSqlTransaction(() => {
-    const uRes = db
+    // Identify genuine accounts that must NEVER be touched even if they share a legacy handle
+    const allPotentialHandleRows = db
       .prepare(
-        `DELETE FROM user_accounts
-         WHERE uid IN (${uidPlaceholders})
-           AND email = ''
+        `SELECT u.uid, u.handle, u.email,
+                COALESCE(w.purchased_coins, 0) AS purchased_coins,
+                COALESCE(w.total_earnings_kes, 0) AS total_earnings_kes
+         FROM user_accounts u
+         LEFT JOIN wallets w ON w.uid = u.uid
+         WHERE u.uid = ?
+            OR u.uid IN (${uidPlaceholders})
+            OR lower(u.handle) IN (${handlePlaceholders})`
+      )
+      .all(OFFICIAL_VYBE_UID, ...KNOWN_SEEDED_DUMMY_UIDS, ...KNOWN_SEEDED_HANDLES) as SqlRow[];
+
+    const protectedUids = new Set<string>([OFFICIAL_VYBE_UID]);
+    const protectedHandles = new Set<string>([OFFICIAL_VYBE_HANDLE.toLowerCase()]);
+    for (const row of allPotentialHandleRows) {
+      const uid = asStr(row.uid);
+      const email = asStr(row.email).trim().toLowerCase();
+      const hasRealEmail = Boolean(
+        email &&
+          !email.endsWith('@example.com') &&
+          !email.endsWith('@test.local') &&
+          !email.endsWith('@vybe.test')
+      );
+      const hasValue = asNum(row.purchased_coins) > 0 || asNum(row.total_earnings_kes) > 0;
+      if (uid === OFFICIAL_VYBE_UID || hasRealEmail || hasValue) {
+        if (uid) protectedUids.add(uid);
+        const h = asStr(row.handle).trim().toLowerCase();
+        if (h) protectedHandles.add(h);
+      }
+    }
+
+    const matchedRows = db
+      .prepare(
+        `SELECT uid FROM user_accounts
+         WHERE uid != ?
+           AND (uid IN (${uidPlaceholders}) OR lower(handle) IN (${handlePlaceholders}))
+           AND (
+             email = ''
+             OR lower(email) LIKE '%@example.com'
+             OR lower(email) LIKE '%@test.local'
+             OR lower(email) LIKE '%@vybe.test'
+           )
            AND uid NOT IN (SELECT uid FROM wallets WHERE purchased_coins > 0 OR total_earnings_kes > 0)`
       )
-      .run(...KNOWN_SEEDED_DUMMY_UIDS);
+      .all(OFFICIAL_VYBE_UID, ...KNOWN_SEEDED_DUMMY_UIDS, ...KNOWN_SEEDED_HANDLES) as SqlRow[];
 
+    const matchedUids = Array.from(
+      new Set([
+        ...KNOWN_SEEDED_DUMMY_UIDS,
+        ...matchedRows.map((r) => asStr(r.uid)).filter(Boolean),
+      ])
+    ).filter((uid) => uid && !protectedUids.has(uid));
+
+    const safeHandles = KNOWN_SEEDED_HANDLES.filter((h) => !protectedHandles.has(h.toLowerCase()));
+    if (matchedUids.length === 0 && safeHandles.length === 0) {
+      return {
+        removedDummyUsers: 0,
+        removedSeededPosts: 0,
+        removedSeededFriendships: 0,
+        removedSeededShopItems: 0,
+        removedSeededMessages: 0,
+        removedSeededNotifications: 0,
+      };
+    }
+
+    const effectiveUids = matchedUids.length > 0 ? matchedUids : ['__none__'];
+    const effectiveHandles = safeHandles.length > 0 ? safeHandles : ['__none__'];
+    const activeUidPlaceholders = effectiveUids.map(() => '?').join(',');
+    const activeHandlePlaceholders = effectiveHandles.map(() => '?').join(',');
+
+    // Remove automated/legacy direct messages tied ONLY to un-protected seeded bot threads, UIDs, or handles
+    const dmRes = db
+      .prepare(
+        `DELETE FROM direct_messages
+         WHERE thread_id IN (${threadPlaceholders})
+            OR sender_uid IN (${activeUidPlaceholders})
+            OR recipient_uid IN (${activeUidPlaceholders})
+            OR lower(sender_handle) IN (${activeHandlePlaceholders})
+            OR lower(recipient_handle) IN (${activeHandlePlaceholders})`
+      )
+      .run(
+        ...KNOWN_SEEDED_THREAD_IDS,
+        ...effectiveUids,
+        ...effectiveUids,
+        ...effectiveHandles,
+        ...effectiveHandles
+      );
+
+    // Remove notifications generated by or referencing removed seeded bots/threads
+    const notifRes = db
+      .prepare(
+        `DELETE FROM user_notifications
+         WHERE thread_id IN (${threadPlaceholders})
+            OR sender_uid IN (${activeUidPlaceholders})
+            OR lower(sender_handle) IN (${activeHandlePlaceholders})
+            OR uid IN (${activeUidPlaceholders})`
+      )
+      .run(
+        ...KNOWN_SEEDED_THREAD_IDS,
+        ...effectiveUids,
+        ...effectiveHandles,
+        ...effectiveUids
+      );
+
+    // Remove any remaining posts authored by matched seeded bot accounts (not only v1..v4)
     const pRes = db
       .prepare(
         `DELETE FROM social_posts
-         WHERE id IN (${postPlaceholders})
-           AND author_uid IN (${uidPlaceholders})`
+         WHERE (id IN (${postPlaceholders}) AND author_uid IN (${activeUidPlaceholders}))
+            OR author_uid IN (${activeUidPlaceholders})
+            OR lower(author_handle) IN (${activeHandlePlaceholders})`
       )
-      .run(...KNOWN_SEEDED_POST_IDS, ...KNOWN_SEEDED_DUMMY_UIDS);
+      .run(
+        ...KNOWN_SEEDED_POST_IDS,
+        ...effectiveUids,
+        ...effectiveUids,
+        ...effectiveHandles
+      );
 
     db.prepare(
       `DELETE FROM post_comments
-       WHERE post_id IN (${postPlaceholders})
-         AND post_id NOT IN (SELECT id FROM social_posts)`
-    ).run(...KNOWN_SEEDED_POST_IDS);
+       WHERE post_id NOT IN (SELECT id FROM social_posts)
+          OR lower(user_handle) IN (${activeHandlePlaceholders})`
+    ).run(...effectiveHandles);
 
     const frRes = db
       .prepare(
         `DELETE FROM friendships
          WHERE id LIKE 'fr_seed_%'
-            OR requester_uid IN (${uidPlaceholders})`
+            OR requester_uid IN (${activeUidPlaceholders})
+            OR target_uid IN (${activeUidPlaceholders})
+            OR lower(requester_handle) IN (${activeHandlePlaceholders})
+            OR lower(target_handle) IN (${activeHandlePlaceholders})`
       )
-      .run(...KNOWN_SEEDED_DUMMY_UIDS);
+      .run(...effectiveUids, ...effectiveUids, ...effectiveHandles, ...effectiveHandles);
 
     // Clean dummy follows referencing removed fake personas
     db.prepare(
       `DELETE FROM follows
-       WHERE follower_uid IN (${uidPlaceholders})`
-    ).run(...KNOWN_SEEDED_DUMMY_UIDS);
+       WHERE follower_uid IN (${activeUidPlaceholders})
+          OR lower(target_handle) IN (${activeHandlePlaceholders})`
+    ).run(...effectiveUids, ...effectiveHandles);
+
+    // Clean presence & engagement/analytics traces belonging to removed seeded accounts
+    db.prepare(`DELETE FROM user_presence WHERE uid IN (${activeUidPlaceholders})`).run(
+      ...effectiveUids
+    );
+    db.prepare(`DELETE FROM post_likes WHERE uid IN (${activeUidPlaceholders})`).run(...effectiveUids);
+    db.prepare(`DELETE FROM post_reposts WHERE uid IN (${activeUidPlaceholders})`).run(
+      ...effectiveUids
+    );
+    db.prepare(`DELETE FROM post_saves WHERE uid IN (${activeUidPlaceholders})`).run(...effectiveUids);
+    db.prepare(`DELETE FROM post_views WHERE uid IN (${activeUidPlaceholders})`).run(...effectiveUids);
+    db.prepare(
+      `DELETE FROM watch_history
+       WHERE uid IN (${activeUidPlaceholders})
+          OR creator_uid IN (${activeUidPlaceholders})
+          OR lower(creator_handle) IN (${activeHandlePlaceholders})`
+    ).run(...effectiveUids, ...effectiveUids, ...effectiveHandles);
+    db.prepare(
+      `DELETE FROM profile_views
+       WHERE viewer_uid IN (${activeUidPlaceholders})
+          OR target_uid IN (${activeUidPlaceholders})
+          OR lower(target_handle) IN (${activeHandlePlaceholders})`
+    ).run(...effectiveUids, ...effectiveUids, ...effectiveHandles);
+    db.prepare(`DELETE FROM recommendation_events WHERE uid IN (${activeUidPlaceholders})`).run(
+      ...effectiveUids
+    );
+
+    // Delete matched seeded bot account rows only (strict email + zero-wallet + non-official guard)
+    const uRes = db
+      .prepare(
+        `DELETE FROM user_accounts
+         WHERE uid != ?
+           AND (uid IN (${activeUidPlaceholders}) OR lower(handle) IN (${activeHandlePlaceholders}))
+           AND (
+             email = ''
+             OR lower(email) LIKE '%@example.com'
+             OR lower(email) LIKE '%@test.local'
+             OR lower(email) LIKE '%@vybe.test'
+           )
+           AND uid NOT IN (SELECT uid FROM wallets WHERE purchased_coins > 0 OR total_earnings_kes > 0)`
+      )
+      .run(OFFICIAL_VYBE_UID, ...effectiveUids, ...effectiveHandles);
 
     // Remove seeded dummy shop items with no real orders
     const shRes = db
@@ -1720,6 +1915,8 @@ export function purgeSeededAndFakeDataIfNeeded(): {
       removedSeededPosts: Number(pRes.changes ?? 0),
       removedSeededFriendships: Number(frRes.changes ?? 0),
       removedSeededShopItems: Number(shRes.changes ?? 0),
+      removedSeededMessages: Number(dmRes.changes ?? 0),
+      removedSeededNotifications: Number(notifRes.changes ?? 0),
     };
   });
 }
@@ -1729,7 +1926,11 @@ function initializeSqlStore(): void {
   migrateLegacyJsonIfNeeded();
   seedDefaultsIfMissing();
   ensureOfficialVybeAccountSeeded();
-  purgeSeededAndFakeDataIfNeeded();
+  // Destructive startup cleanup is strictly opt-in so production never deletes
+  // records automatically before a reviewed backup and dry run.
+  if (process.env.VYBE_AUTO_CLEANUP_ON_STARTUP === 'true') {
+    purgeSeededAndFakeDataIfNeeded();
+  }
 }
 
 initializeSqlStore();
@@ -2650,6 +2851,9 @@ export function upsertServerUserAccount(input: {
   websiteUrl?: string;
   socialLink?: string;
   interests?: string[];
+  allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
+  profileVisibility?: 'public' | 'followers';
+  language?: string;
   /** Server-derived only from verified Firebase ID token matching OFFICIAL_VYBE_EMAIL. */
   isOfficialVerifiedEmail?: boolean;
 }): ServerUserAccount {
@@ -2681,6 +2885,20 @@ export function upsertServerUserAccount(input: {
     const cleanInterests = Array.isArray(input.interests)
       ? input.interests.map((i) => String(i).trim()).filter(Boolean).slice(0, 10)
       : undefined;
+    const cleanAllowMessagesFrom =
+      input.allowMessagesFrom === 'everyone' ||
+      input.allowMessagesFrom === 'followers' ||
+      input.allowMessagesFrom === 'nobody'
+        ? input.allowMessagesFrom
+        : undefined;
+    const cleanProfileVisibility =
+      input.profileVisibility === 'public' || input.profileVisibility === 'followers'
+        ? input.profileVisibility
+        : undefined;
+    const cleanLanguage =
+      typeof input.language === 'string' && input.language.trim().length > 0
+        ? input.language.trim().slice(0, 40)
+        : undefined;
 
     const isOfficial = isOfficialVybeAccount({
       uid: input.uid,
@@ -2724,13 +2942,16 @@ export function upsertServerUserAccount(input: {
         websiteUrl: cleanWebsiteUrl !== undefined ? cleanWebsiteUrl : existing.websiteUrl,
         socialLink: cleanSocialLink !== undefined ? cleanSocialLink : existing.socialLink,
         interests: cleanInterests ?? existing.interests ?? [],
+        allowMessagesFrom: cleanAllowMessagesFrom ?? existing.allowMessagesFrom ?? 'everyone',
+        profileVisibility: cleanProfileVisibility ?? existing.profileVisibility ?? 'public',
+        language: cleanLanguage ?? existing.language ?? 'English',
         verified: nextVerified,
         isOfficialAccount: isOfficial,
         updatedAt: now,
       };
       db.prepare(
         `UPDATE user_accounts
-         SET handle = ?, display_name = ?, email = ?, role = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, updated_at = ?
+         SET handle = ?, display_name = ?, email = ?, role = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, allow_messages_from = ?, profile_visibility = ?, language = ?, updated_at = ?
          WHERE uid = ?`
       ).run(
         acct.handle,
@@ -2746,6 +2967,9 @@ export function upsertServerUserAccount(input: {
         acct.socialLink || '',
         JSON.stringify(acct.interests ?? []),
         acct.verified ? 1 : 0,
+        acct.allowMessagesFrom || 'everyone',
+        acct.profileVisibility || 'public',
+        acct.language || 'English',
         acct.updatedAt,
         acct.uid
       );
@@ -2793,6 +3017,9 @@ export function upsertServerUserAccount(input: {
         websiteUrl: cleanWebsiteUrl || '',
         socialLink: cleanSocialLink || '',
         interests: cleanInterests ?? [],
+        allowMessagesFrom: cleanAllowMessagesFrom ?? 'everyone',
+        profileVisibility: cleanProfileVisibility ?? 'public',
+        language: cleanLanguage ?? 'English',
         verified: isOfficial,
         isOfficialAccount: isOfficial,
         createdAt: now,
@@ -2801,8 +3028,9 @@ export function upsertServerUserAccount(input: {
       db.prepare(
         `INSERT INTO user_accounts (
           uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count,
-          avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified,
+          allow_messages_from, profile_visibility, language, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         acct.uid,
         acct.handle,
@@ -2821,6 +3049,9 @@ export function upsertServerUserAccount(input: {
         acct.socialLink || '',
         JSON.stringify(acct.interests ?? []),
         acct.verified ? 1 : 0,
+        acct.allowMessagesFrom || 'everyone',
+        acct.profileVisibility || 'public',
+        acct.language || 'English',
         acct.createdAt,
         acct.updatedAt
       );
@@ -3994,8 +4225,14 @@ export function ensureServerWallet(
     w.monthlySpentVc = 0;
     changed = true;
   }
-  if (normalizedHandle !== '@member' && w.handle !== normalizedHandle) {
-    w.handle = normalizedHandle;
+  const acctHandleRow = db
+    .prepare('SELECT handle FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(uid) as SqlRow | undefined;
+  const authoritativeAcctHandle = acctHandleRow ? asStr(acctHandleRow.handle).trim() : '';
+  const targetHandle =
+    authoritativeAcctHandle || (normalizedHandle !== '@member' ? normalizedHandle : '');
+  if (targetHandle && w.handle !== targetHandle) {
+    w.handle = targetHandle;
     changed = true;
   }
   if (changed) {
@@ -7323,7 +7560,7 @@ export function createServerSocialPost(input: {
 
 export function interactServerSocialPost(
   postId: string,
-  action: 'like' | 'view' | 'comment' | 'repost',
+  action: 'like' | 'view' | 'comment' | 'repost' | 'save' | 'share',
   userHandle?: string,
   commentText?: string,
   options?: {
@@ -7331,7 +7568,7 @@ export function interactServerSocialPost(
     watchMs?: number;
     desiredState?: boolean;
   }
-): (ServerSocialPostRecord & { likedByMe?: boolean; repostedByMe?: boolean; duplicateIgnored?: boolean; qualifiedView?: boolean }) | null {
+): (ServerSocialPostRecord & { likedByMe?: boolean; repostedByMe?: boolean; savedByMe?: boolean; duplicateIgnored?: boolean; qualifiedView?: boolean }) | null {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const existing = db
@@ -7394,6 +7631,35 @@ export function interactServerSocialPost(
         0
       );
       db.prepare('UPDATE social_posts SET reposts = ? WHERE id = ?').run(repCnt, postId);
+    } else if (action === 'save') {
+      if (!actorUid) {
+        return null;
+      }
+      const already = db
+        .prepare('SELECT 1 FROM post_saves WHERE post_id = ? AND uid = ? LIMIT 1')
+        .get(postId, actorUid) as SqlRow | undefined;
+      const wantSave =
+        typeof options?.desiredState === 'boolean' ? options.desiredState : !already;
+      if (wantSave && !already) {
+        db.prepare('INSERT OR IGNORE INTO post_saves (post_id, uid, created_at) VALUES (?, ?, ?)').run(
+          postId,
+          actorUid,
+          nowIso
+        );
+      } else if (!wantSave && already) {
+        db.prepare('DELETE FROM post_saves WHERE post_id = ? AND uid = ?').run(postId, actorUid);
+      } else {
+        duplicateIgnored = true;
+      }
+      const saveCnt = asNum(
+        (db.prepare('SELECT COUNT(*) AS cnt FROM post_saves WHERE post_id = ?').get(postId) as SqlRow | undefined)?.cnt,
+        0
+      );
+      db.prepare('UPDATE social_posts SET saves = ? WHERE id = ?').run(saveCnt, postId);
+    } else if (action === 'share') {
+      db.prepare('UPDATE social_posts SET shares = COALESCE(shares, 0) + 1 WHERE id = ?').run(
+        postId
+      );
     } else if (action === 'view') {
       if (!actorUid) {
         return null;
@@ -7489,11 +7755,19 @@ export function interactServerSocialPost(
             .get(postId, actorUid)
         )
       : undefined;
+    const savedByMe = actorUid
+      ? Boolean(
+          db
+            .prepare('SELECT 1 FROM post_saves WHERE post_id = ? AND uid = ? LIMIT 1')
+            .get(postId, actorUid)
+        )
+      : undefined;
 
     return {
       ...rowToSocialPost(updatedRow, comments),
       likedByMe,
       repostedByMe,
+      savedByMe,
       duplicateIgnored,
       qualifiedView,
     };
@@ -7618,7 +7892,37 @@ export function listServerSocialPostsForViewer(viewerUid?: string): ServerSocial
     commentsByPost.set(pid, list);
   }
 
-  return postRows.map((row) => rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? []));
+  const likedSet = new Set<string>();
+  const savedSet = new Set<string>();
+  const repostedSet = new Set<string>();
+  if (cleanViewer) {
+    const likedRows = db
+      .prepare(`SELECT post_id FROM post_likes WHERE uid = ? AND post_id IN (${placeholders})`)
+      .all(cleanViewer, ...(postIds as SQLInputValue[])) as SqlRow[];
+    for (const r of likedRows) likedSet.add(asStr(r.post_id));
+
+    const savedRows = db
+      .prepare(`SELECT post_id FROM post_saves WHERE uid = ? AND post_id IN (${placeholders})`)
+      .all(cleanViewer, ...(postIds as SQLInputValue[])) as SqlRow[];
+    for (const r of savedRows) savedSet.add(asStr(r.post_id));
+
+    const repostedRows = db
+      .prepare(`SELECT post_id FROM post_reposts WHERE uid = ? AND post_id IN (${placeholders})`)
+      .all(cleanViewer, ...(postIds as SQLInputValue[])) as SqlRow[];
+    for (const r of repostedRows) repostedSet.add(asStr(r.post_id));
+  }
+
+  return postRows.map((row) => {
+    const pid = asStr(row.id);
+    const base = rowToSocialPost(row, commentsByPost.get(pid) ?? []);
+    if (!cleanViewer) return base;
+    return {
+      ...base,
+      likedByMe: likedSet.has(pid),
+      savedByMe: savedSet.has(pid),
+      repostedByMe: repostedSet.has(pid),
+    };
+  });
 }
 
 const MAX_MEDIA_BLOB_MIRROR_BYTES = 16 * 1024 * 1024;

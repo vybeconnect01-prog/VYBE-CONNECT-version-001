@@ -33,7 +33,28 @@ async function main() {
       `UPDATE user_accounts SET followers_count = 250000 WHERE uid = 'official-vybeconnect01'`
     ).run();
 
-    // Legitimate real users + wallet balance
+    db.prepare(
+      `INSERT OR IGNORE INTO user_accounts (uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count, created_at, updated_at)
+       VALUES ('legacy_random_mila_99', '@milasolaire', 'Mila Solaire', 'mila@vybe.test', 'user', 'active', 1, 8000, 20, ?, ?)`
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO social_posts (id, author_uid, author_handle, author_name, caption, category, created_at)
+       VALUES ('post_mila_legacy', 'legacy_random_mila_99', '@milasolaire', 'Mila Solaire', 'Legacy bot post', 'Art', ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT INTO direct_messages (id, thread_id, sender_uid, sender_handle, recipient_uid, recipient_handle, text, delivery_status, read_status, created_at)
+       VALUES ('dm_bot_mila_1', 'dm-mila', 'legacy_random_mila_99', '@milasolaire', 'uid_alice_real', '@alice_real', 'Automated hello', 'sent', 0, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT INTO user_notifications (id, uid, kind, sender_uid, sender_handle, sender_name, thread_id, title, body, read, created_at)
+       VALUES ('notif_bot_mila_1', 'uid_alice_real', 'dm', 'legacy_random_mila_99', '@milasolaire', 'Mila Solaire', 'dm-mila', 'New DM', 'Automated hello', 0, ?)`
+    ).run(now);
+    db.prepare(
+      `INSERT OR REPLACE INTO user_presence (uid, online, invisible, active_sessions, last_seen_at, updated_at)
+       VALUES ('legacy_random_mila_99', 1, 0, 1, ?, ?)`
+    ).run(now, now);
+
+    // Legitimate real users (including one with a similar handle and real Gmail)
     const alice = store.upsertServerUserAccount({
       uid: 'uid_alice_real',
       handle: '@alice_real',
@@ -46,17 +67,30 @@ async function main() {
       displayName: 'Bob Real',
       email: 'bob@example.com',
     });
+    const similarHuman = store.upsertServerUserAccount({
+      uid: 'uid_human_similar',
+      handle: '@zuri_decks_fan',
+      displayName: 'Real Human Fan',
+      email: 'fan@gmail.com',
+    });
     assert.equal(alice.verified, false, 'Personal account must not be verified');
     assert.equal(bob.verified, false, 'Personal account must not be verified');
+    assert.equal(similarHuman.verified, false, 'Personal account must not be verified');
 
     const purge = store.purgeSeededAndFakeDataIfNeeded();
-    assert.ok(purge.removedDummyUsers >= 1, 'Expected dummy user to be purged');
-    assert.ok(purge.removedSeededPosts >= 1, 'Expected seeded post v1 to be purged');
+    assert.ok(purge.removedDummyUsers >= 2, 'Expected both dummy users to be purged');
+    assert.ok(purge.removedSeededPosts >= 2, 'Expected seeded posts v1 and post_mila_legacy to be purged');
     assert.ok(purge.removedSeededFriendships >= 1, 'Expected fr_seed friendship to be purged');
+    assert.ok(purge.removedSeededMessages >= 1, 'Expected bot DM to be purged');
+    assert.ok(purge.removedSeededNotifications >= 1, 'Expected bot notification to be purged');
 
     // Legitimate users survive
     assert.ok(store.getUserAccountByUid('uid_alice_real'), 'Legitimate user Alice must remain');
     assert.ok(store.getUserAccountByUid('uid_bob_real'), 'Legitimate user Bob must remain');
+    assert.ok(store.getUserAccountByUid('uid_human_similar'), 'Similar-handle genuine human must remain');
+    assert.equal(store.getUserAccountByUid('legacy_random_mila_99'), undefined, 'Handle-matched bot must be removed');
+    const presenceLeft = db.prepare("SELECT COUNT(*) AS cnt FROM user_presence WHERE uid = 'legacy_random_mila_99'").get() as { cnt: number };
+    assert.equal(presenceLeft.cnt, 0, 'Bot presence row must be removed');
 
     // Official account follower count reconciled to real DB count (0)
     const official = store.getUserAccountByUid('official-vybeconnect01');

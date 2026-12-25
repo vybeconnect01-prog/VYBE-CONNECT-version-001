@@ -192,7 +192,6 @@ import {
   syncPresenceToFirestore,
   updatePrivatePreferencesInFirestore,
   updatePublicProfileInFirestore,
-  updateVideoMetricsIfRemote,
   upsertGiftCatalogItemToFirestore,
   upsertMatchInFirestore,
   type FirestoreDirectMessageRecord,
@@ -2856,30 +2855,64 @@ export default function App() {
       }
 
       try {
-        const targetUid = fbUser?.uid || user.uid || 'guest-preview';
-        const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        if (!fbUser) {
+          showToast('Please sign in to upload and save your profile photo.', '🔐');
+          return;
+        }
+        const targetUid = fbUser.uid;
+        const authToken = await fbUser.getIdToken();
         const uploaded = await uploadMediaWithFallback({
           file,
           folder: 'avatars',
-          uid: fbUser?.uid ?? null,
+          uid: fbUser.uid,
           fileName: file.name || 'avatar.jpg',
           authToken,
           visibility: 'public',
+          requirePersistent: true,
+          throwOnServerError: true,
           compressImage: true,
         });
 
-        const resolvedUrl = uploaded.url;
-        if (!resolvedUrl) {
-          showToast('Unable to save profile photo. Please retry.', '⚠️');
+        const resolvedUrl = (uploaded.url || '').trim();
+        const isPersistent =
+          Boolean(uploaded.storageBacked) &&
+          resolvedUrl.length > 0 &&
+          !resolvedUrl.startsWith('data:') &&
+          !resolvedUrl.startsWith('blob:');
+        if (!isPersistent) {
+          showToast('Profile photo failed to upload to cloud storage. Please retry.', '⚠️');
           return;
         }
 
-        const persistentUrl =
-          !resolvedUrl.startsWith('data:') && !resolvedUrl.startsWith('blob:')
-            ? resolvedUrl
-            : undefined;
-        const cacheBustedPreview = persistentUrl ? `${persistentUrl}${persistentUrl.includes('?') ? '&' : '?'}v=${Date.now()}` : resolvedUrl;
+        const [fsResult, syncResult] = await Promise.all([
+          updatePublicProfileInFirestore(fbUser.uid, {
+            avatarUrl: resolvedUrl,
+          }),
+          fetch('/api/economy/profile-sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              handle: user.handle,
+              displayName: user.name,
+              avatarUrl: resolvedUrl,
+            }),
+          })
+            .then(async (r) => ({ ok: r.ok, status: r.status }))
+            .catch(() => ({ ok: false, status: 0 })),
+        ]);
 
+        if (!fsResult.ok && !syncResult.ok) {
+          showToast(
+            fsResult.error || 'Photo uploaded, but failed to save to your profile. Please retry.',
+            '⚠️'
+          );
+          return;
+        }
+
+        const cacheBustedPreview = `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}v=${Date.now()}`;
         saveProfileAvatar(targetUid, cacheBustedPreview);
         setUser((prev) => ({ ...prev, avatarUrl: cacheBustedPreview }));
         setPosts((prev) =>
@@ -2889,33 +2922,24 @@ export default function App() {
               : p
           )
         );
-        notifyAvatarUpdated({ uid: targetUid, handle: user.handle }, persistentUrl || cacheBustedPreview);
-        showToast('Profile photo updated!', '📸');
-
-        if (fbUser && persistentUrl) {
-          await updatePublicProfileInFirestore(fbUser.uid, {
-            avatarUrl: persistentUrl,
-          });
-          void fetch('/api/economy/profile-sync', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-            },
-            body: JSON.stringify({
-              handle: user.handle,
-              displayName: user.name,
-              avatarUrl: persistentUrl,
-            }),
-          }).catch(() => {
-            // ignore non-fatal avatar sync error
-          });
+        notifyAvatarUpdated({ uid: targetUid, handle: user.handle }, resolvedUrl);
+        if (!fsResult.ok) {
+          showToast(
+            'Profile photo saved to your account, but cloud profile sync failed. It will resync online.',
+            '⚠️'
+          );
+        } else {
+          showToast('Profile photo updated!', '📸');
         }
-      } catch {
-        showToast('Unable to load that photo. Please try another image.', '⚠️');
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to load that photo. Please try another image.';
+        showToast(msg, '⚠️');
       }
     },
-    [fbUser, showToast, user.handle, user.name, user.uid]
+    [fbUser, showToast, user.handle, user.name]
   );
 
   const handleUploadProfileCover = useCallback(
@@ -3199,6 +3223,11 @@ export default function App() {
               likes: number;
               views: number;
               reposts?: number;
+              saves?: number;
+              shares?: number;
+              likedByMe?: boolean;
+              savedByMe?: boolean;
+              repostedByMe?: boolean;
               comments: Array<{
                 id: string;
                 userHandle: string;
@@ -3268,10 +3297,11 @@ export default function App() {
                 visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
                 themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
                 likes: sp.likes ?? 0,
-                liked: false,
-                saved: false,
-                saves: 0,
-                shares: 0,
+                liked: Boolean(sp.likedByMe),
+                saved: Boolean(sp.savedByMe),
+                reposted: Boolean(sp.repostedByMe),
+                saves: sp.saves ?? 0,
+                shares: sp.shares ?? 0,
                 reposts: sp.reposts ?? 0,
                 views: sp.views ?? 0,
                 watchTimeScore: 90,
@@ -3307,10 +3337,12 @@ export default function App() {
               if (prior) {
                 mergedServer.push({
                   ...srv,
-                  liked: prior.liked,
-                  saved: prior.saved,
-                  reposted: prior.reposted,
+                  liked: activeUid ? srv.liked : prior.liked,
+                  saved: activeUid ? srv.saved : prior.saved,
+                  reposted: activeUid ? srv.reposted : prior.reposted,
                   likes: Math.max(srv.likes, prior.likes),
+                  saves: Math.max(srv.saves, prior.saves),
+                  shares: Math.max(srv.shares, prior.shares),
                 });
               } else if (userScrolledMidFeed) {
                 deferredNewOnes.push(srv);
@@ -3774,7 +3806,13 @@ export default function App() {
                 avatarUrl?: string;
                 coverUrl?: string;
                 bio?: string;
+                location?: string;
+                websiteUrl?: string;
+                socialLink?: string;
                 interests?: string[];
+                allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
+                profileVisibility?: 'public' | 'followers';
+                language?: string;
                 verified?: boolean;
                 isOfficialAccount?: boolean;
               };
@@ -3797,15 +3835,41 @@ export default function App() {
                   : undefined;
               setUser((prev) => ({
                 ...prev,
-                handle: serverOfficial && syncData.account?.handle ? syncData.account.handle : prev.handle,
-                name: serverOfficial && syncData.account?.displayName ? syncData.account.displayName : prev.name,
+                handle:
+                  serverOfficial && syncData.account?.handle
+                    ? syncData.account.handle
+                    : syncData.account?.handle || prev.handle,
+                name:
+                  serverOfficial && syncData.account?.displayName
+                    ? syncData.account.displayName
+                    : syncData.account?.displayName || prev.name,
                 accountStatus: syncData.account?.accountStatus ?? prev.accountStatus,
                 avatarUrl: syncData.account?.avatarUrl || prev.avatarUrl,
                 coverUrl:
                   profilePatch.coverUrl ||
                   cleanServerCover ||
                   (prev.uid === currentUser.uid ? prev.coverUrl : undefined),
-                bio: syncData.account?.bio || prev.bio,
+                bio:
+                  typeof syncData.account?.bio === 'string' && syncData.account.bio.length > 0
+                    ? syncData.account.bio
+                    : prev.bio,
+                location:
+                  typeof syncData.account?.location === 'string' && syncData.account.location.length > 0
+                    ? syncData.account.location
+                    : prev.location,
+                websiteUrl:
+                  typeof syncData.account?.websiteUrl === 'string'
+                    ? syncData.account.websiteUrl
+                    : prev.websiteUrl,
+                socialLink:
+                  typeof syncData.account?.socialLink === 'string'
+                    ? syncData.account.socialLink
+                    : prev.socialLink,
+                allowMessagesFrom:
+                  syncData.account?.allowMessagesFrom ?? prev.allowMessagesFrom,
+                profileVisibility:
+                  syncData.account?.profileVisibility ?? prev.profileVisibility,
+                language: syncData.account?.language || prev.language,
                 verified: serverVerified !== undefined ? serverVerified : prev.verified,
                 interests:
                   Array.isArray(syncData.account?.interests) &&
@@ -6535,7 +6599,7 @@ export default function App() {
     async (
       postId: string,
       payload: {
-        action: 'like' | 'view' | 'comment' | 'repost';
+        action: 'like' | 'view' | 'comment' | 'repost' | 'save' | 'share';
         text?: string;
         watchMs?: number;
         desiredState?: boolean;
@@ -6582,8 +6646,17 @@ export default function App() {
             likes?: number;
             views?: number;
             reposts?: number;
+            saves?: number;
+            shares?: number;
             likedByMe?: boolean;
+            savedByMe?: boolean;
             repostedByMe?: boolean;
+            comments?: Array<{
+              id: string;
+              userHandle: string;
+              text: string;
+              createdAt: string;
+            }>;
           };
         };
       } catch {
@@ -7638,7 +7711,33 @@ export default function App() {
               : p
           )
         );
+        return;
       }
+      // Roll back optimistic like if backend persistence failed
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                liked: !desiredLiked,
+                likes: Math.max(0, p.likes + (desiredLiked ? -1 : 1)),
+              }
+            : p
+        )
+      );
+      if (deltaForOwnPost !== 0) {
+        setUser((prev) => {
+          const currentNumeric = Number(prev.likesCount);
+          if (!Number.isNaN(currentNumeric)) {
+            return {
+              ...prev,
+              likesCount: formatNumber(Math.max(0, currentNumeric - deltaForOwnPost)),
+            };
+          }
+          return prev;
+        });
+      }
+      showToast('Could not save like right now. Please try again.', '⚠️');
     });
   };
 
@@ -7691,18 +7790,53 @@ export default function App() {
   };
 
   const handleToggleSave = (postId: string) => {
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to save bookmarks', '🔒');
+      return;
+    }
+    let nextSavedState = false;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
         const nextSaved = !p.saved;
-        const nextSaves = p.saves + (nextSaved ? 1 : -1);
-        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-          void updateVideoMetricsIfRemote(postId, { savesCount: nextSaves });
-        }
-        showToast(nextSaved ? 'Saved to Profile bookmarks' : 'Removed from Saved', '🔖');
+        nextSavedState = nextSaved;
+        const nextSaves = Math.max(0, p.saves + (nextSaved ? 1 : -1));
         return { ...p, saved: nextSaved, saves: nextSaves };
       })
     );
+    showToast(nextSavedState ? 'Saved to Profile bookmarks' : 'Removed from Saved', '🔖');
+    void postAuthenticatedInteraction(postId, {
+      action: 'save',
+      desiredState: nextSavedState,
+    }).then((data) => {
+      if (typeof data?.post?.saves === 'number') {
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId
+              ? {
+                  ...p,
+                  saves: data.post!.saves!,
+                  saved: data.post!.savedByMe ?? nextSavedState,
+                }
+              : p
+          )
+        );
+        return;
+      }
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                saved: !nextSavedState,
+                saves: Math.max(0, p.saves + (nextSavedState ? -1 : 1)),
+              }
+            : p
+        )
+      );
+      showToast('Could not update bookmark. Please try again.', '⚠️');
+    });
   };
 
   const handleToggleRepost = (postId: string) => {
@@ -7747,11 +7881,29 @@ export default function App() {
               : p
           )
         );
+        return;
       }
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                reposted: !addedRepost,
+                reposts: Math.max(0, (p.reposts ?? 0) + (addedRepost ? -1 : 1)),
+              }
+            : p
+        )
+      );
+      showToast('Could not update repost. Please try again.', '⚠️');
     });
   };
 
   const handleToggleFollowByHandle = (rawHandle: string, explicitDesired?: boolean) => {
+    if (!(auth.currentUser || fbUser)) {
+      setAuthModalOpen(true);
+      showToast('Sign in to follow creators', '🔒');
+      return;
+    }
     const trimmedHandle = rawHandle.trim();
     if (!trimmedHandle) return;
     const cleanHandle = trimmedHandle.startsWith('@') ? trimmedHandle : `@${trimmedHandle}`;
@@ -7786,8 +7938,31 @@ export default function App() {
       nextFollowed ? `Following ${cleanHandle}` : `Unfollowed ${cleanHandle}`,
       nextFollowed ? '🔥' : '👋'
     );
-    if (fbUser) {
-      void fbUser
+    const rollbackFollow = () => {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.handle.trim().toLowerCase().replace(/^@+/, '') === targetNorm
+            ? { ...p, followed: currentlyFollowed }
+            : p
+        )
+      );
+      setFollowedHandles((prev) => {
+        const filtered = prev.filter(
+          (h) => h.trim().toLowerCase().replace(/^@+/, '') !== targetNorm
+        );
+        return currentlyFollowed ? [...filtered, cleanHandle] : filtered;
+      });
+      if (delta !== 0) {
+        setUser((prev) => ({
+          ...prev,
+          followingCount: Math.max(0, (prev.followingCount || 0) - delta),
+        }));
+      }
+      showToast('Could not update follow status. Please try again.', '⚠️');
+    };
+    const activeAuthUser = fbUser || auth.currentUser;
+    if (activeAuthUser) {
+      void activeAuthUser
         .getIdToken()
         .then((token) => {
           const headers: Record<string, string> = {
@@ -7807,6 +7982,7 @@ export default function App() {
         })
         .then(async (res) => {
           if (res.status === 429) {
+            rollbackFollow();
             const errData = (await res.json().catch(() => ({}))) as {
               code?: string;
               error?: string;
@@ -7822,7 +7998,10 @@ export default function App() {
             }
             return;
           }
-          if (!res.ok) return;
+          if (!res.ok) {
+            rollbackFollow();
+            return;
+          }
           const payload = (await res.json()) as {
             followedHandles?: string[];
             followingCount?: number;
@@ -7836,7 +8015,7 @@ export default function App() {
           }
         })
         .catch(() => {
-          // keep optimistic state
+          rollbackFollow();
         });
     }
   };
@@ -7854,8 +8033,16 @@ export default function App() {
     setPosts((prev) =>
       prev.map((p) => (p.id === postId ? { ...p, shares: nextShares } : p))
     );
-    if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-      void updateVideoMetricsIfRemote(postId, { sharesCount: nextShares });
+    if (auth.currentUser || fbUser) {
+      void postAuthenticatedInteraction(postId, { action: 'share' }).then((data) => {
+        if (typeof data?.post?.shares === 'number') {
+          setPosts((prev) =>
+            prev.map((p) =>
+              p.id === postId ? { ...p, shares: data.post!.shares! } : p
+            )
+          );
+        }
+      });
     }
     const shareUrl = `${window.location.origin}/?v=${post.id}`;
     if (navigator.share) {
@@ -7874,44 +8061,92 @@ export default function App() {
     showToast('Vybe link copied to clipboard!', '🔗');
   };
 
-  const handleAddComment = (postId: string, text: string) => {
-    if (!(auth.currentUser || fbUser)) {
+  const handleAddComment = async (postId: string, text: string) => {
+    const activeAuthUser = auth.currentUser || fbUser;
+    if (!activeAuthUser) {
       setAuthModalOpen(true);
       showToast('Sign in to post a comment', '🔒');
       return;
     }
     const cleanText = text.trim();
     if (!cleanText) return;
+    const tempId = `c-temp-${Date.now()}`;
+    const isCurrentOfficial = isOfficialVybeAccount({
+      uid: user.uid,
+      email: fbUser?.email,
+      emailVerified: fbUser?.emailVerified,
+    });
+    const prevCommentsSnapshot = posts.find((p) => p.id === postId)?.comments ?? [];
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
-        const isCurrentOfficial = isOfficialVybeAccount({
-          uid: user.uid,
-          email: fbUser?.email,
-          emailVerified: fbUser?.emailVerified,
-        });
         const nextComments = [
           {
-            id: `c-${Date.now()}`,
+            id: tempId,
             uid: user.uid,
             user: user.handle,
             verified: Boolean(user.verified || isCurrentOfficial),
             isOfficialAccount: isCurrentOfficial,
             text: cleanText,
-            time: 'Just now',
+            time: 'Sending…',
           },
           ...p.comments,
         ];
-        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-          void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, cleanText);
-        }
         return { ...p, comments: nextComments };
       })
     );
-    void postAuthenticatedInteraction(postId, {
+
+    const serverRes = await postAuthenticatedInteraction(postId, {
       action: 'comment',
       text: cleanText,
     });
+    if (!serverRes?.post) {
+      // Roll back optimistic comment when backend rejects or network fails
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+        )
+      );
+      showToast('Could not save your comment. Please retry.', '⚠️');
+      return;
+    }
+
+    if (Array.isArray(serverRes.post.comments)) {
+      const confirmedComments = [...serverRes.post.comments].reverse().map((c) => {
+        const isSelf = c.userHandle.toLowerCase() === user.handle.toLowerCase();
+        return {
+          id: c.id,
+          uid: isSelf ? user.uid : undefined,
+          user: c.userHandle,
+          verified: isSelf ? Boolean(user.verified || isCurrentOfficial) : false,
+          isOfficialAccount: isSelf ? isCurrentOfficial : false,
+          text: c.text,
+          time: c.createdAt ? new Date(c.createdAt).toLocaleString() : 'Just now',
+        };
+      });
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, comments: confirmedComments } : p
+        )
+      );
+    } else {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                comments: p.comments.map((c) =>
+                  c.id === tempId ? { ...c, time: 'Just now' } : c
+                ),
+              }
+            : p
+        )
+      );
+    }
+
+    if (fbUser?.emailVerified && !isSeedPostId(postId)) {
+      void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, cleanText);
+    }
   };
 
   // Virtual Gifting (Multi-qty, Bonus vs Paid, 70/30 Ledger, Anti-duplicate)
@@ -7928,6 +8163,12 @@ export default function App() {
       recipientUid?: string;
     }
   ) => {
+    if (!fbUser) {
+      setGiftTarget(null);
+      setAuthModalOpen(true);
+      showToast('Sign in to send virtual gifts.', '🔒');
+      return;
+    }
     if (!economyConfig.giftsVisible && !isLive) return;
     if (user.accountStatus === 'suspended') {
       showToast('This account is suspended from sending virtual gifts.', '🛡️');
@@ -8081,26 +8322,9 @@ export default function App() {
         void refreshServerWallet(fbUser);
         void refreshCreatorGiftDashboard(fbUser);
       } else {
-      setWallet((prev) => ({
-        ...prev,
-        purchasedCoins:
-          fundingSource === 'purchased'
-            ? Math.max(0, prev.purchasedCoins - totalCostVc)
-            : prev.purchasedCoins,
-        bonusCoins:
-          fundingSource === 'bonus'
-            ? Math.max(0, (prev.bonusCoins ?? 0) - totalCostVc)
-            : prev.bonusCoins ?? 0,
-        giftSpendingVc:
-          fundingSource === 'purchased'
-            ? prev.giftSpendingVc + totalCostVc
-            : prev.giftSpendingVc,
-        bonusSpendingVc:
-          fundingSource === 'bonus'
-            ? (prev.bonusSpendingVc ?? 0) + totalCostVc
-            : prev.bonusSpendingVc ?? 0,
-      }));
-    }
+        showToast('Sign in required before sending virtual gifts.', '🔒');
+        return;
+      }
     setDailySpentVc((prev) => prev + totalCostVc);
     setMonthlySpentVc((prev) => prev + totalCostVc);
 
@@ -8619,6 +8843,11 @@ export default function App() {
     description: string;
     visibility: 'public' | 'private';
   }) => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to create a community', '🔒');
+      return;
+    }
     const newComm: CommunityItem = {
       id: `comm_${Date.now()}`,
       name: payload.name,
@@ -8630,11 +8859,13 @@ export default function App() {
       announcement: `Welcome to ${payload.name}! Keep conversations respectful.`,
       posts: [],
     };
+    const saveRes = await createCommunityInFirestore(fbUser.uid, newComm);
+    if (!saveRes.ok) {
+      showToast(saveRes.error || 'Could not create community. Please retry.', '⚠️');
+      return;
+    }
     setCommunities((prev) => [newComm, ...prev]);
     showToast(`${payload.name} launched!`, '🌐');
-    if (fbUser) {
-      await createCommunityInFirestore(fbUser.uid, newComm);
-    }
   };
 
   const handleToggleCommunityJoin = (communityId: string) => {
@@ -11639,13 +11870,79 @@ export default function App() {
                 googlePlayComingSoon,
               }}
               onUpdatePrivacy={async (patch) => {
-                setUser((prev) => ({ ...prev, ...patch }));
-                showToast('Privacy & language preferences saved', '✓');
-                if (fbUser) {
-                  await updatePrivatePreferencesInFirestore(fbUser.uid, {
-                    allowMessagesFrom: patch.allowMessagesFrom,
-                    profileVisibility: patch.profileVisibility,
+                if (!fbUser) {
+                  setAuthModalOpen(true);
+                  showToast('Sign in to save privacy and language settings', '🔒');
+                  return;
+                }
+                const nextAllow = patch.allowMessagesFrom ?? user.allowMessagesFrom;
+                const nextVisibility = patch.profileVisibility ?? user.profileVisibility;
+                const nextLanguage = patch.language ?? user.language;
+                let backendRes: { ok: boolean; error?: string; account?: { allowMessagesFrom?: UserProfile['allowMessagesFrom']; profileVisibility?: UserProfile['profileVisibility']; language?: string } } = { ok: false };
+                try {
+                  const token = await fbUser.getIdToken();
+                  const r = await fetch('/api/economy/profile-sync', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      handle: user.handle,
+                      displayName: user.name,
+                      allowMessagesFrom: nextAllow,
+                      profileVisibility: nextVisibility,
+                      language: nextLanguage,
+                    }),
                   });
+                  if (r.ok) {
+                    const data = (await r.json()) as {
+                      account?: {
+                        allowMessagesFrom?: UserProfile['allowMessagesFrom'];
+                        profileVisibility?: UserProfile['profileVisibility'];
+                        language?: string;
+                      };
+                    };
+                    backendRes = { ok: true, account: data.account };
+                  } else {
+                    const errBody = (await r.json().catch(() => ({}))) as { error?: string };
+                    backendRes = { ok: false, error: errBody.error };
+                  }
+                } catch {
+                  backendRes = { ok: false, error: 'Network error while saving settings.' };
+                }
+
+                const fsRes = await updatePrivatePreferencesInFirestore(fbUser.uid, {
+                  allowMessagesFrom: nextAllow,
+                  profileVisibility: nextVisibility,
+                });
+
+                if (!backendRes.ok && !fsRes.ok) {
+                  showToast(
+                    backendRes.error || fsRes.error || 'Could not save preferences. Please retry.',
+                    '⚠️'
+                  );
+                  return;
+                }
+
+                if (backendRes.ok && backendRes.account) {
+                  setUser((prev) => ({
+                    ...prev,
+                    allowMessagesFrom: backendRes.account?.allowMessagesFrom ?? nextAllow,
+                    profileVisibility: backendRes.account?.profileVisibility ?? nextVisibility,
+                    language: backendRes.account?.language ?? nextLanguage,
+                  }));
+                  showToast('Privacy & language preferences saved', '✓');
+                } else {
+                  setUser((prev) => ({
+                    ...prev,
+                    allowMessagesFrom: nextAllow,
+                    profileVisibility: nextVisibility,
+                  }));
+                  showToast(
+                    'Privacy saved to cloud, but language sync failed. Please retry online.',
+                    '⚠️'
+                  );
                 }
               }}
               onSubmitTicket={handleSubmitTicket}
@@ -12254,17 +12551,36 @@ export default function App() {
             ? `${persistentAvatarUrl}${persistentAvatarUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
             : nextAvatarUrl;
 
-          if (fbUser && uploadedNewCoverUrl) {
-            const fsCoverRes = await updatePublicProfileInFirestore(fbUser.uid, {
+          type ConfirmedAccount = {
+            verified?: boolean;
+            handle?: string;
+            displayName?: string;
+            bio?: string;
+            location?: string;
+            websiteUrl?: string;
+            socialLink?: string;
+            interests?: string[];
+            avatarUrl?: string;
+            coverUrl?: string;
+          };
+          const savedAvatarUrl = persistentAvatarUrl;
+          const savedCoverUrl = uploadedNewCoverUrl || persistentCoverUrl;
+          const confirmedRef: { account: ConfirmedAccount | null } = { account: null };
+
+          if (fbUser) {
+            const fsRes = await updatePublicProfileInFirestore(fbUser.uid, {
               displayName: nextName,
               username: nextHandle,
               bio: payload.bio,
               interests: payload.interests,
               avatarInitials: getInitials(nextName),
-              ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-              coverUrl: uploadedNewCoverUrl,
+              ...(savedAvatarUrl ? { avatarUrl: savedAvatarUrl } : {}),
+              ...(uploadedNewCoverUrl ? { coverUrl: uploadedNewCoverUrl } : {}),
             });
-            let backendCoverOk = false;
+
+            let backendOk = false;
+            let backendStatus = 0;
+            let backendError: string | undefined;
             try {
               const token = authToken || (await fbUser.getIdToken());
               const syncRes = await fetch('/api/economy/profile-sync', {
@@ -12278,60 +12594,84 @@ export default function App() {
                   explicitUsernameUpdate: nextHandle.toLowerCase() !== user.handle.toLowerCase(),
                   displayName: nextName,
                   bio: payload.bio,
+                  location: payload.location,
+                  websiteUrl: payload.websiteUrl,
+                  socialLink: payload.socialLink,
                   interests: payload.interests,
-                  ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-                  coverUrl: uploadedNewCoverUrl,
+                  ...(savedAvatarUrl ? { avatarUrl: savedAvatarUrl } : {}),
+                  ...(uploadedNewCoverUrl ? { coverUrl: uploadedNewCoverUrl } : {}),
                 }),
               });
+              backendStatus = syncRes.status;
               if (syncRes.ok) {
-                backendCoverOk = true;
+                backendOk = true;
                 const syncData = (await syncRes.json()) as {
-                  account?: { verified?: boolean; handle?: string; coverUrl?: string };
+                  account?: ConfirmedAccount;
                 };
-                if (syncData.account) {
-                  setUser((prev) => ({
-                    ...prev,
-                    handle: syncData.account?.handle || prev.handle,
-                    coverUrl: uploadedNewCoverUrl || syncData.account?.coverUrl || prev.coverUrl,
-                    verified:
-                      typeof syncData.account?.verified === 'boolean'
-                        ? syncData.account.verified
-                        : prev.verified,
-                  }));
-                }
+                confirmedRef.account = syncData.account ?? null;
+              } else {
+                const errJson = (await syncRes.json().catch(() => ({}))) as { error?: string };
+                backendError = errJson.error;
               }
             } catch {
-              // Checked below against fsCoverRes.ok
+              backendError = 'Network error while saving your profile.';
             }
-            if (!fsCoverRes.ok && !backendCoverOk) {
+
+            // Validation / conflict rejections from backend (e.g. duplicate username or bad URL) must stop save
+            if (backendStatus === 400 || backendStatus === 409) {
+              return {
+                ok: false,
+                error: backendError || 'Profile update was rejected. Please check your details.',
+              };
+            }
+
+            if (!backendOk && !fsRes.ok) {
               return {
                 ok: false,
                 error:
-                  fsCoverRes.error ||
-                  'Cover uploaded, but failed to save to your profile. Please retry.',
+                  backendError ||
+                  fsRes.error ||
+                  'Failed to save your profile changes. Please check your connection and retry.',
               };
             }
           }
 
+          const confirmedAccount = confirmedRef.account;
+          const finalHandle = confirmedAccount?.handle || nextHandle;
+          const finalName = confirmedAccount?.displayName || nextName;
+          const finalBio = confirmedAccount?.bio ?? payload.bio;
+          const finalLocation = confirmedAccount?.location ?? payload.location;
+          const finalWebsiteUrl = confirmedAccount?.websiteUrl ?? payload.websiteUrl;
+          const finalSocialLink = confirmedAccount?.socialLink ?? payload.socialLink;
+          const finalInterests =
+            Array.isArray(confirmedAccount?.interests) && confirmedAccount.interests.length > 0
+              ? confirmedAccount.interests
+              : payload.interests;
+          const finalCoverUrl = confirmedAccount?.coverUrl || savedCoverUrl;
+
           setUser((prev) => ({
             ...prev,
-            name: nextName,
-            handle: nextHandle,
-            bio: payload.bio,
-            location: payload.location,
-            websiteUrl: payload.websiteUrl,
-            socialLink: payload.socialLink,
-            interests: payload.interests,
+            name: finalName,
+            handle: finalHandle,
+            bio: finalBio,
+            location: finalLocation,
+            websiteUrl: finalWebsiteUrl,
+            socialLink: finalSocialLink,
+            interests: finalInterests,
             avatarUrl: displayAvatarUrl,
-            coverUrl: persistentCoverUrl || prev.coverUrl,
+            coverUrl: finalCoverUrl || prev.coverUrl,
+            verified:
+              typeof confirmedAccount?.verified === 'boolean'
+                ? confirmedAccount.verified
+                : prev.verified,
           }));
           setPosts((prev) =>
             prev.map((p) =>
               p.isMine || p.authorUid === (fbUser?.uid || user.uid)
                 ? {
                     ...p,
-                    authorName: nextName,
-                    handle: nextHandle,
+                    authorName: finalName,
+                    handle: finalHandle,
                     authorAvatarUrl: displayAvatarUrl,
                   }
                 : p
@@ -12339,58 +12679,12 @@ export default function App() {
           );
           if (displayAvatarUrl) {
             notifyAvatarUpdated(
-              { uid: fbUser?.uid || user.uid, handle: nextHandle },
-              persistentAvatarUrl || displayAvatarUrl
+              { uid: fbUser?.uid || user.uid, handle: finalHandle },
+              savedAvatarUrl || displayAvatarUrl
             );
           }
           setEditProfileOpen(false);
           showToast('Profile updated!', '✨');
-          if (fbUser && !uploadedNewCoverUrl) {
-            await updatePublicProfileInFirestore(fbUser.uid, {
-              displayName: nextName,
-              username: nextHandle,
-              bio: payload.bio,
-              interests: payload.interests,
-              avatarInitials: getInitials(nextName),
-              ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-            });
-            try {
-              const token = authToken || (await fbUser.getIdToken());
-              const syncRes = await fetch('/api/economy/profile-sync', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({
-                  handle: nextHandle,
-                  explicitUsernameUpdate: nextHandle.toLowerCase() !== user.handle.toLowerCase(),
-                  displayName: nextName,
-                  bio: payload.bio,
-                  interests: payload.interests,
-                  ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
-                }),
-              });
-              if (syncRes.ok) {
-                const syncData = (await syncRes.json()) as {
-                  account?: { verified?: boolean; handle?: string; coverUrl?: string };
-                };
-                if (syncData.account) {
-                  setUser((prev) => ({
-                    ...prev,
-                    handle: syncData.account?.handle || prev.handle,
-                    coverUrl: syncData.account?.coverUrl || prev.coverUrl,
-                    verified:
-                      typeof syncData.account?.verified === 'boolean'
-                        ? syncData.account.verified
-                        : prev.verified,
-                  }));
-                }
-              }
-            } catch {
-              // Non-blocking backend profile metadata sync
-            }
-          }
           return { ok: true };
         }}
       />

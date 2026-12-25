@@ -27,7 +27,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { initializeApp, applicationDefault, getApps } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, Timestamp } from 'firebase-admin/firestore';
 
 const DEFAULT_PROJECT_ID = 'gen-lang-client-0003053036';
 const DEFAULT_DATABASE_ID = 'ai-studio-vybeconnect-0f1ebdcb-9084-441c-b173-e24a4d541e79';
@@ -72,6 +72,26 @@ function initDb() {
   return { db: getFirestore(app, databaseId), projectId, databaseId };
 }
 
+function reviveFirestoreValue(val: unknown): unknown {
+  if (val && typeof val === 'object') {
+    if (Array.isArray(val)) return val.map(reviveFirestoreValue);
+    const rec = val as Record<string, unknown>;
+    if (
+      typeof rec._seconds === 'number' &&
+      typeof rec._nanoseconds === 'number' &&
+      Object.keys(rec).length === 2
+    ) {
+      return new Timestamp(rec._seconds, rec._nanoseconds);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      out[k] = reviveFirestoreValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
 async function restoreBackup(backupPath: string) {
   const { db, projectId, databaseId } = initDb();
   const payload = JSON.parse(fs.readFileSync(path.resolve(backupPath), 'utf8')) as {
@@ -80,7 +100,7 @@ async function restoreBackup(backupPath: string) {
   let restored = 0;
   for (const docs of Object.values(payload.collections || {})) {
     for (const item of docs) {
-      await db.doc(item.path).set(item.data, { merge: false });
+      await db.doc(item.path).set(reviveFirestoreValue(item.data) as Record<string, unknown>, { merge: false });
       restored += 1;
     }
   }
@@ -97,36 +117,62 @@ async function main() {
     return;
   }
 
+  if (apply && !backupPath) {
+    throw new Error('Refusing to run --apply without --backup=<path.json> so deletions stay reversible.');
+  }
+
   const { db, projectId, databaseId } = initDb();
 
   const usersSnap = await db.collection('users').get();
   const matchedUsers: Array<{ path: string; id: string; data: Record<string, unknown> }> = [];
   const matchedBotUids = new Set<string>(BOT_UIDS);
+  const protectedUids = new Set<string>(['official-vybeconnect01']);
+  const protectedHandles = new Set<string>(['@vybeconnect01']);
 
   for (const doc of usersSnap.docs) {
     const data = doc.data();
     const uid = doc.id;
-    if (uid === 'official-vybeconnect01') continue;
     const handle = normHandle(data.handle || data.username);
     const email = String(data.email || '').trim().toLowerCase();
     const isFlaggedBot = data.is_bot === true || data.isBot === true;
     const isLegacyPersona = BOT_UIDS.has(uid) || BOT_HANDLES.has(handle);
-    const hasRealEmail = Boolean(email && !email.endsWith('@example.com') && !email.endsWith('@test.local'));
+    const hasRealEmail = Boolean(
+      email &&
+        !email.endsWith('@example.com') &&
+        !email.endsWith('@test.local') &&
+        !email.endsWith('@vybe.test')
+    );
 
-    // Never touch genuine users with real email addresses unless explicitly flagged is_bot: true
+    if (uid === 'official-vybeconnect01') {
+      protectedUids.add(uid);
+      if (handle) protectedHandles.add(handle);
+      continue;
+    }
+
+    const walletDoc = await db.collection('wallets').doc(uid).get();
+    const wallet = walletDoc.data();
+    const hasValue = Boolean(
+      wallet && (Number(wallet.purchasedCoins || 0) > 0 || Number(wallet.earningsKes || 0) > 0 || Number(wallet.earningsUsd || 0) > 0)
+    );
+
+    // Protect any real-email or funded account even if its handle matches a legacy bot handle
+    if (hasValue || (isLegacyPersona && hasRealEmail && !isFlaggedBot)) {
+      protectedUids.add(uid);
+      matchedBotUids.delete(uid);
+      if (handle) protectedHandles.add(handle);
+      continue;
+    }
+
     if ((isLegacyPersona && !hasRealEmail) || isFlaggedBot) {
-      // Double-check wallet balance before marking any user doc for removal
-      const walletDoc = await db.collection('wallets').doc(uid).get();
-      const wallet = walletDoc.data();
-      const hasValue = Boolean(
-        wallet && (Number(wallet.purchasedCoins || 0) > 0 || Number(wallet.earningsKes || 0) > 0 || Number(wallet.earningsUsd || 0) > 0)
-      );
-      if (!hasValue) {
-        matchedUsers.push({ path: doc.ref.path, id: uid, data });
-        matchedBotUids.add(uid);
-      }
+      matchedUsers.push({ path: doc.ref.path, id: uid, data });
+      matchedBotUids.add(uid);
     }
   }
+
+  for (const pUid of protectedUids) {
+    matchedBotUids.delete(pUid);
+  }
+  const safeBotHandles = new Set(Array.from(BOT_HANDLES).filter((h) => !protectedHandles.has(h)));
 
   const messagesSnap = await db.collection('messages').get();
   const matchedMessages: Array<{ path: string; data: Record<string, unknown> }> = [];
@@ -134,6 +180,7 @@ async function main() {
     const data = doc.data();
     const senderUid = String(data.senderUid || data.sender_uid || '');
     const recipientUid = String(data.recipientUid || data.recipient_uid || '');
+    if (protectedUids.has(senderUid) && protectedUids.has(recipientUid)) continue;
     const senderHandle = normHandle(data.senderHandle || data.sender_handle);
     const recipientHandle = normHandle(data.recipientHandle || data.recipient_handle);
     const threadId = String(data.threadId || data.conversationId || '');
@@ -142,8 +189,8 @@ async function main() {
       BOT_THREAD_IDS.has(threadId) ||
       matchedBotUids.has(senderUid) ||
       matchedBotUids.has(recipientUid) ||
-      BOT_HANDLES.has(senderHandle) ||
-      BOT_HANDLES.has(recipientHandle)
+      safeBotHandles.has(senderHandle) ||
+      safeBotHandles.has(recipientHandle)
     ) {
       matchedMessages.push({ path: doc.ref.path, data });
     }
@@ -153,9 +200,11 @@ async function main() {
   const matchedFollows: Array<{ path: string; data: Record<string, unknown> }> = [];
   for (const doc of followsSnap.docs) {
     const data = doc.data();
+    const followerUid = String(data.followerUid || data.follower_uid || '');
+    const targetHandle = normHandle(data.targetHandle || data.target_handle);
     if (
-      matchedBotUids.has(String(data.followerUid || data.follower_uid || '')) ||
-      BOT_HANDLES.has(normHandle(data.targetHandle || data.target_handle))
+      matchedBotUids.has(followerUid) ||
+      (!protectedUids.has(followerUid) && safeBotHandles.has(targetHandle))
     ) {
       matchedFollows.push({ path: doc.ref.path, data });
     }
@@ -166,8 +215,10 @@ async function main() {
   for (const doc of matchesSnap.docs) {
     const data = doc.data();
     const users = Array.isArray(data.users) ? data.users.map(String) : [];
+    const ownerUid = String(data.uid || '');
+    if (protectedUids.has(ownerUid)) continue;
     if (
-      matchedBotUids.has(String(data.uid || '')) ||
+      matchedBotUids.has(ownerUid) ||
       users.some((u) => matchedBotUids.has(u))
     ) {
       matchedMatches.push({ path: doc.ref.path, data });
@@ -186,9 +237,11 @@ async function main() {
   const matchedVideos: Array<{ path: string; data: Record<string, unknown> }> = [];
   for (const doc of videosSnap.docs) {
     const data = doc.data();
+    const authorUid = String(data.authorUid || data.author_uid || '');
+    if (protectedUids.has(authorUid)) continue;
     if (
-      matchedBotUids.has(String(data.authorUid || data.author_uid || '')) ||
-      BOT_HANDLES.has(normHandle(data.handle || data.authorHandle))
+      matchedBotUids.has(authorUid) ||
+      safeBotHandles.has(normHandle(data.handle || data.authorHandle))
     ) {
       matchedVideos.push({ path: doc.ref.path, data });
     }

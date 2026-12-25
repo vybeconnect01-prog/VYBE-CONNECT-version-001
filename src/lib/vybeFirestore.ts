@@ -652,19 +652,26 @@ export async function updatePrivatePreferencesInFirestore(
     profileVisibility: UserProfile['profileVisibility'];
     country?: string;
   }
-) {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const privateRef = doc(db, 'users', uid, 'private', 'info');
     await updateDoc(privateRef, {
       ...patch,
       updatedAt: serverTimestamp(),
     });
+    return { ok: true };
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
-      console.warn('Firestore offline while updating privacy preferences; kept local state.');
-      return;
+      console.warn('Firestore offline while updating privacy preferences.');
+      return { ok: false, error: 'You appear to be offline. Preferences were not synced to cloud storage.' };
     }
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/private/info`);
+    const message = error instanceof Error ? error.message : 'Unable to save privacy preferences.';
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/private/info`);
+    } catch {
+      // Returned cleanly to caller below so UI can handle failure gracefully
+    }
+    return { ok: false, error: message };
   }
 }
 
@@ -751,7 +758,10 @@ export async function updateVideoMetricsIfRemote(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (isFirestoreOfflineError(error) || code === 'permission-denied' || msg.includes('permission')) {
+      // Authoritative video metrics are updated via the Express/SQLite API; Firestore rules block non-admin counter mutations.
       return;
     }
     handleFirestoreError(error, OperationType.UPDATE, `videos/${clean}`);
@@ -796,7 +806,10 @@ export async function updateVideoMediaUrlIfRemote(
     if (!snap.exists()) return;
     await updateDoc(refDoc, update);
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (isFirestoreOfflineError(error) || code === 'permission-denied' || msg.includes('permission')) {
+      // Authoritative media URL recovery is persisted on the server via /api/social/posts/:id/refresh-media-url.
       return;
     }
     handleFirestoreError(error, OperationType.UPDATE, `videos/${clean}`);
@@ -1245,7 +1258,7 @@ export async function createCommunityInFirestore(
     description: string;
     visibility: 'public' | 'private';
   }
-) {
+): Promise<{ ok: boolean; error?: string }> {
   const cId = payload.id.replace(/[^a-zA-Z0-9_-]/g, '_');
   try {
     await setDoc(doc(db, 'communities', cId), {
@@ -1257,12 +1270,19 @@ export async function createCommunityInFirestore(
       membersCount: 1,
       createdAt: serverTimestamp(),
     });
+    return { ok: true };
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
-      console.warn('Firestore offline while saving community; kept local state.');
-      return;
+      console.warn('Firestore offline while saving community.');
+      return { ok: false, error: 'You appear to be offline. Community could not be saved.' };
     }
-    handleFirestoreError(error, OperationType.CREATE, `communities/${cId}`);
+    const message = error instanceof Error ? error.message : 'Unable to create community.';
+    try {
+      handleFirestoreError(error, OperationType.CREATE, `communities/${cId}`);
+    } catch {
+      // Returned cleanly to caller below
+    }
+    return { ok: false, error: message };
   }
 }
 
@@ -2034,13 +2054,16 @@ export async function startLiveStreamInFirestore(params: {
       hostHandle: params.hostHandle.slice(0, 40),
       title: safeTitle.slice(0, 140),
       status: 'live',
-      viewerCount: 1,
+      // Must initialize to 0 to satisfy firestore.rules counter integrity check.
+      viewerCount: 0,
       diamondsTotal: 0,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+    if (isFirestoreOfflineError(error) || code === 'permission-denied') {
+      console.warn('Firestore live stream mirror skipped; WebSocket live room remains active.');
       return;
     }
     handleFirestoreError(error, OperationType.CREATE, `liveStreams/${clean}`);
@@ -2049,48 +2072,33 @@ export async function startLiveStreamInFirestore(params: {
 
 export async function incrementLiveStreamGiftsIfRemote(
   streamId: string,
-  diamondsTotal: number,
-  viewerCount?: number
+  _diamondsTotal: number,
+  _viewerCount?: number
 ) {
+  // firestore.rules strictly forbids non-admin client edits to diamondsTotal/viewerCount;
+  // live counters are synchronized authoritatively through the Express/WebSocket server.
   const clean = streamId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  try {
-    const ref = doc(db, 'liveStreams', clean);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return;
-    const patch: Record<string, unknown> = {
-      diamondsTotal: Math.max(0, Math.round(diamondsTotal)),
-      updatedAt: serverTimestamp(),
-    };
-    if (typeof viewerCount === 'number') {
-      patch.viewerCount = Math.max(0, Math.round(viewerCount));
-    }
-    await updateDoc(ref, patch);
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) {
-      return;
-    }
-    handleFirestoreError(error, OperationType.UPDATE, `liveStreams/${clean}`);
-  }
+  if (!clean) return;
 }
 
 export async function endLiveStreamInFirestore(
   streamId: string,
-  diamondsTotal: number,
-  viewerCount: number
+  _diamondsTotal: number,
+  _viewerCount: number
 ) {
   const clean = streamId.replace(/[^a-zA-Z0-9_-]/g, '_');
   try {
     const ref = doc(db, 'liveStreams', clean);
     const snap = await getDoc(ref);
     if (!snap.exists()) return;
+    // Only update host-permitted fields per firestore.rules (title, status, updatedAt).
     await updateDoc(ref, {
       status: 'ended',
-      diamondsTotal: Math.max(0, Math.round(diamondsTotal)),
-      viewerCount: Math.max(0, Math.round(viewerCount)),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+    if (isFirestoreOfflineError(error) || code === 'permission-denied') {
       return;
     }
     handleFirestoreError(error, OperationType.UPDATE, `liveStreams/${clean}`);

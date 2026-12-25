@@ -272,7 +272,7 @@ export function buildVybeUrl(input: {
 
 const APP_BOOTED_KEY = 'vybe_app_booted_v1';
 const SESSION_HINT_KEY = 'vybe_auth_session_hint_v1';
-const CREATOR_SNAPSHOT_KEY = 'vybe_last_creator_route_v1';
+const CREATOR_SNAPSHOT_KEY = 'vybe_last_creator_route_v2';
 const LAST_ROUTE_KEY = 'vybe_last_route_v1';
 const SCROLL_POSITIONS_KEY = 'vybe_scroll_positions_v1';
 const USER_UI_SNAPSHOT_KEY = 'vybe_user_ui_snapshot_v1';

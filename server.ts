@@ -1566,7 +1566,7 @@ export async function startServer(options?: StartServerOptions) {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
-        const decoded = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+        const decoded = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
         uid = decoded.uid;
       } catch {
         res.status(401).json({ error: 'Invalid or expired authentication token.' });
@@ -1893,7 +1893,7 @@ export async function startServer(options?: StartServerOptions) {
     const header = req.headers.authorization;
     if (header && header.startsWith('Bearer ')) {
       try {
-        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
         viewerUid = decoded.uid;
       } catch {
         // Public list fallback
@@ -1961,7 +1961,7 @@ export async function startServer(options?: StartServerOptions) {
     const header = req.headers.authorization;
     if (header && header.startsWith('Bearer ')) {
       try {
-        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
         viewerUid = decoded.uid;
       } catch {
         // Optional viewer auth
@@ -2029,7 +2029,7 @@ export async function startServer(options?: StartServerOptions) {
       const header = req.headers.authorization;
       if (header && header.startsWith('Bearer ')) {
         try {
-          const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+          const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
           listenerKey = `uid:${decoded.uid}`;
         } catch {
           // fallback to ip/session hash
@@ -2140,7 +2140,7 @@ export async function startServer(options?: StartServerOptions) {
     const header = req.headers.authorization;
     if (header && header.startsWith('Bearer ')) {
       try {
-        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
         uid = decoded.uid;
         const wallet = ensureServerWallet(
           decoded.uid,
@@ -2384,7 +2384,7 @@ export async function startServer(options?: StartServerOptions) {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) return undefined;
     try {
-      const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+      const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
       return decoded.uid;
     } catch {
       return undefined;
@@ -2732,7 +2732,7 @@ export async function startServer(options?: StartServerOptions) {
     const header = req.headers.authorization;
     if (header && header.startsWith('Bearer ')) {
       try {
-        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
         viewerUid = decoded.uid;
       } catch {
         // Optional auth for public creator profile reads
@@ -2759,8 +2759,15 @@ export async function startServer(options?: StartServerOptions) {
       }
       const postId = String(req.params.id || '').trim();
       const action = req.body?.action;
-      if (action !== 'like' && action !== 'view' && action !== 'comment' && action !== 'repost') {
-        res.status(400).json({ error: 'Valid action (like, view, comment, repost) required.' });
+      if (
+        action !== 'like' &&
+        action !== 'view' &&
+        action !== 'comment' &&
+        action !== 'repost' &&
+        action !== 'save' &&
+        action !== 'share'
+      ) {
+        res.status(400).json({ error: 'Valid action (like, view, comment, repost, save, share) required.' });
         return;
       }
       const commentText =
@@ -3781,6 +3788,31 @@ export async function startServer(options?: StartServerOptions) {
         typeof rawSafeCoverUrl === 'string' && rawSafeCoverUrl.trim().length > 0
           ? rawSafeCoverUrl.trim()
           : undefined;
+      const rawAllowMessages = req.body?.allowMessagesFrom;
+      const allowMessagesFrom =
+        rawAllowMessages === 'everyone' ||
+        rawAllowMessages === 'followers' ||
+        rawAllowMessages === 'nobody'
+          ? rawAllowMessages
+          : undefined;
+      if (rawAllowMessages !== undefined && !allowMessagesFrom) {
+        res.status(400).json({ error: 'Invalid allowMessagesFrom preference.' });
+        return;
+      }
+      const rawProfileVisibility = req.body?.profileVisibility;
+      const profileVisibility =
+        rawProfileVisibility === 'public' || rawProfileVisibility === 'followers'
+          ? rawProfileVisibility
+          : undefined;
+      if (rawProfileVisibility !== undefined && !profileVisibility) {
+        res.status(400).json({ error: 'Invalid profileVisibility preference.' });
+        return;
+      }
+      const language =
+        typeof req.body?.language === 'string' && req.body.language.trim().length > 0
+          ? req.body.language.trim().slice(0, 40)
+          : undefined;
+
       const acct = upsertServerUserAccount({
         uid,
         handle: finalHandle,
@@ -3795,6 +3827,9 @@ export async function startServer(options?: StartServerOptions) {
         websiteUrl: safeWebsite.value,
         socialLink: safeSocial.value,
         interests: Array.isArray(req.body?.interests) ? req.body.interests : undefined,
+        allowMessagesFrom,
+        profileVisibility,
+        language,
         isOfficialVerifiedEmail: isOfficialAdmin,
       });
       const wallet = ensureServerWallet(uid, acct.handle);
@@ -3811,11 +3846,13 @@ export async function startServer(options?: StartServerOptions) {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const handle = req.authUser?.email
+      const existingAccount = getUserAccountByUid(uid);
+      const fallbackHandle = req.authUser?.email
         ? `@${req.authUser.email.split('@')[0]}`
         : `@user_${uid.slice(0, 6)}`;
-      const wallet = ensureServerWallet(uid, handle);
-      const account = upsertServerUserAccount({
+      const authoritativeHandle = existingAccount?.handle || fallbackHandle;
+      const wallet = ensureServerWallet(uid, authoritativeHandle);
+      const account = existingAccount ?? upsertServerUserAccount({
         uid,
         handle: wallet.handle,
         email: req.authUser?.email || '',
@@ -3827,6 +3864,11 @@ export async function startServer(options?: StartServerOptions) {
         verified: Boolean(account.verified),
         isOfficialAccount: Boolean(account.isOfficialAccount),
         vipDepositLimitUsd: account.vipDepositLimitUsd ?? 500,
+        preferences: {
+          allowMessagesFrom: account.allowMessagesFrom ?? 'everyone',
+          profileVisibility: account.profileVisibility ?? 'public',
+          language: account.language ?? 'English',
+        },
         paymentTransactions: listUserPaymentTransactions(uid),
         walletTransactions: listUserWalletTransactions(uid),
         walletLedger: listUserWalletLedger(uid),
@@ -9446,8 +9488,13 @@ export async function startServer(options?: StartServerOptions) {
         typeof (err as { status?: number })?.status === 'number'
           ? (err as { status: number }).status
           : 500;
+      if (status >= 500) {
+        console.error(`[API Error] ${req.method} ${req.originalUrl}:`, err);
+      }
       const message =
-        err instanceof Error && err.message
+        status >= 500 && process.env.NODE_ENV === 'production'
+          ? 'Unexpected server error. Please try again.'
+          : err instanceof Error && err.message
           ? err.message
           : 'Unexpected API request error.';
       res.status(status).json({ success: false, error: message });
