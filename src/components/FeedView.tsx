@@ -18,6 +18,8 @@ import {
   Share2,
   Sparkles,
   UserPlus,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   recoverPostMediaUrl,
@@ -31,6 +33,7 @@ import {
   registerMediaElement,
   releaseAudioFocus,
   setActiveFeedVideoId,
+  setPersistedVolume,
   stopAllPlayback,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
@@ -66,6 +69,7 @@ interface FeedViewProps {
   feedMode: FeedMode;
   activePostId: string;
   soundEnabled: boolean;
+  videoSoundEnabled: boolean;
   unreadCount?: number;
   pendingFriendRequestsCount?: number;
   followedHandles?: string[];
@@ -102,6 +106,7 @@ interface FeedViewProps {
   onActivePostPausedChange?: (paused: boolean) => void;
   externalPaused?: boolean;
   onToggleSound: () => void;
+  onToggleVideoSound: (enabled: boolean) => void;
   onToggleLike: (postId: string) => void;
   onDoubleTapLike: (postId: string) => void;
   onToggleSave: (postId: string) => void;
@@ -154,6 +159,7 @@ interface ManagedFeedVideoProps {
   isActive: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
+  onToggleVideoSound: (enabled: boolean) => void;
   videoVolume?: number;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
@@ -233,7 +239,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActive,
   isPaused,
   soundEnabled,
-  videoVolume = 1,
+  onToggleVideoSound,
+  videoVolume,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
   getAuthToken,
@@ -273,6 +280,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       ? posterUrl
       : undefined
   );
+  const [playerVolume, setPlayerVolume] = useState(() => {
+    const initialVolume = Number.isFinite(videoVolume) ? videoVolume! : getPersistedVolume();
+    return Math.max(0, Math.min(1, initialVolume));
+  });
   const [retryNonce, setRetryNonce] = useState(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
@@ -475,12 +486,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-    const clampedVol = Math.max(0, Math.min(1, baseVol));
-    const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
-    el.volume = shouldMute ? 0 : clampedVol;
+    const shouldMute = !soundEnabled || !isActive || playerVolume === 0;
+    el.volume = shouldMute ? 0 : playerVolume;
     el.muted = shouldMute;
-  }, [soundEnabled, isActive, videoVolume]);
+  }, [soundEnabled, isActive, playerVolume]);
 
   // Register this <video> element with the centralized playback controller so only one plays at a time
   useEffect(() => {
@@ -514,11 +523,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     if (isActive && !isPaused && resolvedSrc && !videoError) {
       setActiveFeedVideoId(postId);
       claimAudioFocus(focusId, stopThisVideo);
-      const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-      const clampedVol = Math.max(0, Math.min(1, baseVol));
-      const shouldMute = !soundEnabled || clampedVol === 0;
+      const shouldMute = !soundEnabled || playerVolume === 0;
       el.muted = shouldMute;
-      el.volume = shouldMute ? 0 : clampedVol;
+      el.volume = shouldMute ? 0 : playerVolume;
       if (el.readyState >= 2) {
         setHasFirstFrame(true);
         setIsBuffering(false);
@@ -556,7 +563,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       clearWatchdog();
       releaseAudioFocus(focusId);
     };
-  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError, armWatchdog, clearWatchdog]);
+  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, playerVolume, videoError, armWatchdog, clearWatchdog]);
 
   // Pause playback immediately if browser tab or mobile app moves to the background
   useEffect(() => {
@@ -610,7 +617,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           controlsList="nodownload noplaybackrate noremoteplayback"
           draggable={false}
           onDragStart={(e) => e.preventDefault()}
-          muted={!soundEnabled || !isActive || (videoVolume ?? 1) === 0}
+          muted={!soundEnabled || !isActive || playerVolume === 0}
           onLoadStart={() => {
             if (isActive && !isPaused) {
               setIsBuffering(true);
@@ -810,6 +817,57 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           }`}
         />
       )}
+      {isActive && !isPaused && resolvedSrc && !videoError && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className="absolute left-3 top-[max(104px,calc(env(safe-area-inset-top)+104px))] z-20 flex items-center gap-2 rounded-full border border-white/15 bg-black/65 px-2 py-1.5 text-white shadow-lg backdrop-blur-sm"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              const shouldUnmute = !soundEnabled && playerVolume > 0;
+              const el = videoRef.current;
+              if (el) {
+                el.volume = playerVolume;
+                el.muted = !shouldUnmute;
+                if (shouldUnmute) void el.play().catch(() => {});
+              }
+              onToggleVideoSound(shouldUnmute);
+            }}
+            aria-label={soundEnabled && playerVolume > 0 ? 'Mute video' : 'Unmute video'}
+            aria-pressed={soundEnabled && playerVolume > 0}
+            title={soundEnabled && playerVolume > 0 ? 'Mute video' : 'Unmute video'}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full hover:bg-white/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-vybeCyan"
+          >
+            {soundEnabled && playerVolume > 0 ? (
+              <Volume2 className="h-4 w-4" aria-hidden="true" />
+            ) : (
+              <VolumeX className="h-4 w-4" aria-hidden="true" />
+            )}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={playerVolume}
+            onChange={(e) => {
+              const nextVolume = setPersistedVolume(Number(e.target.value));
+              setPlayerVolume(nextVolume);
+              const el = videoRef.current;
+              if (el) {
+                el.volume = nextVolume;
+                el.muted = !soundEnabled || nextVolume === 0;
+              }
+            }}
+            aria-label="Video volume"
+            className="w-20 accent-vybeCyan"
+          />
+        </div>
+      )}
       {isActive && !isPaused && (!hasFirstFrame || isBuffering) && !videoError && (
         <div
           aria-hidden="true"
@@ -858,6 +916,8 @@ interface FeedPostSlideProps {
   distanceFromActive: number;
   isPaused: boolean;
   soundEnabled: boolean;
+  videoSoundEnabled: boolean;
+  onToggleVideoSound: (enabled: boolean) => void;
   bursts: HeartBurst[];
   imageFailed: boolean;
   avatarFailed: boolean;
@@ -901,6 +961,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   distanceFromActive,
   isPaused,
   soundEnabled,
+  videoSoundEnabled,
+  onToggleVideoSound,
   bursts,
   imageFailed,
   avatarFailed,
@@ -958,7 +1020,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               themeAccent={theme.accent}
               isActive={isActive}
               isPaused={isPaused}
-              soundEnabled={soundEnabled}
+              soundEnabled={videoSoundEnabled}
+              onToggleVideoSound={onToggleVideoSound}
               videoVolume={post.videoVolume}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
@@ -1319,6 +1382,7 @@ export function FeedView({
   feedMode,
   activePostId,
   soundEnabled,
+  videoSoundEnabled,
   pendingFriendRequestsCount = 0,
   followedHandles = [],
   liveHostUid,
@@ -1349,6 +1413,7 @@ export function FeedView({
   onActivePostPausedChange,
   externalPaused = false,
   onToggleSound,
+  onToggleVideoSound,
   onToggleLike,
   onDoubleTapLike,
   onToggleSave,
@@ -2119,6 +2184,8 @@ export function FeedView({
                   distanceFromActive={Math.abs(idx - activeIndex)}
                   isPaused={externalPaused || Boolean(pausedPosts[post.id])}
                   soundEnabled={soundEnabled}
+                  videoSoundEnabled={videoSoundEnabled}
+                  onToggleVideoSound={onToggleVideoSound}
                   bursts={bursts[post.id] ?? EMPTY_BURSTS}
                   imageFailed={Boolean(failedImages[post.id])}
                   avatarFailed={Boolean(failedAvatars[post.id])}
