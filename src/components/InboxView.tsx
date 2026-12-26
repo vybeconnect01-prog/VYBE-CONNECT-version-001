@@ -69,6 +69,7 @@ import {
   claimAudioFocus,
   getPersistedVolume,
   releaseAudioFocus,
+  setPersistedVolume,
 } from '../lib/mediaPlaybackManager';
 import {
   computeSharedSafetyNumber,
@@ -251,7 +252,8 @@ function ResolvedMediaContent({
 
   const isAudioAttachment =
     msg.messageType === 'voice' ||
-    (msg.messageType === 'file' && isAudioFileNameOrMime(msg.mimeType, msg.fileName || msg.text));
+    (msg.messageType === 'file' &&
+      isAudioFileNameOrMime(msg.mimeType, msg.fileName || msg.text, msg.mediaUrl));
 
   const isVideoAttachment =
     msg.messageType === 'video' ||
@@ -416,6 +418,7 @@ function VoiceMessagePlayer({
   const [elapsed, setElapsed] = useState(0);
   const [total, setTotal] = useState(durationSec ?? 0);
   const [audioFailed, setAudioFailed] = useState(false);
+  const [volume, setVolume] = useState<number>(() => getPersistedVolume());
 
   const safeUrl = getSafeMediaHref(mediaUrl);
   const focusId = `chat-voice-${messageId}`;
@@ -423,6 +426,14 @@ function VoiceMessagePlayer({
   useEffect(() => {
     setTotal(durationSec ?? 0);
   }, [durationSec]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (el) {
+      el.volume = volume;
+      el.muted = volume === 0;
+    }
+  }, [volume, safeUrl]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -480,8 +491,6 @@ function VoiceMessagePlayer({
     }
   };
 
-  const pct = total > 0 ? Math.min(100, Math.round((elapsed / total) * 100)) : 0;
-
   if (!safeUrl || audioFailed) {
     return (
       <div className="flex items-center gap-2 min-w-[170px]">
@@ -520,17 +529,44 @@ function VoiceMessagePlayer({
         {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
       </button>
       <div className="flex-1 min-w-0 space-y-1">
-        <div className="h-1.5 w-full rounded-full bg-black/30 overflow-hidden">
-          <div
-            className={`h-full rounded-full transition-all ${
-              isMe ? 'bg-white' : 'bg-vybePink'
-            }`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
+        <input
+          type="range"
+          min={0}
+          max={Math.max(1, total)}
+          step={0.1}
+          value={Math.min(elapsed, Math.max(1, total))}
+          onChange={(e) => {
+            const next = Number(e.target.value);
+            if (audioRef.current) audioRef.current.currentTime = next;
+            setElapsed(next);
+          }}
+          aria-label="Seek audio position"
+          className="w-full h-1 accent-vybePink cursor-pointer"
+        />
         <div className="flex items-center justify-between text-[10px] opacity-85 font-mono tabular-nums">
           <span>{playing ? formatDurationClock(elapsed) : fallbackText && fallbackText !== '[voice]' ? fallbackText : 'Voice note'}</span>
           <span>{formatDurationClock(total)}</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Volume2 className="w-3 h-3 shrink-0" />
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={volume}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              setVolume(next);
+              setPersistedVolume(next);
+              if (audioRef.current) {
+                audioRef.current.volume = next;
+                audioRef.current.muted = next === 0;
+              }
+            }}
+            aria-label="Audio volume"
+            className="w-20 h-1 accent-vybePink cursor-pointer"
+          />
         </div>
       </div>
     </div>
