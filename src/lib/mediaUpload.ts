@@ -132,11 +132,26 @@ export function getFileExtension(fileName?: string): string {
   return idx >= 0 ? clean.slice(idx) : '';
 }
 
-export function isAudioFileNameOrMime(mimeType?: string, fileName?: string): boolean {
+export function isAudioFileNameOrMime(
+  mimeType?: string,
+  fileName?: string,
+  mediaUrl?: string
+): boolean {
   const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
   if (cleanMime.startsWith('audio/')) return true;
-  const ext = getFileExtension(fileName);
-  return ALLOWED_AUDIO_EXTS.has(ext) && ext !== '.mp4' && ext !== '.webm';
+  const candidates = [fileName];
+  if (typeof mediaUrl === 'string' && mediaUrl.trim()) {
+    try {
+      const parsed = new URL(mediaUrl, 'https://vybe.local');
+      candidates.push(decodeURIComponent(parsed.pathname));
+    } catch {
+      candidates.push(mediaUrl);
+    }
+  }
+  return candidates.some((candidate) => {
+    const ext = getFileExtension(candidate);
+    return ALLOWED_AUDIO_EXTS.has(ext) && ext !== '.mp4' && ext !== '.webm';
+  });
 }
 
 export function classifyStudioMedia(
