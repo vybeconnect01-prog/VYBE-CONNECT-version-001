@@ -94,9 +94,15 @@ import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
 import {
   claimAudioFocus,
+  getSectionActivePostId,
+  getSectionScrollTop,
+  normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
   releaseAudioFocus,
+  resetSectionPlayback,
+  setSectionActivePostId,
+  setSectionScrollTop,
   stopAllPlayback,
   unregisterMediaElement,
 } from './lib/mediaPlaybackManager';
@@ -608,6 +614,7 @@ export default function App() {
   const [threads, setThreads] = useState<DirectMessageThread[]>(INITIAL_MESSAGES);
 
   const [activePostId, setActivePostId] = useState<string>(INITIAL_POSTS[0]?.id ?? '');
+  const [videoOriginScope, setVideoOriginScope] = useState<'discover' | 'profile' | null>(null);
   const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
   const [discoverQuery, setDiscoverQuery] = useState(initialRoute.query ?? '');
   const [soundEnabled, setSoundEnabled] = useState(false);
@@ -5977,6 +5984,43 @@ export default function App() {
     []
   );
 
+  const activeFeedPlaybackScope =
+    activeSection === 'home'
+      ? videoOriginScope || normalizePlaybackScope(feedMode)
+      : normalizePlaybackScope(activeSection);
+
+  const handleSelectFeedMode = useCallback(
+    (mode: FeedMode) => {
+      stopAllPlayback(mode === 'live' ? 'live-stream' : undefined);
+      setVideoOriginScope(null);
+      if (mode !== feedMode && mode !== 'foryou' && mode !== 'live') {
+        resetSectionPlayback(normalizePlaybackScope(mode));
+      }
+      if (mode === 'foryou') {
+        const retainedFeedPostId = getSectionActivePostId('feed');
+        if (retainedFeedPostId) {
+          setActivePostId(retainedFeedPostId);
+        }
+        feedScrollTopRef.current = getSectionScrollTop('feed');
+      }
+      setFeedMode(mode);
+    },
+    [feedMode]
+  );
+
+  const handleJumpToPostFromScope = useCallback(
+    (postId: string, scope: 'discover' | 'profile') => {
+      stopAllPlayback();
+      resetSectionPlayback(scope);
+      setSectionActivePostId(scope, postId);
+      setVideoOriginScope(scope);
+      setActivePostId(postId);
+      setFeedMode('foryou');
+      setActiveSection('home');
+    },
+    []
+  );
+
   // Stop every feed video/audio immediately when navigating off the Home Feed
   useEffect(() => {
     if (activeSection !== 'home') {
@@ -5995,8 +6039,9 @@ export default function App() {
 
   useEffect(() => {
     const audioEl = phoneAudioRef.current;
-    const postSwitched = lastAudioPostIdRef.current !== activePost?.id;
-    lastAudioPostIdRef.current = activePost?.id ?? null;
+    const scopedAudioPostKey = `${activeFeedPlaybackScope}:${activePost?.id ?? ''}`;
+    const postSwitched = lastAudioPostIdRef.current !== scopedAudioPostKey;
+    lastAudioPostIdRef.current = scopedAudioPostKey;
 
     if (postSwitched && audioEl) {
       pauseAndReleaseMediaElement(audioEl);
@@ -6119,6 +6164,7 @@ export default function App() {
     soundEnabled,
     activeSection,
     feedMode,
+    activeFeedPlaybackScope,
     feedActivePostPaused,
     createModalOpen,
     globalSearchOpen,
@@ -10569,7 +10615,6 @@ export default function App() {
       if (activeSection !== 'creator_profile') {
         creatorReturnSectionRef.current = activeSection;
       }
-      setActivePostId(post.id);
 
       const seedMeta = SEED_CREATOR_DIRECTORY.find(
         (c) =>
@@ -11221,10 +11266,18 @@ export default function App() {
           if (sec === 'inbox') {
             handleOpenChatInbox();
           } else {
+            if (sec === 'home') {
+              setVideoOriginScope(null);
+              const retainedFeedPostId = getSectionActivePostId('feed');
+              if (retainedFeedPostId && feedMode === 'foryou') {
+                setActivePostId(retainedFeedPostId);
+                feedScrollTopRef.current = getSectionScrollTop('feed');
+              }
+            }
             setActiveSection(sec);
           }
         }}
-        onSwitchFeedMode={setFeedMode}
+        onSwitchFeedMode={handleSelectFeedMode}
         onOpenCreate={() => {
           setCreatePrefillTag('');
           setCreateModalOpen(true);
@@ -11375,7 +11428,10 @@ export default function App() {
                 <FeedView
                   posts={visibleFeedPosts}
                   feedMode={feedMode}
-                  activePostId={activePostId}
+                  playbackScope={activeFeedPlaybackScope}
+                  activePostId={
+                    getSectionActivePostId(activeFeedPlaybackScope) || activePostId
+                  }
                   soundEnabled={soundEnabled}
                   unreadCount={unreadNotificationsCount}
                   pendingFriendRequestsCount={pendingFriendRequestsCount}
@@ -11403,8 +11459,11 @@ export default function App() {
                   onTrackWatchSeconds={handleTrackWatchSeconds}
                   onCompleteWatch={handleCompleteWatch}
                   onRegisterView={handleRegisterView}
-                  onSwitchFeedMode={setFeedMode}
-                  onActivePostChange={setActivePostId}
+                  onSwitchFeedMode={handleSelectFeedMode}
+                  onActivePostChange={(nextId) => {
+                    setSectionActivePostId(activeFeedPlaybackScope, nextId);
+                    setActivePostId(nextId);
+                  }}
                   onActivePostPausedChange={setFeedActivePostPaused}
                   externalPaused={activeSection !== 'home' || createModalOpen || globalSearchOpen || topUpOpen || mobileHubOpen}
                   onToggleSound={() => setSoundEnabled((s) => !s)}
@@ -11498,11 +11557,18 @@ export default function App() {
                     }
                     void handleRefreshFeed();
                   }}
-                  savedScrollTop={feedScrollTopRef.current}
+                  savedScrollTop={
+                    activeFeedPlaybackScope === 'feed'
+                      ? getSectionScrollTop('feed') || feedScrollTopRef.current
+                      : getSectionScrollTop(activeFeedPlaybackScope)
+                  }
                   onScrollPositionChange={(scrollTop) => {
-                    feedScrollTopRef.current = scrollTop;
-                    const feedKey = buildVybeUrl({ section: 'home', feedMode });
-                    saveScrollPosition(feedKey, scrollTop);
+                    setSectionScrollTop(activeFeedPlaybackScope, scrollTop);
+                    if (activeFeedPlaybackScope === 'feed') {
+                      feedScrollTopRef.current = scrollTop;
+                      const feedKey = buildVybeUrl({ section: 'home', feedMode });
+                      saveScrollPosition(feedKey, scrollTop);
+                    }
                   }}
                 />
               </div>
@@ -11550,11 +11616,7 @@ export default function App() {
               onOpenSection={setActiveSection}
               onMatchConnect={handleMatchConnect}
               onOpenNotifications={handleOpenSystemNotifications}
-              onJumpToPost={(postId) => {
-                setActivePostId(postId);
-                setActiveSection('home');
-                setFeedMode('foryou');
-              }}
+              onJumpToPost={(postId) => handleJumpToPostFromScope(postId, 'discover')}
               onToggleFollowPost={handleToggleFollow}
               onToggleFollowByHandle={handleToggleFollowByHandle}
               onToggleJoinCommunity={handleToggleCommunityJoin}
@@ -11612,11 +11674,7 @@ export default function App() {
               getAuthToken={getAuthToken}
               onSearchChange={setDiscoverQuery}
               onBackToFeed={() => setActiveSection('home')}
-              onJumpToPost={(postId) => {
-                setActivePostId(postId);
-                setActiveSection('home');
-                setFeedMode('foryou');
-              }}
+              onJumpToPost={(postId) => handleJumpToPostFromScope(postId, 'discover')}
               onOpenCreatorProfileByHandle={openCreatorProfileByHandle}
               onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
               onNotInterestedTrack={(trackId, _uploaderHandle, genre) => {
@@ -11826,11 +11884,7 @@ export default function App() {
                 setSearchInitialFilter('all');
                 setGlobalSearchOpen((s) => !s);
               }}
-              onJumpToPost={(postId) => {
-                setActivePostId(postId);
-                setActiveSection('home');
-                setFeedMode('foryou');
-              }}
+              onJumpToPost={(postId) => handleJumpToPostFromScope(postId, 'profile')}
               onDeletePost={(postId) => void handleDeletePost(postId)}
               onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
               onUploadCover={(file) => void handleUploadProfileCover(file)}
@@ -11885,10 +11939,8 @@ export default function App() {
                 handleCloseCreatorProfile();
               }}
               onJumpToPost={(postId) => {
-                setActivePostId(postId);
                 setViewedCreator(null);
-                setActiveSection('home');
-                setFeedMode('foryou');
+                handleJumpToPostFromScope(postId, 'profile');
               }}
             />
           )}
@@ -11988,11 +12040,7 @@ export default function App() {
                 setCreatePrefillTag('');
                 setCreateModalOpen(true);
               }}
-              onJumpToPost={(postId) => {
-                setActivePostId(postId);
-                setActiveSection('home');
-                setFeedMode('foryou');
-              }}
+              onJumpToPost={(postId) => handleJumpToPostFromScope(postId, 'profile')}
             />
           )}
 
@@ -12920,9 +12968,7 @@ export default function App() {
         onClose={() => setWatchHistoryModalOpen(false)}
         onJumpToPost={(postId) => {
           setWatchHistoryModalOpen(false);
-          setActivePostId(postId);
-          setActiveSection('home');
-          setFeedMode('foryou');
+          handleJumpToPostFromScope(postId, 'profile');
         }}
         onOpenCreatorByHandle={(handle) => {
           setWatchHistoryModalOpen(false);

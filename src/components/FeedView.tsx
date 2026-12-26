@@ -25,12 +25,20 @@ import {
   resolveFirebaseStorageDownloadUrl,
 } from '../lib/mediaUpload';
 import {
+  buildScopedMediaId,
   claimAudioFocus,
   getPersistedVolume,
+  getSectionPausedState,
+  getSectionPlaybackTimestamp,
+  normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
   releaseAudioFocus,
+  resetSectionPlayback,
   setActiveFeedVideoId,
+  setSectionPausedState,
+  setSectionPlaybackTimestamp,
+  setSectionScrollTop,
   stopAllPlayback,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
@@ -64,6 +72,7 @@ const EMPTY_BURSTS: HeartBurst[] = [];
 interface FeedViewProps {
   posts: VybePost[];
   feedMode: FeedMode;
+  playbackScope?: string;
   activePostId: string;
   soundEnabled: boolean;
   unreadCount?: number;
@@ -145,6 +154,7 @@ interface FeedViewProps {
 
 interface ManagedFeedVideoProps {
   postId: string;
+  playbackScope: string;
   src: string;
   posterUrl?: string;
   mediaId?: string;
@@ -224,6 +234,7 @@ async function diagnoseVideoLoadError(
 
 const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   postId,
+  playbackScope,
   src,
   posterUrl,
   mediaId,
@@ -285,12 +296,48 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     }
     return null;
   });
+  const scopedMediaId = buildScopedMediaId(playbackScope, postId);
+  const initialSeekPendingRef = useRef<number>(
+    (() => {
+      const saved = getSectionPlaybackTimestamp(playbackScope, postId);
+      return saved > 0.25 ? saved : 0;
+    })()
+  );
+  const hasAppliedInitialSeekRef = useRef<boolean>(false);
+
   const watchRef = useRef<{ lastTime: number; pendingSec: number; totalSec: number; completed: boolean }>({
     lastTime: 0,
     pendingSec: 0,
     totalSec: 0,
     completed: false,
   });
+
+  const applyInitialPlaybackTimestamp = useCallback(
+    (el: HTMLVideoElement | null) => {
+      if (!el || hasAppliedInitialSeekRef.current) return;
+      if (el.readyState < 1) return;
+      const pending = initialSeekPendingRef.current;
+      hasAppliedInitialSeekRef.current = true;
+      initialSeekPendingRef.current = 0;
+      try {
+        if (pending > 0.25) {
+          const maxSeek =
+            Number.isFinite(el.duration) && el.duration > 0.5
+              ? Math.max(0, el.duration - 0.15)
+              : pending;
+          const target = Math.min(pending, maxSeek);
+          el.currentTime = target;
+          watchRef.current.lastTime = target;
+        } else {
+          el.currentTime = 0;
+          watchRef.current.lastTime = 0;
+        }
+      } catch {
+        // Ignore seek failures before stream metadata supports seeking
+      }
+    },
+    []
+  );
 
   const clearWatchdog = useCallback(() => {
     if (watchdogTimerRef.current !== null) {
@@ -333,16 +380,19 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     el.setAttribute('disableremoteplayback', 'true');
   }, [resolvedSrc]);
 
-  // Reset recovery state whenever the source post changes
+  // Reset recovery & initial seek state whenever the source post or playback scope changes
   useEffect(() => {
     recoveryAttemptedRef.current = false;
     autoRetryDoneRef.current = false;
+    const saved = getSectionPlaybackTimestamp(playbackScope, postId);
+    initialSeekPendingRef.current = saved > 0.25 ? saved : 0;
+    hasAppliedInitialSeekRef.current = false;
     clearWatchdog();
     if (autoRetryTimerRef.current !== null) {
       window.clearTimeout(autoRetryTimerRef.current);
       autoRetryTimerRef.current = null;
     }
-  }, [postId, src, clearWatchdog]);
+  }, [postId, playbackScope, src, clearWatchdog]);
 
   // Clear pending retry and watchdog timers on unmount
   useEffect(() => {
@@ -482,43 +532,71 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     el.muted = shouldMute;
   }, [soundEnabled, isActive, videoVolume]);
 
-  // Register this <video> element with the centralized playback controller so only one plays at a time
+  // Register this <video> element with the centralized playback controller using a section-scoped ID
   useEffect(() => {
     const el = videoRef.current;
-    const focusId = `feed-video-${postId}`;
+    const focusId = scopedMediaId;
     const stopThisVideo = () => {
       clearWatchdog();
       setIsBuffering(false);
       if (el) {
+        if (
+          hasAppliedInitialSeekRef.current &&
+          el.readyState >= 1 &&
+          Number.isFinite(el.currentTime) &&
+          el.currentTime > 0
+        ) {
+          setSectionPlaybackTimestamp(playbackScope, postId, el.currentTime);
+        }
         pauseAndReleaseMediaElement(el);
       }
     };
     registerMediaElement(focusId, el, stopThisVideo, 'feed_video');
     return () => {
       clearWatchdog();
+      if (
+        el &&
+        hasAppliedInitialSeekRef.current &&
+        el.readyState >= 1 &&
+        Number.isFinite(el.currentTime) &&
+        el.currentTime > 0
+      ) {
+        setSectionPlaybackTimestamp(playbackScope, postId, el.currentTime);
+      }
       unregisterMediaElement(focusId);
       pauseAndReleaseMediaElement(el, { releaseSource: true });
     };
-  }, [postId, resolvedSrc, clearWatchdog]);
+  }, [postId, playbackScope, scopedMediaId, resolvedSrc, clearWatchdog]);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    const focusId = `feed-video-${postId}`;
+    const focusId = scopedMediaId;
     const stopThisVideo = () => {
       clearWatchdog();
       setIsBuffering(false);
+      if (
+        hasAppliedInitialSeekRef.current &&
+        el.readyState >= 1 &&
+        Number.isFinite(el.currentTime) &&
+        el.currentTime > 0
+      ) {
+        setSectionPlaybackTimestamp(playbackScope, postId, el.currentTime);
+      }
       pauseAndReleaseMediaElement(el);
     };
 
     if (isActive && !isPaused && resolvedSrc && !videoError) {
-      setActiveFeedVideoId(postId);
+      setActiveFeedVideoId(postId, playbackScope);
       claimAudioFocus(focusId, stopThisVideo);
       const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
       const clampedVol = Math.max(0, Math.min(1, baseVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
       el.muted = shouldMute;
       el.volume = shouldMute ? 0 : clampedVol;
+      if (el.readyState >= 1) {
+        applyInitialPlaybackTimestamp(el);
+      }
       if (el.readyState >= 2) {
         setHasFirstFrame(true);
         setIsBuffering(false);
@@ -550,13 +628,21 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       clearWatchdog();
       releaseAudioFocus(focusId);
       setIsBuffering(false);
+      if (
+        hasAppliedInitialSeekRef.current &&
+        el.readyState >= 1 &&
+        Number.isFinite(el.currentTime) &&
+        el.currentTime > 0
+      ) {
+        setSectionPlaybackTimestamp(playbackScope, postId, el.currentTime);
+      }
       pauseAndReleaseMediaElement(el);
     }
     return () => {
       clearWatchdog();
       releaseAudioFocus(focusId);
     };
-  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError, armWatchdog, clearWatchdog]);
+  }, [postId, playbackScope, scopedMediaId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError, armWatchdog, clearWatchdog, applyInitialPlaybackTimestamp]);
 
   // Pause playback immediately if browser tab or mobile app moves to the background
   useEffect(() => {
@@ -600,6 +686,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         <video
           ref={videoRef}
           data-feed-video="true"
+          data-playback-scope={playbackScope}
+          data-post-id={postId}
           src={resolvedSrc}
           poster={resolvedPoster}
           preload={dataSaverEnabled ? (isActive ? 'metadata' : 'none') : isActive ? 'auto' : 'metadata'}
@@ -622,6 +710,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           }}
           onLoadedMetadata={(e) => {
             const el = e.currentTarget;
+            applyInitialPlaybackTimestamp(el);
             if (Number.isFinite(el.duration) && el.duration > 0) {
               clearWatchdog();
             }
@@ -632,12 +721,14 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             }
           }}
           onLoadedData={() => {
+            applyInitialPlaybackTimestamp(videoRef.current);
             clearWatchdog();
             setHasFirstFrame(true);
             setIsBuffering(false);
             setVideoError(null);
           }}
           onCanPlay={() => {
+            applyInitialPlaybackTimestamp(videoRef.current);
             clearWatchdog();
             setIsBuffering(false);
           }}
@@ -678,6 +769,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             if (isPaused || !isActive) return;
             const cur = e.currentTarget.currentTime;
             const dur = e.currentTarget.duration;
+            if (hasAppliedInitialSeekRef.current && cur > 0) {
+              setSectionPlaybackTimestamp(playbackScope, postId, cur);
+            }
             if (!hasFirstFrame && cur > 0) setHasFirstFrame(true);
             const rec = watchRef.current;
             const delta = cur - rec.lastTime;
@@ -854,6 +948,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
 
 interface FeedPostSlideProps {
   post: VybePost;
+  playbackScope: string;
   idx: number;
   distanceFromActive: number;
   isPaused: boolean;
@@ -897,6 +992,7 @@ interface FeedPostSlideProps {
 
 const FeedPostSlide = React.memo(function FeedPostSlide({
   post,
+  playbackScope,
   idx,
   distanceFromActive,
   isPaused,
@@ -950,6 +1046,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           inMediaWindow && (post.mediaUrl || post.storagePath) ? (
             <ManagedFeedVideo
               postId={post.id}
+              playbackScope={playbackScope}
               src={post.mediaUrl || ''}
               posterUrl={post.posterUrl}
               mediaId={post.mediaId}
@@ -1317,6 +1414,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
 export function FeedView({
   posts,
   feedMode,
+  playbackScope,
   activePostId,
   soundEnabled,
   pendingFriendRequestsCount = 0,
@@ -1395,12 +1493,24 @@ export function FeedView({
   const pullStartYRef = useRef<number | null>(null);
   const pullActiveRef = useRef(false);
 
+  const resolvedScope = normalizePlaybackScope(playbackScope || feedMode);
+  const prevScopeRef = useRef<string>(resolvedScope);
+
   const [bursts, setBursts] = useState<Record<string, HeartBurst[]>>({});
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const [unavailableVideos, setUnavailableVideos] = useState<Record<string, boolean>>({});
   const [pullDistance, setPullDistance] = useState(0);
+
+  const isPostPausedInScope = useCallback(
+    (postId: string) => {
+      const scopedKey = `${resolvedScope}:${postId}`;
+      if (pausedPosts[scopedKey] !== undefined) return Boolean(pausedPosts[scopedKey]);
+      return getSectionPausedState(resolvedScope, postId);
+    },
+    [pausedPosts, resolvedScope]
+  );
 
   const PULL_TRIGGER_PX = 68;
   const PULL_MAX_PX = 96;
@@ -1480,9 +1590,9 @@ export function FeedView({
     if (feedMode === 'live' || externalPaused) {
       onActivePostPausedChange?.(true);
     } else {
-      onActivePostPausedChange?.(Boolean(pausedPosts[activePostId]));
+      onActivePostPausedChange?.(isPostPausedInScope(activePostId));
     }
-  }, [feedMode, externalPaused, activePostId, pausedPosts, onActivePostPausedChange]);
+  }, [feedMode, externalPaused, activePostId, isPostPausedInScope, onActivePostPausedChange]);
 
   useEffect(() => {
     if (feedMode === 'live' || !activePostId || !onRegisterView) return;
@@ -1564,25 +1674,34 @@ export function FeedView({
     return idx === -1 ? 0 : idx;
   }, [visiblePosts, activePostId]);
 
-  // Restore exact scroll offset once when remounting FeedView
+  // Restore exact scroll offset once when mounting or returning to a playback scope
   useEffect(() => {
+    if (prevScopeRef.current !== resolvedScope) {
+      prevScopeRef.current = resolvedScope;
+      restoredScrollRef.current = false;
+      lastObservedPostIdRef.current = null;
+      setActiveFeedVideoId(null);
+      stopAllPlayback(feedMode === 'live' ? 'live-stream' : undefined);
+    }
     if (restoredScrollRef.current || feedMode === 'live') return;
     const container = containerRef.current;
     if (!container) return;
     if (savedScrollTop > 0) {
       container.scrollTo({ top: savedScrollTop, behavior: 'auto' });
       lastObservedPostIdRef.current = activePostId;
+    } else {
+      container.scrollTo({ top: 0, behavior: 'auto' });
     }
     restoredScrollRef.current = true;
-  }, [feedMode, savedScrollTop, activePostId]);
+  }, [resolvedScope, feedMode, savedScrollTop, activePostId]);
 
-  // Reset scroll cleanly ONLY when switching feed modes or when active post leaves view
+  // Reset scroll cleanly ONLY when switching feed modes (outside retained Feed position) or when active post leaves view
   useEffect(() => {
     const modeChanged = prevFeedModeRef.current !== feedMode;
     prevFeedModeRef.current = feedMode;
     if (feedMode === 'live' || visiblePosts.length === 0) return;
     const stillVisible = visiblePosts.some((p) => p.id === activePostId);
-    if (modeChanged || !stillVisible) {
+    if ((modeChanged && feedMode !== 'foryou') || !stillVisible) {
       const firstId = visiblePosts[0].id;
       lastObservedPostIdRef.current = firstId;
       if (activePostId !== firstId) {
@@ -1704,8 +1823,13 @@ export function FeedView({
         if (bestId && bestRatio >= 0.55) {
           if (bestId !== lastObservedPostIdRef.current) {
             lastObservedPostIdRef.current = bestId;
-            setPausedPosts({});
-            setActiveFeedVideoId(bestId);
+            setSectionPausedState(resolvedScope, bestId, false);
+            setPausedPosts((prev) => {
+              const key = `${resolvedScope}:${bestId}`;
+              if (!prev[key]) return prev;
+              return { ...prev, [key]: false };
+            });
+            setActiveFeedVideoId(bestId, resolvedScope);
             onActivePostChange(bestId);
           }
         } else if (lastObservedPostIdRef.current && (ratios.get(lastObservedPostIdRef.current) ?? 0) < 0.35) {
@@ -1721,7 +1845,7 @@ export function FeedView({
       ratios.clear();
       observer.disconnect();
     };
-  }, [feedMode, visiblePostIdsKey, onActivePostChange]);
+  }, [feedMode, resolvedScope, visiblePostIdsKey, onActivePostChange]);
 
   const scrollByStep = useCallback(
     (direction: -1 | 1) => {
@@ -1800,11 +1924,20 @@ export function FeedView({
         return;
       }
       tapTimerRef.current = window.setTimeout(() => {
-        setPausedPosts((prev) => ({ ...prev, [postId]: !prev[postId] }));
+        const scopedKey = `${resolvedScope}:${postId}`;
+        setPausedPosts((prev) => {
+          const current =
+            prev[scopedKey] !== undefined
+              ? Boolean(prev[scopedKey])
+              : getSectionPausedState(resolvedScope, postId);
+          const next = !current;
+          setSectionPausedState(resolvedScope, postId, next);
+          return { ...prev, [scopedKey]: next };
+        });
         tapTimerRef.current = null;
       }, 220);
     },
-    []
+    [resolvedScope]
   );
 
   const handleMediaError = useCallback((postId: string) => {
@@ -1835,10 +1968,27 @@ export function FeedView({
 
   const handleSwitchFeedMode = useCallback(
     (mode: FeedMode) => {
-      setPausedPosts({});
+      if (containerRef.current && feedMode !== 'live') {
+        setSectionScrollTop(resolvedScope, containerRef.current.scrollTop);
+      }
+      setActiveFeedVideoId(null);
+      stopAllPlayback(mode === 'live' ? 'live-stream' : undefined);
+      // When entering a different non-Feed section (Trending / Following), start fresh at 0:00
+      if (mode !== feedMode && mode !== 'foryou' && mode !== 'live') {
+        const targetScope = normalizePlaybackScope(mode);
+        resetSectionPlayback(targetScope);
+        setPausedPosts((prev) => {
+          const next: Record<string, boolean> = {};
+          const prefix = `${targetScope}:`;
+          for (const [k, v] of Object.entries(prev)) {
+            if (!k.startsWith(prefix)) next[k] = v;
+          }
+          return next;
+        });
+      }
       onSwitchFeedMode(mode);
     },
-    [onSwitchFeedMode]
+    [feedMode, resolvedScope, onSwitchFeedMode]
   );
 
   const tabs: { id: FeedMode; label: string }[] = [
@@ -2071,9 +2221,13 @@ export function FeedView({
           />
         ) : (
           <div
+            key={resolvedScope}
             ref={containerRef}
+            data-playback-scope={resolvedScope}
             onScroll={(e) => {
-              onScrollPositionChange?.(e.currentTarget.scrollTop);
+              const scrollTop = e.currentTarget.scrollTop;
+              setSectionScrollTop(resolvedScope, scrollTop);
+              onScrollPositionChange?.(scrollTop);
             }}
             onTouchStart={handleFeedTouchStart}
             onTouchMove={handleFeedTouchMove}
@@ -2113,11 +2267,12 @@ export function FeedView({
             ) : (
               visiblePosts.map((post, idx) => (
                 <FeedPostSlide
-                  key={post.id}
+                  key={`${resolvedScope}:${post.id}`}
                   post={post}
+                  playbackScope={resolvedScope}
                   idx={idx}
                   distanceFromActive={Math.abs(idx - activeIndex)}
-                  isPaused={externalPaused || Boolean(pausedPosts[post.id])}
+                  isPaused={externalPaused || isPostPausedInScope(post.id)}
                   soundEnabled={soundEnabled}
                   bursts={bursts[post.id] ?? EMPTY_BURSTS}
                   imageFailed={Boolean(failedImages[post.id])}

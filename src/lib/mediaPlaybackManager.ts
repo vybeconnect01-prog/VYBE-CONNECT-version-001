@@ -13,10 +13,125 @@ interface RegisteredMediaEntry {
   kind: 'feed_video' | 'feed_audio' | 'other';
 }
 
+export type PlaybackScope =
+  | 'feed'
+  | 'following'
+  | 'trending'
+  | 'discover'
+  | 'profile'
+  | 'creator_profile'
+  | 'sounds'
+  | 'other';
+
+interface SectionPlaybackState {
+  activePostId: string | null;
+  positions: Map<string, number>;
+  scrollTop: number;
+  pausedPostIds: Set<string>;
+}
+
 const VOLUME_STORAGE_KEY = 'vybe_media_volume';
 let activeEntry: FocusEntry | null = null;
 let activeFeedVideoId: string | null = null;
 const registeredMedia = new Map<string, RegisteredMediaEntry>();
+const sectionStates = new Map<string, SectionPlaybackState>();
+
+export function normalizePlaybackScope(scope?: string | null): string {
+  const clean = String(scope || '').trim().toLowerCase();
+  if (!clean || clean === 'home' || clean === 'foryou' || clean === 'feed') return 'feed';
+  if (clean === 'recommendations' || clean === 'sounds' || clean === 'discover') return 'discover';
+  if (clean === 'creator_profile' || clean === 'profile') return 'profile';
+  return clean;
+}
+
+export function buildScopedMediaId(scope: string, postId: string): string {
+  return `feed-video-${normalizePlaybackScope(scope)}:${postId}`;
+}
+
+function getOrCreateSectionState(scope: string): SectionPlaybackState {
+  const key = normalizePlaybackScope(scope);
+  let state = sectionStates.get(key);
+  if (!state) {
+    state = {
+      activePostId: null,
+      positions: new Map<string, number>(),
+      scrollTop: 0,
+      pausedPostIds: new Set<string>(),
+    };
+    sectionStates.set(key, state);
+  }
+  return state;
+}
+
+export function getSectionPlaybackTimestamp(scope: string, postId: string): number {
+  if (!postId) return 0;
+  const state = sectionStates.get(normalizePlaybackScope(scope));
+  if (!state) return 0;
+  const val = state.positions.get(postId);
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function setSectionPlaybackTimestamp(scope: string, postId: string, timeSec: number): void {
+  if (!postId) return;
+  const state = getOrCreateSectionState(scope);
+  if (!Number.isFinite(timeSec) || timeSec <= 0) {
+    state.positions.delete(postId);
+    return;
+  }
+  state.positions.set(postId, timeSec);
+}
+
+export function resetSectionPlaybackTimestamp(scope: string, postId: string): void {
+  if (!postId) return;
+  const state = sectionStates.get(normalizePlaybackScope(scope));
+  state?.positions.delete(postId);
+}
+
+export function clearSectionPlaybackTimestamps(scope: string): void {
+  const state = sectionStates.get(normalizePlaybackScope(scope));
+  state?.positions.clear();
+}
+
+export function getSectionActivePostId(scope: string): string | null {
+  return sectionStates.get(normalizePlaybackScope(scope))?.activePostId ?? null;
+}
+
+export function setSectionActivePostId(scope: string, postId: string | null): void {
+  getOrCreateSectionState(scope).activePostId = postId;
+}
+
+export function getSectionScrollTop(scope: string): number {
+  return sectionStates.get(normalizePlaybackScope(scope))?.scrollTop ?? 0;
+}
+
+export function setSectionScrollTop(scope: string, scrollTop: number): void {
+  getOrCreateSectionState(scope).scrollTop =
+    Number.isFinite(scrollTop) && scrollTop > 0 ? scrollTop : 0;
+}
+
+export function getSectionPausedState(scope: string, postId: string): boolean {
+  if (!postId) return false;
+  return sectionStates.get(normalizePlaybackScope(scope))?.pausedPostIds.has(postId) ?? false;
+}
+
+export function setSectionPausedState(scope: string, postId: string, paused: boolean): void {
+  if (!postId) return;
+  const state = getOrCreateSectionState(scope);
+  if (paused) {
+    state.pausedPostIds.add(postId);
+  } else {
+    state.pausedPostIds.delete(postId);
+  }
+}
+
+export function clearSectionPausedStates(scope: string): void {
+  sectionStates.get(normalizePlaybackScope(scope))?.pausedPostIds.clear();
+}
+
+export function resetSectionPlayback(scope: string): void {
+  const key = normalizePlaybackScope(scope);
+  sectionStates.delete(key);
+}
 
 let currentVolume = (() => {
   if (typeof window === 'undefined') return 0.9;
@@ -148,8 +263,12 @@ export function unregisterMediaElement(id: string): void {
   releaseAudioFocus(id);
 }
 
-export function setActiveFeedVideoId(postId: string | null): void {
-  activeFeedVideoId = postId ? `feed-video-${postId}` : null;
+export function setActiveFeedVideoId(postId: string | null, scope?: string): void {
+  activeFeedVideoId = postId
+    ? scope
+      ? buildScopedMediaId(scope, postId)
+      : `feed-video-${postId}`
+    : null;
   // Pause every other registered feed video immediately
   registeredMedia.forEach((entry, entryId) => {
     if (entry.kind === 'feed_video' && entryId !== activeFeedVideoId) {
@@ -262,6 +381,7 @@ export function resetPlaybackControllerForTests(): void {
   activeEntry = null;
   activeFeedVideoId = null;
   registeredMedia.clear();
+  sectionStates.clear();
 }
 
 export function getPersistedVolume(): number {
