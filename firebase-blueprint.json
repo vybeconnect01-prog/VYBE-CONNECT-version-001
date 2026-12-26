@@ -37,6 +37,8 @@
         "country": { "type": "string", "maxLength": 80 },
         "allowMessagesFrom": { "type": "string", "enum": ["everyone", "followers", "nobody"] },
         "profileVisibility": { "type": "string", "enum": ["public", "followers"] },
+        "profileViewsVisibility": { "type": "string", "enum": ["everyone", "followers", "nobody"] },
+        "profileViewNotifications": { "type": "boolean" },
         "acceptedTermsVersion": { "type": "string", "maxLength": 20 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -400,6 +402,47 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["communityId", "uid", "createdAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Private owner-only notification record synced from trusted backend events.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["dm", "social", "profile_view", "gift", "creator", "wallet", "account", "system", "security"] },
+        "category": { "type": "string", "maxLength": 40 },
+        "eventKey": { "type": "string", "maxLength": 180 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderHandle": { "type": "string", "maxLength": 60 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderAvatarUrl": { "type": "string", "maxLength": 1000 },
+        "threadId": { "type": "string", "maxLength": 128 },
+        "sourceMessageId": { "type": "string", "maxLength": 128 },
+        "entityType": { "type": "string", "maxLength": 40 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "deepLink": { "type": "string", "maxLength": 240 },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 280 },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "kind", "title", "body", "read", "createdAt"]
+    },
+    "ProfileViewRecord": {
+      "title": "ProfileViewRecord",
+      "description": "Privacy-enforced profile view record accessible only to the profile owner.",
+      "type": "object",
+      "properties": {
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "viewerHandle": { "type": "string", "maxLength": 60 },
+        "viewerName": { "type": "string", "maxLength": 80 },
+        "viewerAvatarUrl": { "type": "string", "maxLength": 1000 },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetHandle": { "type": "string", "maxLength": 60 },
+        "viewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["viewerUid", "viewerHandle", "targetUid", "viewedAt"]
     }
   },
   "firestore": {
@@ -494,6 +537,14 @@
     "/communities/{communityId}/members/{userId}": {
       "schema": { "$ref": "#/entities/CommunityMember" },
       "description": "Deduplicated community membership records."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/UserNotification" },
+      "description": "Private owner-only user notification center records."
+    },
+    "/users/{userId}/profileViews/{viewId}": {
+      "schema": { "$ref": "#/entities/ProfileViewRecord" },
+      "description": "Privacy-enforced profile view history records owned by the visited user."
     }
   }
 }

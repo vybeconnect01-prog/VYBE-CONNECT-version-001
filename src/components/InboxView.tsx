@@ -40,7 +40,11 @@ import {
   Zap,
   Coins,
   Crown,
+  Eye,
+  Footprints,
+  ShieldCheck,
   Sparkles,
+  Wallet,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
@@ -553,6 +557,10 @@ interface InboxViewProps {
   onOpenPremium?: () => void;
   onNavigateSection?: (section: AppSection) => void;
   onMarkAllRead: () => void;
+  onMarkNotificationRead?: (notification: InboxNotification) => void;
+  onDeleteNotification?: (notification: InboxNotification) => void;
+  onClearReadNotifications?: () => void;
+  onOpenNotificationTarget?: (notification: InboxNotification) => void;
   onSendDirectMessage: (
     threadId: string,
     text: string,
@@ -569,7 +577,7 @@ interface InboxViewProps {
   onRetryDecryptThread?: (threadId: string) => void | Promise<void>;
   onRetryFailedMessage?: (threadId: string, clientRequestId: string) => void | Promise<void>;
   onDiscardFailedMessage?: (threadId: string, clientRequestId: string) => void;
-  requestedDrawerMode?: { mode: 'none' | 'activity' | 'system'; seq: number };
+  requestedDrawerMode?: { mode: 'none' | 'activity' | 'system' | 'profile_views' | 'all'; seq: number };
   requestedThreadTarget?: { threadId: string; seq: number } | null;
   onSendGiftToUser?: (target: { uid?: string; handle: string; name?: string }) => void;
   onOpenCreatorProfile?: (target: {
@@ -603,6 +611,10 @@ export function InboxView({
   onOpenPremium,
   onNavigateSection,
   onMarkAllRead,
+  onMarkNotificationRead,
+  onDeleteNotification,
+  onClearReadNotifications,
+  onOpenNotificationTarget,
   onSendDirectMessage,
   onMarkThreadRead,
   onActiveThreadChange,
@@ -636,9 +648,10 @@ export function InboxView({
     useState<DirectMessageThread | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
-  const [drawerMode, setDrawerMode] = useState<'none' | 'activity' | 'system'>(() =>
+  const [drawerMode, setDrawerMode] = useState<'none' | 'activity' | 'system' | 'profile_views' | 'all'>(() =>
     requestedThreadTarget?.threadId ? 'none' : requestedDrawerMode?.mode ?? 'none'
   );
+  const [notifFilterTab, setNotifFilterTab] = useState<'all' | 'unread' | 'read' | 'profile_views'>('all');
 
   useEffect(() => {
     if (!requestedDrawerMode || requestedDrawerMode.seq === 0) return;
@@ -1167,16 +1180,30 @@ export function InboxView({
   }, [activeThread?.id, activeThread?.peerUid, activeThread?.isGroup]);
 
   const socialActivity = notifications.filter(
-    (n) => n.category === 'social' || (giftsVisible && n.category === 'gift')
+    (n) =>
+      n.category === 'social' ||
+      n.category === 'creator' ||
+      n.category === 'profile_view' ||
+      (giftsVisible && n.category === 'gift')
   );
+  const profileViewNotifs = notifications.filter((n) => n.category === 'profile_view');
   const systemNotifs = notifications.filter(
-    (n) => n.category === 'system' || n.category === 'security'
+    (n) =>
+      n.category === 'system' ||
+      n.category === 'security' ||
+      n.category === 'wallet' ||
+      n.category === 'account'
   );
 
   const latestActivity = socialActivity[0];
   const hasUnreadActivity = socialActivity.some((n) => n.unread);
+  const unreadActivityCount = socialActivity.filter((n) => n.unread).length;
+  const latestProfileView = profileViewNotifs[0];
+  const hasUnreadProfileViews = profileViewNotifs.some((n) => n.unread);
+  const unreadProfileViewsCount = profileViewNotifs.filter((n) => n.unread).length;
   const latestSystem = systemNotifs[0];
   const hasUnreadSystem = systemNotifs.some((n) => n.unread);
+  const unreadSystemCount = systemNotifs.filter((n) => n.unread).length;
 
   const q = searchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
@@ -2959,36 +2986,139 @@ export function InboxView({
     );
   }
 
-  /* 2. ACTIVITY OR SYSTEM NOTIFICATIONS SUB-VIEW */
+  /* 2. UNIFIED NOTIFICATION CENTER SUB-VIEW */
   if (drawerMode !== 'none') {
-    const items = drawerMode === 'activity' ? socialActivity : systemNotifs;
+    const baseItems =
+      drawerMode === 'activity'
+        ? socialActivity
+        : drawerMode === 'system'
+        ? systemNotifs
+        : drawerMode === 'profile_views'
+        ? profileViewNotifs
+        : notifications;
+    const items =
+      notifFilterTab === 'unread'
+        ? baseItems.filter((n) => n.unread)
+        : notifFilterTab === 'read'
+        ? baseItems.filter((n) => !n.unread)
+        : notifFilterTab === 'profile_views'
+        ? notifications.filter((n) => n.category === 'profile_view')
+        : baseItems;
+    const hasReadInList = items.some((n) => !n.unread);
+    const hasUnreadInList = items.some((n) => n.unread);
+
+    const renderCategoryIcon = (n: InboxNotification) => {
+      if (n.category === 'profile_view') return <Eye className="w-3.5 h-3.5 text-vybeCyan" />;
+      if (n.category === 'gift') return <Gift className="w-3.5 h-3.5 text-pink-400" />;
+      if (n.category === 'creator') return <Coins className="w-3.5 h-3.5 text-amber-400" />;
+      if (n.category === 'wallet') return <Wallet className="w-3.5 h-3.5 text-emerald-400" />;
+      if (n.category === 'security') return <ShieldCheck className="w-3.5 h-3.5 text-vybeCyan" />;
+      if (n.category === 'account') return <Lock className="w-3.5 h-3.5 text-purple-300" />;
+      if (n.category === 'dm') return <MessageCircle className="w-3.5 h-3.5 text-blue-400" />;
+      if (n.category === 'system') return <Bell className="w-3.5 h-3.5 text-vybeCyan" />;
+      return <Zap className="w-3.5 h-3.5 text-fuchsia-400" />;
+    };
+
+    const drawerTitle =
+      drawerMode === 'activity'
+        ? 'Activity & new followers'
+        : drawerMode === 'system'
+        ? 'System & wallet alerts'
+        : drawerMode === 'profile_views'
+        ? 'Profile views'
+        : 'Notifications';
+
     return (
       <section className="w-full h-full bg-obsidian overflow-y-auto no-scrollbar pb-24 lg:pb-8">
         <div className="max-w-2xl mx-auto px-4 pt-4">
-          <div className="flex items-center justify-between pb-4 border-b border-white/10 mb-4">
-            <div className="flex items-center gap-3">
+          <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-3 gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
-                onClick={() => setDrawerMode('none')}
+                onClick={() => {
+                  setDrawerMode('none');
+                  setNotifFilterTab('all');
+                }}
                 aria-label="Back to Inbox"
-                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
+                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer shrink-0"
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
-              <h1 className="font-display font-extrabold text-lg text-white">
-                {drawerMode === 'activity'
-                  ? 'Activity & new followers'
-                  : 'System notifications'}
+              <h1 className="font-display font-extrabold text-lg text-white truncate">
+                {drawerTitle}
               </h1>
             </div>
-            <button
-              type="button"
-              onClick={onMarkAllRead}
-              className="text-xs font-semibold text-vybeCyan inline-flex items-center gap-1 cursor-pointer"
-            >
-              <CheckCheck className="w-3.5 h-3.5" />
-              <span>Mark read</span>
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {hasReadInList && onClearReadNotifications && (
+                <button
+                  type="button"
+                  onClick={onClearReadNotifications}
+                  className="text-xs font-semibold text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Clear read</span>
+                </button>
+              )}
+              {hasUnreadInList && (
+                <button
+                  type="button"
+                  onClick={onMarkAllRead}
+                  className="text-xs font-semibold text-vybeCyan inline-flex items-center gap-1 cursor-pointer hover:brightness-110 transition"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  <span>Mark all read</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Filter Tabs: All | Unread | Read | Profile Views */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-3 mb-2 border-b border-white/5">
+            {(
+              [
+                { id: 'all', label: 'All', count: baseItems.length },
+                {
+                  id: 'unread',
+                  label: 'Unread',
+                  count: baseItems.filter((n) => n.unread).length,
+                },
+                {
+                  id: 'read',
+                  label: 'Read',
+                  count: baseItems.filter((n) => !n.unread).length,
+                },
+                {
+                  id: 'profile_views',
+                  label: 'Profile Views',
+                  count: profileViewNotifs.length,
+                },
+              ] as const
+            ).map((tab) => {
+              const active = notifFilterTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setNotifFilterTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition cursor-pointer flex items-center gap-1.5 ${
+                    active
+                      ? 'vybe-gradient-bg text-white shadow-sm'
+                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {tab.count > 0 && (
+                    <span
+                      className={`text-[10px] px-1.5 py-0.2 rounded-full ${
+                        active ? 'bg-black/25 text-white' : 'bg-white/10 text-zinc-300'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           {drawerMode === 'system' && (
@@ -3019,37 +3149,138 @@ export function InboxView({
             </div>
           )}
 
-          <div className="divide-y divide-white/8">
-            {items.map((n) => (
-              <div
-                key={n.id}
-                onClick={() => {
-                  if (n.threadId) {
-                    handleOpenThread(n.threadId);
-                  }
-                }}
-                className={`py-3.5 flex items-center justify-between gap-3 ${
-                  n.threadId ? 'cursor-pointer hover:bg-white/[0.03] px-1 rounded-xl transition' : ''
-                }`}
-              >
-                <p
-                  className={`text-xs leading-relaxed ${
-                    n.unread ? 'text-white font-semibold' : 'text-zinc-400'
-                  }`}
-                >
-                  {n.text}
-                </p>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-[11px] text-zinc-500 font-mono">
-                    {n.time}
-                  </span>
-                  {n.unread && (
-                    <span className="w-2 h-2 rounded-full bg-blue-500" />
-                  )}
-                </div>
+          {items.length === 0 ? (
+            <div className="py-16 text-center">
+              <div className="w-12 h-12 rounded-full bg-white/5 border border-white/10 flex items-center justify-center mx-auto mb-3 text-zinc-500">
+                {notifFilterTab === 'profile_views' || drawerMode === 'profile_views' ? (
+                  <Footprints className="w-5 h-5" />
+                ) : (
+                  <Bell className="w-5 h-5" />
+                )}
               </div>
-            ))}
-          </div>
+              <p className="text-sm font-bold text-white">No notifications here</p>
+              <p className="text-xs text-zinc-500 mt-1">
+                {notifFilterTab === 'unread'
+                  ? 'You are all caught up.'
+                  : notifFilterTab === 'profile_views' || drawerMode === 'profile_views'
+                  ? 'When signed-in users view your profile, they will appear here.'
+                  : 'New alerts for your activity, messages, wallet, and account will appear here.'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-white/8">
+              {items.map((n) => {
+                const isNavigable = Boolean(
+                  onOpenNotificationTarget ||
+                    n.threadId ||
+                    n.deepLink ||
+                    n.senderHandle ||
+                    n.senderUid
+                );
+                return (
+                  <div
+                    key={n.serverId || n.id}
+                    onClick={() => {
+                      if (n.unread && onMarkNotificationRead) {
+                        onMarkNotificationRead(n);
+                      }
+                      if (onOpenNotificationTarget) {
+                        onOpenNotificationTarget(n);
+                      } else if (n.threadId) {
+                        handleOpenThread(n.threadId);
+                      } else if (n.senderHandle && onOpenCreatorProfile) {
+                        onOpenCreatorProfile({
+                          uid: n.senderUid,
+                          handle: n.senderHandle,
+                          name: n.senderName,
+                          avatarUrl: n.senderAvatarUrl,
+                        });
+                      }
+                    }}
+                    className={`py-3 px-2 flex items-start justify-between gap-3 rounded-xl transition ${
+                      n.unread ? 'bg-vybeCyan/[0.04]' : ''
+                    } ${isNavigable ? 'cursor-pointer hover:bg-white/[0.05]' : ''}`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <div className="relative shrink-0 mt-0.5">
+                        {n.senderName || n.senderHandle || n.senderAvatarUrl ? (
+                          <UserAvatar
+                            name={n.senderName || n.senderHandle || 'Vybe'}
+                            src={n.senderAvatarUrl}
+                            sizeClass="w-10 h-10"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-full bg-card border border-white/10 flex items-center justify-center">
+                            {renderCategoryIcon(n)}
+                          </div>
+                        )}
+                        <span className="w-5 h-5 rounded-full bg-obsidian border border-white/15 flex items-center justify-center absolute -bottom-0.5 -right-0.5">
+                          {renderCategoryIcon(n)}
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        {n.title && (
+                          <div className="text-xs font-extrabold text-white truncate">
+                            {n.title}
+                          </div>
+                        )}
+                        <p
+                          className={`text-xs leading-relaxed ${
+                            n.unread ? 'text-zinc-100 font-semibold' : 'text-zinc-400'
+                          }`}
+                        >
+                          {n.text}
+                        </p>
+                        <div className="flex items-center gap-2 mt-1 flex-wrap">
+                          {n.senderHandle && (
+                            <span className="text-[10px] font-semibold text-vybeCyan/90">
+                              {n.senderHandle.startsWith('@') ? n.senderHandle : `@${n.senderHandle}`}
+                            </span>
+                          )}
+                          <span className="text-[10px] text-zinc-500 font-mono">
+                            {n.time}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex items-center gap-1.5 shrink-0 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {n.unread && (
+                        <>
+                          <span className="w-2 h-2 rounded-full bg-vybeCyan mr-0.5" />
+                          {onMarkNotificationRead && (
+                            <button
+                              type="button"
+                              aria-label="Mark as read"
+                              title="Mark as read"
+                              onClick={() => onMarkNotificationRead(n)}
+                              className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-vybeCyan cursor-pointer transition"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                      {onDeleteNotification && (
+                        <button
+                          type="button"
+                          aria-label="Delete notification"
+                          title="Delete notification"
+                          onClick={() => onDeleteNotification(n)}
+                          className="w-7 h-7 rounded-full hover:bg-red-500/15 flex items-center justify-center text-zinc-500 hover:text-red-400 cursor-pointer transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
     );
@@ -3213,11 +3444,14 @@ export function InboxView({
           }}
         />
 
-        {/* Pinned Activity & System Notification Rows (Matches Screenshot) */}
+        {/* Pinned Activity, Profile Views & System Notification Rows */}
         <div className="px-4 space-y-1">
           <button
             type="button"
-            onClick={() => setDrawerMode('activity')}
+            onClick={() => {
+              setNotifFilterTab('all');
+              setDrawerMode('activity');
+            }}
             className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
           >
             <div className="flex items-center gap-3.5 min-w-0">
@@ -3232,14 +3466,16 @@ export function InboxView({
                   {latestActivity
                     ? latestActivity.text
                     : giftsVisible
-                    ? 'Likes, follows & virtual gifts'
-                    : 'Likes, follows & replies'}
+                    ? 'Likes, follows, mentions & virtual gifts'
+                    : 'Likes, follows, comments & mentions'}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               {hasUnreadActivity && (
-                <span className="w-2 h-2 rounded-full bg-vybeCyan" />
+                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
+                  {unreadActivityCount > 99 ? '99+' : unreadActivityCount}
+                </span>
               )}
               <ChevronRight className="w-4 h-4 text-zinc-600" />
             </div>
@@ -3247,7 +3483,43 @@ export function InboxView({
 
           <button
             type="button"
-            onClick={() => setDrawerMode('system')}
+            onClick={() => {
+              setNotifFilterTab('profile_views');
+              setDrawerMode('profile_views');
+            }}
+            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-full bg-card border border-fuchsia-500/35 flex items-center justify-center text-fuchsia-400 shrink-0">
+                <Footprints className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold text-white truncate">
+                  Profile views
+                </div>
+                <div className="text-xs text-zinc-400 truncate mt-0.5">
+                  {latestProfileView
+                    ? latestProfileView.text
+                    : 'See who viewed your profile'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {hasUnreadProfileViews && (
+                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-fuchsia-500 text-white text-[10px] font-black flex items-center justify-center">
+                  {unreadProfileViewsCount > 99 ? '99+' : unreadProfileViewsCount}
+                </span>
+              )}
+              <ChevronRight className="w-4 h-4 text-zinc-600" />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setNotifFilterTab('all');
+              setDrawerMode('system');
+            }}
             className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
           >
             <div className="flex items-center gap-3.5 min-w-0">
@@ -3256,18 +3528,20 @@ export function InboxView({
               </div>
               <div className="min-w-0">
                 <div className="text-[15px] font-bold text-white truncate">
-                  System notifications
+                  System &amp; wallet alerts
                 </div>
                 <div className="text-xs text-zinc-400 truncate mt-0.5">
                   {latestSystem
                     ? latestSystem.text
-                    : 'Security alerts, account updates & system messages'}
+                    : 'Payments, withdrawals, security & account updates'}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               {hasUnreadSystem && (
-                <span className="w-2 h-2 rounded-full bg-vybeCyan" />
+                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
+                  {unreadSystemCount > 99 ? '99+' : unreadSystemCount}
+                </span>
               )}
               <ChevronRight className="w-4 h-4 text-zinc-600" />
             </div>

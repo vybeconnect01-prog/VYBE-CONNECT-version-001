@@ -121,7 +121,8 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'allowMessagesFrom', 'profileVisibility', 'acceptedTermsVersion', 'createdAt']) &&
         data.keys().hasOnly([
           'uid', 'email', 'birthYear', 'country', 'allowMessagesFrom',
-          'profileVisibility', 'acceptedTermsVersion', 'createdAt', 'updatedAt'
+          'profileVisibility', 'profileViewsVisibility', 'profileViewNotifications',
+          'acceptedTermsVersion', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
         (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
@@ -129,6 +130,8 @@ service cloud.firestore {
         (!('country' in data) || (data.country is string && data.country.size() <= 80)) &&
         data.allowMessagesFrom in ['everyone', 'followers', 'nobody'] &&
         data.profileVisibility in ['public', 'followers'] &&
+        (!('profileViewsVisibility' in data) || data.profileViewsVisibility in ['everyone', 'followers', 'nobody']) &&
+        (!('profileViewNotifications' in data) || data.profileViewNotifications is bool) &&
         data.acceptedTermsVersion is string && data.acceptedTermsVersion.size() <= 20 &&
         data.createdAt is timestamp;
     }
@@ -423,6 +426,48 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidNotification(data) {
+      return data.keys().hasAll(['uid', 'kind', 'title', 'body', 'read', 'createdAt']) &&
+        data.keys().hasOnly([
+          'uid', 'kind', 'category', 'eventKey', 'senderUid', 'senderHandle', 'senderName',
+          'senderAvatarUrl', 'threadId', 'sourceMessageId', 'entityType', 'entityId',
+          'deepLink', 'title', 'body', 'read', 'readAt', 'createdAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.kind in ['dm', 'social', 'profile_view', 'gift', 'creator', 'wallet', 'account', 'system', 'security'] &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 40)) &&
+        (!('eventKey' in data) || (data.eventKey is string && data.eventKey.size() <= 180)) &&
+        (!('senderUid' in data) || (data.senderUid is string && data.senderUid.size() <= 128)) &&
+        (!('senderHandle' in data) || (data.senderHandle is string && data.senderHandle.size() <= 60)) &&
+        (!('senderName' in data) || (data.senderName is string && data.senderName.size() <= 80)) &&
+        (!('senderAvatarUrl' in data) || (data.senderAvatarUrl is string && data.senderAvatarUrl.size() <= 1000)) &&
+        (!('threadId' in data) || (data.threadId is string && data.threadId.size() <= 128)) &&
+        (!('sourceMessageId' in data) || (data.sourceMessageId is string && data.sourceMessageId.size() <= 128)) &&
+        (!('entityType' in data) || (data.entityType is string && data.entityType.size() <= 40)) &&
+        (!('entityId' in data) || (data.entityId is string && data.entityId.size() <= 128)) &&
+        (!('deepLink' in data) || (data.deepLink is string && data.deepLink.size() <= 240)) &&
+        data.title is string && data.title.size() <= 140 &&
+        data.body is string && data.body.size() <= 280 &&
+        data.read is bool &&
+        (!('readAt' in data) || data.readAt is timestamp) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidProfileView(data) {
+      return data.keys().hasAll(['viewerUid', 'viewerHandle', 'targetUid', 'viewedAt']) &&
+        data.keys().hasOnly([
+          'viewerUid', 'viewerHandle', 'viewerName', 'viewerAvatarUrl',
+          'targetUid', 'targetHandle', 'viewedAt'
+        ]) &&
+        data.viewerUid is string && data.viewerUid.size() >= 1 && data.viewerUid.size() <= 128 &&
+        data.viewerHandle is string && data.viewerHandle.size() <= 60 &&
+        (!('viewerName' in data) || (data.viewerName is string && data.viewerName.size() <= 80)) &&
+        (!('viewerAvatarUrl' in data) || (data.viewerAvatarUrl is string && data.viewerAvatarUrl.size() <= 1000)) &&
+        data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+        (!('targetHandle' in data) || (data.targetHandle is string && data.targetHandle.size() <= 60)) &&
+        data.viewedAt is timestamp;
+    }
+
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
       allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
@@ -470,7 +515,10 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt && (
             isAdmin() || (
               isOwner(userId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['allowMessagesFrom', 'profileVisibility', 'country', 'updatedAt']) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'allowMessagesFrom', 'profileVisibility', 'profileViewsVisibility',
+                'profileViewNotifications', 'country', 'updatedAt'
+              ]) &&
               incoming().updatedAt == request.time
             )
           );
@@ -490,6 +538,33 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['token', 'platform', 'updatedAt']) &&
           incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && isOwner(userId);
+        allow list: if isSignedIn() && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(notificationId) && isAdmin() &&
+          isValidNotification(incoming()) &&
+          incoming().uid == userId &&
+          incoming().createdAt == request.time;
+        allow update: if isValidId(userId) && isValidId(notificationId) && isVerifiedUser() && isOwner(userId) &&
+          isValidNotification(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt']) &&
+          incoming().readAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(notificationId) && isOwner(userId);
+      }
+
+      match /profileViews/{viewId} {
+        allow get: if isValidId(userId) && isValidId(viewId) && isOwner(userId);
+        allow list: if isSignedIn() && existing().targetUid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(viewId) && isAdmin() &&
+          isValidProfileView(incoming()) &&
+          incoming().targetUid == userId &&
+          incoming().viewedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(viewId) && (isOwner(userId) || isAdmin());
       }
     }
 

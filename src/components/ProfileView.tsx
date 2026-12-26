@@ -44,8 +44,10 @@ import { VybePremiumBadge } from './VybePremiumBadge';
 
 export interface ProfileViewerEntry {
   id: string;
+  uid?: string;
   name: string;
   handle: string;
+  avatarUrl?: string;
   viewedAt: string;
 }
 
@@ -96,6 +98,10 @@ interface ProfileViewProps {
   onDeletePost: (postId: string) => void;
   onUploadAvatar?: (file: File) => void;
   onUploadCover?: (file: File) => void;
+  onOpenCreatorProfileByHandle?: (
+    handle: string,
+    meta?: { uid?: string; name?: string; avatarUrl?: string }
+  ) => void;
 }
 
 export function ProfileView({
@@ -126,6 +132,7 @@ export function ProfileView({
   onDeletePost,
   onUploadAvatar,
   onUploadCover,
+  onOpenCreatorProfileByHandle,
 }: ProfileViewProps) {
   const [deleteTargetPost, setDeleteTargetPost] = useState<VybePost | null>(null);
   const [profileViewsOpen, setProfileViewsOpen] = useState(false);
@@ -307,35 +314,38 @@ export function ProfileView({
             type="button"
             onClick={() => {
               setProfileViewsOpen(true);
-              if (isPremiumActive && getAuthToken) {
+              if (getAuthToken) {
                 void getAuthToken().then(async (token) => {
                   if (!token) return;
                   try {
-                    const res = await fetch('/api/creator/analytics?range=daily', {
+                    const res = await fetch('/api/profile/views?limit=50', {
                       headers: { Authorization: `Bearer ${token}` },
                     });
                     if (!res.ok) return;
                     const data = (await res.json()) as {
-                      analytics?: {
-                        recentProfileVisitors?: Array<{
-                          id: string;
-                          viewerName: string;
-                          viewerHandle: string;
-                          visitedAt: string;
-                        }>;
-                      };
+                      enabled?: boolean;
+                      visitors?: Array<{
+                        id: string;
+                        viewerUid?: string;
+                        viewerName?: string;
+                        viewerHandle: string;
+                        viewerAvatarUrl?: string;
+                        viewedAt: string;
+                      }>;
                     };
-                    const rows = data.analytics?.recentProfileVisitors ?? [];
+                    const rows = data.visitors ?? [];
                     setServerProfileVisitors(
                       rows.map((r) => ({
                         id: r.id,
+                        uid: r.viewerUid,
                         name: r.viewerName || r.viewerHandle,
                         handle: r.viewerHandle,
-                        viewedAt: new Date(r.visitedAt).toLocaleString(),
+                        avatarUrl: r.viewerAvatarUrl,
+                        viewedAt: new Date(r.viewedAt).toLocaleString(),
                       }))
                     );
                   } catch {
-                    // Non-blocking fallback to local viewers
+                    // Non-blocking fallback to current list
                   }
                 });
               }
@@ -1027,15 +1037,34 @@ export function ProfileView({
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto no-scrollbar">
                 {(serverProfileVisitors.length > 0 ? serverProfileVisitors : profileViewers).map((viewer) => (
-                  <div
+                  <button
                     key={viewer.id}
-                    className="flex items-center justify-between gap-2.5 p-2.5 rounded-2xl bg-card border border-white/10"
+                    type="button"
+                    onClick={() => {
+                      if (onOpenCreatorProfileByHandle && viewer.handle) {
+                        setProfileViewsOpen(false);
+                        onOpenCreatorProfileByHandle(viewer.handle, {
+                          uid: viewer.uid,
+                          name: viewer.name,
+                          avatarUrl: viewer.avatarUrl,
+                        });
+                      }
+                    }}
+                    className="w-full flex items-center justify-between gap-2.5 p-2.5 rounded-2xl bg-card border border-white/10 hover:border-vybeCyan/40 transition cursor-pointer text-left"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-9 h-9 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                        <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center text-[11px] font-bold text-white">
-                          {getInitials(viewer.name)}
-                        </div>
+                      <div className="w-9 h-9 rounded-full vybe-gradient-bg p-0.5 shrink-0 overflow-hidden">
+                        {viewer.avatarUrl ? (
+                          <img
+                            src={viewer.avatarUrl}
+                            alt={viewer.name}
+                            className="w-full h-full rounded-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center text-[11px] font-bold text-white">
+                            {getInitials(viewer.name)}
+                          </div>
+                        )}
                       </div>
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white truncate">
@@ -1049,7 +1078,7 @@ export function ProfileView({
                     <span className="text-[10px] font-mono text-zinc-400 tabular-nums shrink-0">
                       {viewer.viewedAt}
                     </span>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}

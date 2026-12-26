@@ -7,6 +7,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -2459,4 +2460,128 @@ export function subscribeToPresenceInFirestore(
   };
 }
 
+export interface FirestoreNotificationDoc {
+  id: string;
+  uid: string;
+  kind: 'dm' | 'social' | 'profile_view' | 'gift' | 'creator' | 'wallet' | 'account' | 'system' | 'security';
+  category?: string;
+  eventKey?: string;
+  senderUid?: string;
+  senderHandle?: string;
+  senderName?: string;
+  senderAvatarUrl?: string;
+  threadId?: string;
+  sourceMessageId?: string;
+  entityType?: string;
+  entityId?: string;
+  deepLink?: string;
+  title: string;
+  body: string;
+  read: boolean;
+  createdAt: string;
+}
 
+export function subscribeToUserNotificationsInFirestore(
+  uid: string,
+  onNotifications: (items: FirestoreNotificationDoc[]) => void
+): () => void {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) {
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'users', uid, 'notifications'),
+    where('uid', '==', uid),
+    orderBy('createdAt', 'desc'),
+    limit(80)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: FirestoreNotificationDoc[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const ts =
+          d.createdAt instanceof Timestamp
+            ? d.createdAt.toDate().toISOString()
+            : typeof d.createdAt === 'string'
+            ? d.createdAt
+            : new Date().toISOString();
+        items.push({
+          id: docSnap.id,
+          uid: String(d.uid || uid),
+          kind: (String(d.kind || 'system') as FirestoreNotificationDoc['kind']),
+          category: typeof d.category === 'string' ? d.category : undefined,
+          eventKey: typeof d.eventKey === 'string' ? d.eventKey : undefined,
+          senderUid: typeof d.senderUid === 'string' ? d.senderUid : undefined,
+          senderHandle: typeof d.senderHandle === 'string' ? d.senderHandle : undefined,
+          senderName: typeof d.senderName === 'string' ? d.senderName : undefined,
+          senderAvatarUrl: typeof d.senderAvatarUrl === 'string' ? d.senderAvatarUrl : undefined,
+          threadId: typeof d.threadId === 'string' ? d.threadId : undefined,
+          sourceMessageId: typeof d.sourceMessageId === 'string' ? d.sourceMessageId : undefined,
+          entityType: typeof d.entityType === 'string' ? d.entityType : undefined,
+          entityId: typeof d.entityId === 'string' ? d.entityId : undefined,
+          deepLink: typeof d.deepLink === 'string' ? d.deepLink : undefined,
+          title: String(d.title || 'Notification'),
+          body: String(d.body || ''),
+          read: Boolean(d.read),
+          createdAt: ts,
+        });
+      });
+      onNotifications(items);
+    },
+    (error) => {
+      if (isFirestoreOfflineError(error)) return;
+      // Backend Express + WebSocket remains authoritative when Firestore notifications are empty/unindexed
+    }
+  );
+}
+
+export async function markFirestoreNotificationRead(
+  uid: string,
+  notificationId: string
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || !notificationId || auth.currentUser?.uid !== uid) return;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'notifications', notificationId), {
+      read: true,
+      readAt: serverTimestamp(),
+    });
+  } catch {
+    // Express SQLite + WS already updated authoritatively
+  }
+}
+
+export async function deleteFirestoreNotification(
+  uid: string,
+  notificationId: string
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || !notificationId || auth.currentUser?.uid !== uid) return;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'notifications', notificationId));
+  } catch {
+    // Express SQLite + WS already updated authoritatively
+  }
+}
+
+export async function updateProfileViewPrivacyInFirestore(
+  uid: string,
+  patch: {
+    profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+    profileViewNotifications?: boolean;
+  }
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  const cleaned = Object.fromEntries(
+    Object.entries(patch).filter(([, v]) => v !== undefined)
+  );
+  if (Object.keys(cleaned).length === 0) return;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'private', 'info'), {
+      ...cleaned,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    // Non-fatal; Express SQLite stores authoritative privacy state
+  }
+}

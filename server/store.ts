@@ -191,6 +191,8 @@ export interface ServerUserAccount {
   isOfficialAccount?: boolean;
   allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
   profileVisibility?: 'public' | 'followers';
+  profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+  profileViewNotifications?: boolean;
   language?: string;
   vipDepositLimitUsd?: number;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
@@ -579,6 +581,16 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
         : 'everyone',
     profileVisibility:
       asStr(row.profile_visibility, 'public') === 'followers' ? 'followers' : 'public',
+    profileViewsVisibility:
+      asStr(row.profile_views_visibility, 'everyone') === 'followers'
+        ? 'followers'
+        : asStr(row.profile_views_visibility, 'everyone') === 'nobody'
+        ? 'nobody'
+        : 'everyone',
+    profileViewNotifications:
+      row.profile_view_notifications === undefined || row.profile_view_notifications === null
+        ? true
+        : asNum(row.profile_view_notifications, 1) > 0,
     language: asStr(row.language, 'English').trim() || 'English',
     vipDepositLimitUsd: asNum(row.vip_deposit_limit_usd, 500),
     kycStatus,
@@ -2853,6 +2865,8 @@ export function upsertServerUserAccount(input: {
   interests?: string[];
   allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
   profileVisibility?: 'public' | 'followers';
+  profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+  profileViewNotifications?: boolean;
   language?: string;
   /** Server-derived only from verified Firebase ID token matching OFFICIAL_VYBE_EMAIL. */
   isOfficialVerifiedEmail?: boolean;
@@ -2894,6 +2908,16 @@ export function upsertServerUserAccount(input: {
     const cleanProfileVisibility =
       input.profileVisibility === 'public' || input.profileVisibility === 'followers'
         ? input.profileVisibility
+        : undefined;
+    const cleanProfileViewsVisibility =
+      input.profileViewsVisibility === 'everyone' ||
+      input.profileViewsVisibility === 'followers' ||
+      input.profileViewsVisibility === 'nobody'
+        ? input.profileViewsVisibility
+        : undefined;
+    const cleanProfileViewNotifications =
+      typeof input.profileViewNotifications === 'boolean'
+        ? input.profileViewNotifications
         : undefined;
     const cleanLanguage =
       typeof input.language === 'string' && input.language.trim().length > 0
@@ -2944,6 +2968,10 @@ export function upsertServerUserAccount(input: {
         interests: cleanInterests ?? existing.interests ?? [],
         allowMessagesFrom: cleanAllowMessagesFrom ?? existing.allowMessagesFrom ?? 'everyone',
         profileVisibility: cleanProfileVisibility ?? existing.profileVisibility ?? 'public',
+        profileViewsVisibility:
+          cleanProfileViewsVisibility ?? existing.profileViewsVisibility ?? 'everyone',
+        profileViewNotifications:
+          cleanProfileViewNotifications ?? existing.profileViewNotifications ?? true,
         language: cleanLanguage ?? existing.language ?? 'English',
         verified: nextVerified,
         isOfficialAccount: isOfficial,
@@ -2951,7 +2979,7 @@ export function upsertServerUserAccount(input: {
       };
       db.prepare(
         `UPDATE user_accounts
-         SET handle = ?, display_name = ?, email = ?, role = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, allow_messages_from = ?, profile_visibility = ?, language = ?, updated_at = ?
+         SET handle = ?, display_name = ?, email = ?, role = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, allow_messages_from = ?, profile_visibility = ?, profile_views_visibility = ?, profile_view_notifications = ?, language = ?, updated_at = ?
          WHERE uid = ?`
       ).run(
         acct.handle,
@@ -2969,6 +2997,8 @@ export function upsertServerUserAccount(input: {
         acct.verified ? 1 : 0,
         acct.allowMessagesFrom || 'everyone',
         acct.profileVisibility || 'public',
+        acct.profileViewsVisibility || 'everyone',
+        acct.profileViewNotifications === false ? 0 : 1,
         acct.language || 'English',
         acct.updatedAt,
         acct.uid
@@ -3019,6 +3049,8 @@ export function upsertServerUserAccount(input: {
         interests: cleanInterests ?? [],
         allowMessagesFrom: cleanAllowMessagesFrom ?? 'everyone',
         profileVisibility: cleanProfileVisibility ?? 'public',
+        profileViewsVisibility: cleanProfileViewsVisibility ?? 'everyone',
+        profileViewNotifications: cleanProfileViewNotifications ?? true,
         language: cleanLanguage ?? 'English',
         verified: isOfficial,
         isOfficialAccount: isOfficial,
@@ -3029,8 +3061,8 @@ export function upsertServerUserAccount(input: {
         `INSERT INTO user_accounts (
           uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count,
           avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified,
-          allow_messages_from, profile_visibility, language, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          allow_messages_from, profile_visibility, profile_views_visibility, profile_view_notifications, language, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         acct.uid,
         acct.handle,
@@ -3051,6 +3083,8 @@ export function upsertServerUserAccount(input: {
         acct.verified ? 1 : 0,
         acct.allowMessagesFrom || 'everyone',
         acct.profileVisibility || 'public',
+        acct.profileViewsVisibility || 'everyone',
+        acct.profileViewNotifications === false ? 0 : 1,
         acct.language || 'English',
         acct.createdAt,
         acct.updatedAt
@@ -10129,16 +10163,33 @@ export function markConversationMessagesRead(params: {
   });
 }
 
+export type NotificationKind =
+  | 'dm'
+  | 'social'
+  | 'profile_view'
+  | 'gift'
+  | 'creator'
+  | 'wallet'
+  | 'account'
+  | 'system'
+  | 'security';
+
 export interface ServerUserNotificationRecord {
   id: string;
   uid: string;
-  kind: 'dm' | 'social' | 'gift' | 'system' | 'security';
+  kind: NotificationKind;
+  category?: string;
+  eventKey?: string;
   senderUid?: string;
   senderHandle: string;
   senderName: string;
   senderAvatarUrl?: string;
   threadId?: string;
   sourceMessageId?: string;
+  entityType?: string;
+  entityId?: string;
+  deepLink?: string;
+  metadata?: Record<string, unknown>;
   title: string;
   body: string;
   read: boolean;
@@ -10146,25 +10197,116 @@ export interface ServerUserNotificationRecord {
   createdAt: string;
 }
 
+const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
+  'dm',
+  'social',
+  'profile_view',
+  'gift',
+  'creator',
+  'wallet',
+  'account',
+  'system',
+  'security',
+]);
+
+export function getUserAccountByHandle(handle: string): ServerUserAccount | undefined {
+  const clean = String(handle || '').trim().replace(/^@+/, '');
+  if (!clean) return undefined;
+  const norm = `@${clean}`.toLowerCase();
+  const row = getSqlDb()
+    .prepare('SELECT * FROM user_accounts WHERE lower(handle) = ? LIMIT 1')
+    .get(norm) as SqlRow | undefined;
+  return row ? rowToUserAccount(row) : undefined;
+}
+
+export function isUserBlockedBetween(uidA?: string, uidB?: string, handleA?: string, handleB?: string): boolean {
+  const a = String(uidA || '').trim();
+  const b = String(uidB || '').trim();
+  if (!a && !handleA) return false;
+  if (!b && !handleB) return false;
+  const db = getSqlDb();
+  const normA = handleA ? normalizeHandle(handleA) : '';
+  const normB = handleB ? normalizeHandle(handleB) : '';
+
+  if (a && (b || normB)) {
+    const fb = db
+      .prepare(
+        `SELECT 1 FROM user_content_feedback
+         WHERE uid = ? AND action IN ('block', 'hide_creator')
+           AND (
+             (? != '' AND target_id = ?)
+             OR (? != '' AND lower(target_handle) = ?)
+           )
+         LIMIT 1`
+      )
+      .get(a, b, b, normB, normB) as SqlRow | undefined;
+    if (fb) return true;
+  }
+  if (b && (a || normA)) {
+    const fbRev = db
+      .prepare(
+        `SELECT 1 FROM user_content_feedback
+         WHERE uid = ? AND action IN ('block', 'hide_creator')
+           AND (
+             (? != '' AND target_id = ?)
+             OR (? != '' AND lower(target_handle) = ?)
+           )
+         LIMIT 1`
+      )
+      .get(b, a, a, normA, normA) as SqlRow | undefined;
+    if (fbRev) return true;
+  }
+  return false;
+}
+
+export function isFollowerRelationship(followerUid: string, targetUid: string, targetHandle?: string): boolean {
+  if (!followerUid) return false;
+  const norm = targetHandle
+    ? normalizeHandle(targetHandle)
+    : targetUid
+    ? (() => {
+        const acct = getUserAccountByUid(targetUid);
+        return acct ? normalizeHandle(acct.handle) : '';
+      })()
+    : '';
+  if (!norm) return false;
+  const row = getSqlDb()
+    .prepare('SELECT 1 FROM follows WHERE follower_uid = ? AND lower(target_handle) = ? LIMIT 1')
+    .get(followerUid, norm) as SqlRow | undefined;
+  return Boolean(row);
+}
+
 function rowToUserNotification(row: SqlRow): ServerUserNotificationRecord {
-  const rawKind = asStr(row.kind);
-  const kind: ServerUserNotificationRecord['kind'] =
-    rawKind === 'dm' ||
-    rawKind === 'social' ||
-    rawKind === 'gift' ||
-    rawKind === 'security'
-      ? rawKind
-      : 'system';
+  const rawKind = asStr(row.kind) as NotificationKind;
+  const kind: NotificationKind = VALID_NOTIFICATION_KINDS.has(rawKind) ? rawKind : 'system';
+  let metadata: Record<string, unknown> | undefined;
+  const rawMeta = asOptStr(row.metadata_json);
+  if (rawMeta) {
+    try {
+      const parsed = JSON.parse(rawMeta);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        metadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      metadata = undefined;
+    }
+  }
   return {
     id: asStr(row.id),
     uid: asStr(row.uid),
     kind,
+    category: asOptStr(row.category) || kind,
+    eventKey: asOptStr(row.event_key),
     senderUid: asOptStr(row.sender_uid),
     senderHandle: asStr(row.sender_handle),
     senderName: asStr(row.sender_name),
     senderAvatarUrl: asOptStr(row.sender_avatar_url),
     threadId: asOptStr(row.thread_id),
     sourceMessageId: asOptStr(row.source_message_id),
+    entityType: asOptStr(row.entity_type),
+    entityId: asOptStr(row.entity_id),
+    deepLink: asOptStr(row.deep_link),
+    metadata,
     title: asStr(row.title),
     body: asStr(row.body),
     read: asNum(row.read, 0) > 0,
@@ -10210,13 +10352,21 @@ export function buildDmNotificationPreview(params: {
 
 export function createUserNotification(input: {
   uid: string;
-  kind: ServerUserNotificationRecord['kind'];
+  kind: NotificationKind;
+  category?: string;
+  eventKey?: string;
   senderUid?: string;
   senderHandle?: string;
   senderName?: string;
   senderAvatarUrl?: string;
   threadId?: string;
   sourceMessageId?: string;
+  entityType?: string;
+  entityId?: string;
+  deepLink?: string;
+  metadata?: Record<string, unknown>;
+  bypassBlockCheck?: boolean;
+  dedupeWindowMs?: number;
   title: string;
   body: string;
 }): { notification: ServerUserNotificationRecord | null; created: boolean } {
@@ -10226,8 +10376,25 @@ export function createUserNotification(input: {
     return { notification: null, created: false };
   }
 
+  // Respect user blocks for all peer-to-peer notifications
+  if (!input.bypassBlockCheck && input.senderUid) {
+    const targetAcct = getUserAccountByUid(targetUid);
+    if (
+      isUserBlockedBetween(
+        targetUid,
+        input.senderUid,
+        targetAcct?.handle,
+        input.senderHandle
+      )
+    ) {
+      return { notification: null, created: false };
+    }
+  }
+
   const db = getSqlDb();
-  const cleanSourceMsgId = input.sourceMessageId ? String(input.sourceMessageId).trim().slice(0, 128) : undefined;
+  const cleanSourceMsgId = input.sourceMessageId
+    ? String(input.sourceMessageId).trim().slice(0, 128)
+    : undefined;
   if (cleanSourceMsgId) {
     // Do not create a notification if the referenced message was already read
     const dmRow = db
@@ -10244,46 +10411,128 @@ export function createUserNotification(input: {
     }
   }
 
+  const cleanEventKey = input.eventKey
+    ? String(input.eventKey).trim().slice(0, 180)
+    : undefined;
+  if (cleanEventKey) {
+    const existingByKey = db
+      .prepare('SELECT * FROM user_notifications WHERE uid = ? AND event_key = ? LIMIT 1')
+      .get(targetUid, cleanEventKey) as SqlRow | undefined;
+    if (existingByKey) {
+      return { notification: rowToUserNotification(existingByKey), created: false };
+    }
+  }
+
+  if (
+    input.dedupeWindowMs &&
+    input.dedupeWindowMs > 0 &&
+    input.senderUid
+  ) {
+    const cutoffIso = new Date(Date.now() - input.dedupeWindowMs).toISOString();
+    const recentDup = db
+      .prepare(
+        `SELECT * FROM user_notifications
+         WHERE uid = ? AND kind = ? AND sender_uid = ?
+           AND COALESCE(entity_id, '') = ?
+           AND created_at >= ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(
+        targetUid,
+        input.kind,
+        input.senderUid,
+        String(input.entityId || '').trim().slice(0, 128),
+        cutoffIso
+      ) as SqlRow | undefined;
+    if (recentDup) {
+      return { notification: rowToUserNotification(recentDup), created: false };
+    }
+  }
+
   const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const nowIso = new Date().toISOString();
   const senderHandle = String(input.senderHandle || '').trim().slice(0, 60);
-  const senderName = String(input.senderName || senderHandle.replace(/^@/, '') || 'Member').trim().slice(0, 80);
+  const senderName = String(input.senderName || senderHandle.replace(/^@/, '') || 'Vybe Connect')
+    .trim()
+    .slice(0, 80);
   const senderAvatarUrl = String(input.senderAvatarUrl || '').trim().slice(0, 1000);
   const threadId = input.threadId ? String(input.threadId).trim().slice(0, 128) : undefined;
+  const category = String(input.category || input.kind).trim().slice(0, 40) || input.kind;
+  const entityType = input.entityType ? String(input.entityType).trim().slice(0, 40) : undefined;
+  const entityId = input.entityId ? String(input.entityId).trim().slice(0, 128) : undefined;
+  const deepLink = input.deepLink ? String(input.deepLink).trim().slice(0, 240) : undefined;
   const title = String(input.title || senderName).trim().slice(0, 140);
-  const body = String(input.body || '').trim().slice(0, 260);
+  const body = String(input.body || '').trim().slice(0, 280);
+  const metadataJson =
+    input.metadata && typeof input.metadata === 'object'
+      ? JSON.stringify(input.metadata).slice(0, 2000)
+      : null;
 
-  db.prepare(
-    `INSERT INTO user_notifications (
-      id, uid, kind, sender_uid, sender_handle, sender_name, sender_avatar_url,
-      thread_id, source_message_id, title, body, read, read_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`
-  ).run(
-    id,
-    targetUid,
-    input.kind,
-    input.senderUid ?? null,
-    senderHandle,
-    senderName,
-    senderAvatarUrl,
-    threadId ?? null,
-    cleanSourceMsgId ?? null,
-    title,
-    body,
-    nowIso
-  );
+  try {
+    db.prepare(
+      `INSERT INTO user_notifications (
+        id, uid, kind, category, event_key, sender_uid, sender_handle, sender_name, sender_avatar_url,
+        thread_id, source_message_id, entity_type, entity_id, deep_link, metadata_json,
+        title, body, read, read_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`
+    ).run(
+      id,
+      targetUid,
+      input.kind,
+      category,
+      cleanEventKey ?? null,
+      input.senderUid ?? null,
+      senderHandle,
+      senderName,
+      senderAvatarUrl,
+      threadId ?? null,
+      cleanSourceMsgId ?? null,
+      entityType ?? null,
+      entityId ?? null,
+      deepLink ?? null,
+      metadataJson,
+      title,
+      body,
+      nowIso
+    );
+  } catch (err) {
+    // Handle concurrent unique constraint collision safely for idempotency
+    if (cleanEventKey) {
+      const existing = db
+        .prepare('SELECT * FROM user_notifications WHERE uid = ? AND event_key = ? LIMIT 1')
+        .get(targetUid, cleanEventKey) as SqlRow | undefined;
+      if (existing) {
+        return { notification: rowToUserNotification(existing), created: false };
+      }
+    }
+    if (cleanSourceMsgId) {
+      const existing = db
+        .prepare('SELECT * FROM user_notifications WHERE uid = ? AND source_message_id = ? LIMIT 1')
+        .get(targetUid, cleanSourceMsgId) as SqlRow | undefined;
+      if (existing) {
+        return { notification: rowToUserNotification(existing), created: false };
+      }
+    }
+    throw err;
+  }
 
   return {
     notification: {
       id,
       uid: targetUid,
       kind: input.kind,
+      category,
+      eventKey: cleanEventKey,
       senderUid: input.senderUid,
       senderHandle,
       senderName,
       senderAvatarUrl: senderAvatarUrl || undefined,
       threadId,
       sourceMessageId: cleanSourceMsgId,
+      entityType,
+      entityId,
+      deepLink,
+      metadata: input.metadata,
       title,
       body,
       read: false,
@@ -10293,11 +10542,31 @@ export function createUserNotification(input: {
   };
 }
 
-export function listUserNotificationsForUid(uid: string, limit = 80): ServerUserNotificationRecord[] {
+export function listUserNotificationsForUid(
+  uid: string,
+  limit = 80,
+  filter?: { kind?: string; unreadOnly?: boolean; readOnly?: boolean }
+): ServerUserNotificationRecord[] {
   const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  const clauses: string[] = ['uid = ?'];
+  const params: SQLInputValue[] = [uid];
+  if (filter?.kind && filter.kind !== 'all') {
+    clauses.push('kind = ?');
+    params.push(String(filter.kind).trim());
+  }
+  if (filter?.unreadOnly) {
+    clauses.push('read = 0');
+  } else if (filter?.readOnly) {
+    clauses.push('read = 1');
+  }
+  params.push(safeLimit);
   const rows = getSqlDb()
-    .prepare('SELECT * FROM user_notifications WHERE uid = ? ORDER BY created_at DESC LIMIT ?')
-    .all(uid, safeLimit) as SqlRow[];
+    .prepare(
+      `SELECT * FROM user_notifications
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY created_at DESC LIMIT ?`
+    )
+    .all(...params) as SqlRow[];
   return rows.map(rowToUserNotification);
 }
 
@@ -10321,6 +10590,7 @@ export function markUserNotificationsRead(params: {
   uid: string;
   notificationIds?: string[];
   threadId?: string;
+  kind?: string;
   all?: boolean;
 }): { updatedIds: string[]; unreadTotal: number } {
   const db = getSqlDb();
@@ -10329,6 +10599,7 @@ export function markUserNotificationsRead(params: {
     ? params.notificationIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
     : [];
   const cleanThread = params.threadId ? String(params.threadId).trim().slice(0, 128) : '';
+  const cleanKind = params.kind ? String(params.kind).trim().slice(0, 40) : '';
 
   return runInSqlTransaction(() => {
     let targetRows: SqlRow[] = [];
@@ -10346,6 +10617,13 @@ export function markUserNotificationsRead(params: {
       db.prepare(
         'UPDATE user_notifications SET read = 1, read_at = COALESCE(read_at, ?) WHERE uid = ? AND thread_id = ? AND read = 0'
       ).run(nowIso, params.uid, cleanThread);
+    } else if (cleanKind && VALID_NOTIFICATION_KINDS.has(cleanKind as NotificationKind)) {
+      targetRows = db
+        .prepare('SELECT id FROM user_notifications WHERE uid = ? AND kind = ? AND read = 0')
+        .all(params.uid, cleanKind) as SqlRow[];
+      db.prepare(
+        'UPDATE user_notifications SET read = 1, read_at = COALESCE(read_at, ?) WHERE uid = ? AND kind = ? AND read = 0'
+      ).run(nowIso, params.uid, cleanKind);
     } else if (cleanIds.length > 0) {
       const placeholders = cleanIds.map(() => '?').join(',');
       targetRows = db
@@ -10362,6 +10640,48 @@ export function markUserNotificationsRead(params: {
 
     return {
       updatedIds: targetRows.map((r) => asStr(r.id)),
+      unreadTotal: getUnreadNotificationCountForUid(params.uid),
+    };
+  });
+}
+
+export function deleteUserNotifications(params: {
+  uid: string;
+  notificationIds?: string[];
+  all?: boolean;
+  readOnly?: boolean;
+}): { deletedIds: string[]; unreadTotal: number } {
+  const db = getSqlDb();
+  const cleanIds = Array.isArray(params.notificationIds)
+    ? params.notificationIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
+    : [];
+
+  return runInSqlTransaction(() => {
+    let targetRows: SqlRow[] = [];
+    if (params.all) {
+      targetRows = db
+        .prepare('SELECT id FROM user_notifications WHERE uid = ?')
+        .all(params.uid) as SqlRow[];
+      db.prepare('DELETE FROM user_notifications WHERE uid = ?').run(params.uid);
+    } else if (params.readOnly) {
+      targetRows = db
+        .prepare('SELECT id FROM user_notifications WHERE uid = ? AND read = 1')
+        .all(params.uid) as SqlRow[];
+      db.prepare('DELETE FROM user_notifications WHERE uid = ? AND read = 1').run(params.uid);
+    } else if (cleanIds.length > 0) {
+      const placeholders = cleanIds.map(() => '?').join(',');
+      targetRows = db
+        .prepare(`SELECT id FROM user_notifications WHERE uid = ? AND id IN (${placeholders})`)
+        .all(params.uid, ...cleanIds) as SqlRow[];
+      if (targetRows.length > 0) {
+        db.prepare(`DELETE FROM user_notifications WHERE uid = ? AND id IN (${placeholders})`).run(
+          params.uid,
+          ...cleanIds
+        );
+      }
+    }
+    return {
+      deletedIds: targetRows.map((r) => asStr(r.id)),
       unreadTotal: getUnreadNotificationCountForUid(params.uid),
     };
   });
@@ -12599,7 +12919,7 @@ export function respondToFriendRequest(params: {
   handle: string;
   requestId: string;
   action: 'accept' | 'decline';
-}): { ok: boolean; error?: string; status?: 'accepted' | 'declined' } {
+}): { ok: boolean; error?: string; status?: 'accepted' | 'declined'; requesterUid?: string } {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const normHandle = normalizeHandle(params.handle);
@@ -12631,7 +12951,7 @@ export function respondToFriendRequest(params: {
       }
     }
 
-    return { ok: true, status: nextStatus };
+    return { ok: true, status: nextStatus, requesterUid: asStr(row.requester_uid) || undefined };
   });
 }
 
@@ -14066,39 +14386,227 @@ export function markPremiumNotificationsRead(uid: string): void {
     .run(uid);
 }
 
+export interface ProfileVisitorRecord {
+  id: string;
+  viewerUid: string;
+  viewerHandle: string;
+  viewerName: string;
+  viewerAvatarUrl?: string;
+  targetUid: string;
+  targetHandle: string;
+  viewedAt: string;
+}
+
 export function recordProfileVisit(params: {
   viewerUid: string;
   viewerHandle: string;
   viewerName: string;
-  targetUid: string;
+  viewerAvatarUrl?: string;
+  targetUid?: string;
   targetHandle: string;
-}): void {
-  if (!params.viewerUid || (!params.targetUid && !params.targetHandle)) return;
-  if (params.viewerUid === params.targetUid) return;
+}): {
+  recorded: boolean;
+  reason?: 'self' | 'blocked' | 'privacy_disabled' | 'deduplicated' | 'invalid';
+  visitor?: ProfileVisitorRecord;
+  resolvedTargetUid?: string;
+  shouldNotify?: boolean;
+} {
+  if (!params.viewerUid || (!params.targetUid && !params.targetHandle)) {
+    return { recorded: false, reason: 'invalid' };
+  }
+  const normViewerHandle = normalizeHandle(params.viewerHandle);
+  const normTargetHandle = normalizeHandle(params.targetHandle);
+
+  const targetByUid = params.targetUid ? getUserAccountByUid(params.targetUid) : undefined;
+  const targetByHandle = normTargetHandle ? getUserAccountByHandle(normTargetHandle) : undefined;
+  const targetAcct = targetByUid || targetByHandle;
+  const resolvedTargetUid = targetAcct?.uid || String(params.targetUid || '').trim();
+  const resolvedTargetHandle = targetAcct?.handle
+    ? normalizeHandle(targetAcct.handle)
+    : normTargetHandle;
+
+  // Never record self-visits (check both UID and normalized handle)
+  if (
+    (resolvedTargetUid && resolvedTargetUid === params.viewerUid) ||
+    (normViewerHandle && resolvedTargetHandle && normViewerHandle === resolvedTargetHandle)
+  ) {
+    return { recorded: false, reason: 'self' };
+  }
+
+  // Enforce bidirectional blocks
+  if (
+    isUserBlockedBetween(
+      params.viewerUid,
+      resolvedTargetUid,
+      normViewerHandle,
+      resolvedTargetHandle
+    )
+  ) {
+    return { recorded: false, reason: 'blocked' };
+  }
+
+  // Enforce profile owner's & viewer's profile-view privacy settings
+  const viewerAcct = getUserAccountByUid(params.viewerUid);
+  const viewerVis = viewerAcct?.profileViewsVisibility ?? 'everyone';
+  if (viewerVis === 'nobody') {
+    return { recorded: false, reason: 'privacy_disabled' };
+  }
+  if (viewerVis === 'followers' && targetAcct?.uid && !isFollowerRelationship(targetAcct.uid, params.viewerUid, normViewerHandle)) {
+    return { recorded: false, reason: 'privacy_disabled' };
+  }
+
+  const targetVis = targetAcct?.profileViewsVisibility ?? 'everyone';
+  if (targetVis === 'nobody') {
+    return { recorded: false, reason: 'privacy_disabled' };
+  }
+  if (targetVis === 'followers' && !isFollowerRelationship(params.viewerUid, resolvedTargetUid, resolvedTargetHandle)) {
+    return { recorded: false, reason: 'privacy_disabled' };
+  }
+
   const db = getSqlDb();
   const cutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
   const recent = db
     .prepare(
       `SELECT id FROM profile_views
-       WHERE viewer_uid = ? AND lower(target_handle) = ? AND created_at >= ?
+       WHERE viewer_uid = ?
+         AND (
+           (? != '' AND target_uid = ?)
+           OR lower(target_handle) = ?
+         )
+         AND created_at >= ?
        LIMIT 1`
     )
-    .get(params.viewerUid, normalizeHandle(params.targetHandle), cutoff) as SqlRow | undefined;
-  if (recent) return;
+    .get(
+      params.viewerUid,
+      resolvedTargetUid,
+      resolvedTargetUid,
+      resolvedTargetHandle,
+      cutoff
+    ) as SqlRow | undefined;
+  if (recent) {
+    return { recorded: false, reason: 'deduplicated' };
+  }
+
+  const id = `pv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const viewedAt = new Date().toISOString();
+  const viewerName = String(
+    viewerAcct?.displayName || params.viewerName || params.viewerHandle
+  )
+    .trim()
+    .slice(0, 80);
+  const viewerAvatarUrl = String(
+    params.viewerAvatarUrl || viewerAcct?.avatarUrl || ''
+  )
+    .trim()
+    .slice(0, 1000);
 
   db.prepare(
     `INSERT INTO profile_views (
-      id, viewer_uid, viewer_handle, viewer_name, target_uid, target_handle, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      id, viewer_uid, viewer_handle, viewer_name, viewer_avatar_url, target_uid, target_handle, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    `pv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    id,
     params.viewerUid,
-    normalizeHandle(params.viewerHandle),
-    String(params.viewerName || params.viewerHandle).slice(0, 60),
-    params.targetUid || params.targetHandle,
-    normalizeHandle(params.targetHandle),
-    new Date().toISOString()
+    normViewerHandle,
+    viewerName,
+    viewerAvatarUrl,
+    resolvedTargetUid || resolvedTargetHandle,
+    resolvedTargetHandle,
+    viewedAt
   );
+
+  const shouldNotify =
+    Boolean(targetAcct?.uid) &&
+    targetAcct?.profileViewNotifications !== false &&
+    targetAcct?.profileViewsVisibility !== 'nobody';
+
+  return {
+    recorded: true,
+    resolvedTargetUid: targetAcct?.uid || undefined,
+    shouldNotify,
+    visitor: {
+      id,
+      viewerUid: params.viewerUid,
+      viewerHandle: normViewerHandle,
+      viewerName,
+      viewerAvatarUrl: viewerAvatarUrl || undefined,
+      targetUid: resolvedTargetUid || resolvedTargetHandle,
+      targetHandle: resolvedTargetHandle,
+      viewedAt,
+    },
+  };
+}
+
+export function listRecentProfileVisitorsForOwner(params: {
+  uid: string;
+  handle: string;
+  limit?: number;
+}): {
+  enabled: boolean;
+  visibility: 'everyone' | 'followers' | 'nobody';
+  notificationsEnabled: boolean;
+  visitors: ProfileVisitorRecord[];
+} {
+  const ownerAcct = getUserAccountByUid(params.uid);
+  const visibility = ownerAcct?.profileViewsVisibility ?? 'everyone';
+  const notificationsEnabled = ownerAcct?.profileViewNotifications !== false;
+  if (visibility === 'nobody') {
+    return {
+      enabled: false,
+      visibility,
+      notificationsEnabled,
+      visitors: [],
+    };
+  }
+  const safeLimit = Math.max(1, Math.min(100, Math.round(params.limit ?? 50)));
+  const normOwnerHandle = normalizeHandle(ownerAcct?.handle || params.handle);
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const rows = getSqlDb()
+    .prepare(
+      `SELECT pv.*, ua.avatar_url AS current_avatar_url, ua.display_name AS current_display_name,
+              ua.profile_views_visibility AS viewer_vis
+       FROM profile_views pv
+       LEFT JOIN user_accounts ua ON ua.uid = pv.viewer_uid
+       WHERE (pv.target_uid = ? OR lower(pv.target_handle) = ?)
+         AND pv.viewer_uid != ?
+         AND pv.created_at >= ?
+       ORDER BY pv.created_at DESC
+       LIMIT ?`
+    )
+    .all(params.uid, normOwnerHandle, params.uid, thirtyDaysAgo, safeLimit * 2) as SqlRow[];
+
+  const seen = new Set<string>();
+  const visitors: ProfileVisitorRecord[] = [];
+  for (const r of rows) {
+    const vUid = asStr(r.viewer_uid);
+    const vHandle = normalizeHandle(asStr(r.viewer_handle));
+    if (!vUid || seen.has(vUid)) continue;
+    if (isUserBlockedBetween(params.uid, vUid, normOwnerHandle, vHandle)) continue;
+    const viewerVis = asStr(r.viewer_vis, 'everyone');
+    if (viewerVis === 'nobody') continue;
+    if (viewerVis === 'followers' && !isFollowerRelationship(params.uid, vUid, vHandle)) continue;
+    if (visibility === 'followers' && !isFollowerRelationship(vUid, params.uid, normOwnerHandle)) continue;
+    seen.add(vUid);
+    const avatarUrl = asOptStr(r.current_avatar_url) || asOptStr(r.viewer_avatar_url);
+    visitors.push({
+      id: asStr(r.id),
+      viewerUid: vUid,
+      viewerHandle: vHandle,
+      viewerName: asStr(r.current_display_name) || asStr(r.viewer_name) || vHandle,
+      viewerAvatarUrl: avatarUrl || undefined,
+      targetUid: asStr(r.target_uid),
+      targetHandle: normalizeHandle(asStr(r.target_handle)),
+      viewedAt: asStr(r.created_at),
+    });
+    if (visitors.length >= safeLimit) break;
+  }
+
+  return {
+    enabled: true,
+    visibility,
+    notificationsEnabled,
+    visitors,
+  };
 }
 
 export function getCreatorRealAnalytics(

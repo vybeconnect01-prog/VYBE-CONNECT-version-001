@@ -638,12 +638,27 @@ export interface CommunityItem {
 export interface InboxNotification {
   id: number;
   serverId?: string;
-  category: 'dm' | 'social' | 'gift' | 'system' | 'security';
+  eventKey?: string;
+  category:
+    | 'dm'
+    | 'social'
+    | 'profile_view'
+    | 'gift'
+    | 'creator'
+    | 'wallet'
+    | 'account'
+    | 'system'
+    | 'security';
+  subCategory?: string;
+  title?: string;
   text: string;
   time: string;
   unread: boolean;
   threadId?: string;
   messageId?: string;
+  entityType?: string;
+  entityId?: string;
+  deepLink?: string;
   senderUid?: string;
   senderHandle?: string;
   senderName?: string;
@@ -1272,6 +1287,8 @@ export interface UserProfile {
   premiumTagline?: string;
   allowMessagesFrom: 'everyone' | 'followers' | 'nobody';
   profileVisibility: 'public' | 'followers';
+  profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+  profileViewNotifications?: boolean;
 }
 
 export interface AdminUserRecord {

@@ -683,6 +683,8 @@ interface SettingsAndHelpViewProps {
   onUpdatePrivacy: (patch: {
     allowMessagesFrom: UserProfile['allowMessagesFrom'];
     profileVisibility: UserProfile['profileVisibility'];
+    profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+    profileViewNotifications?: boolean;
     language: string;
   }) => void;
   onSubmitTicket: (payload: {
@@ -751,6 +753,12 @@ export function SettingsAndHelpView({
 }: SettingsAndHelpViewProps) {
   const [allowMessagesFrom, setAllowMessagesFrom] = useState(user.allowMessagesFrom);
   const [profileVisibility, setProfileVisibility] = useState(user.profileVisibility);
+  const [profileViewsVisibility, setProfileViewsVisibility] = useState<
+    'everyone' | 'followers' | 'nobody'
+  >(user.profileViewsVisibility ?? 'everyone');
+  const [profileViewNotifications, setProfileViewNotifications] = useState<boolean>(
+    user.profileViewNotifications !== false
+  );
   const [language, setLanguage] = useState(user.language);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
@@ -767,8 +775,16 @@ export function SettingsAndHelpView({
   useEffect(() => {
     setAllowMessagesFrom(user.allowMessagesFrom);
     setProfileVisibility(user.profileVisibility);
+    setProfileViewsVisibility(user.profileViewsVisibility ?? 'everyone');
+    setProfileViewNotifications(user.profileViewNotifications !== false);
     setLanguage(user.language);
-  }, [user.allowMessagesFrom, user.profileVisibility, user.language]);
+  }, [
+    user.allowMessagesFrom,
+    user.profileVisibility,
+    user.profileViewsVisibility,
+    user.profileViewNotifications,
+    user.language,
+  ]);
 
   if (mode === 'help') {
     return (
@@ -782,7 +798,13 @@ export function SettingsAndHelpView({
 
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
-    onUpdatePrivacy({ allowMessagesFrom, profileVisibility, language });
+    onUpdatePrivacy({
+      allowMessagesFrom,
+      profileVisibility,
+      profileViewsVisibility,
+      profileViewNotifications,
+      language,
+    });
     setPrivacyOpen(false);
   };
 
@@ -1123,6 +1145,45 @@ export function SettingsAndHelpView({
                         value={language}
                         onChange={(e) => setLanguage(e.target.value)}
                         className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label
+                        htmlFor="profile-views-vis"
+                        className="block text-[11px] font-semibold text-zinc-400 mb-1"
+                      >
+                        Profile View History Visibility
+                      </label>
+                      <select
+                        id="profile-views-vis"
+                        value={profileViewsVisibility}
+                        onChange={(e) =>
+                          setProfileViewsVisibility(
+                            e.target.value as 'everyone' | 'followers' | 'nobody'
+                          )
+                        }
+                        className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                      >
+                        <option value="everyone">Everyone</option>
+                        <option value="followers">Followers Only</option>
+                        <option value="nobody">Hidden (Off)</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface border border-white/10 mt-auto min-h-[36px]">
+                      <label
+                        htmlFor="profile-view-notifs"
+                        className="text-[11px] font-semibold text-zinc-300 cursor-pointer"
+                      >
+                        Profile view notifications
+                      </label>
+                      <input
+                        id="profile-view-notifs"
+                        type="checkbox"
+                        checked={profileViewNotifications}
+                        onChange={(e) => setProfileViewNotifications(e.target.checked)}
+                        className="accent-[#00F0FF] w-4 h-4 cursor-pointer"
                       />
                     </div>
                   </div>

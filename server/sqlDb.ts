@@ -1230,6 +1230,24 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'media_assets', 'storage_provider', "TEXT NOT NULL DEFAULT 'vybe_persistent_server'");
   ensureColumnExists(db, 'media_assets', 'category', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'post_comments', 'author_uid', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_notifications', 'event_key', 'TEXT');
+  ensureColumnExists(db, 'user_notifications', 'category', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_notifications', 'entity_type', 'TEXT');
+  ensureColumnExists(db, 'user_notifications', 'entity_id', 'TEXT');
+  ensureColumnExists(db, 'user_notifications', 'deep_link', 'TEXT');
+  ensureColumnExists(db, 'user_notifications', 'metadata_json', 'TEXT');
+  ensureColumnExists(db, 'profile_views', 'viewer_avatar_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'profile_views_visibility', "TEXT NOT NULL DEFAULT 'everyone'");
+  ensureColumnExists(db, 'user_accounts', 'profile_view_notifications', 'INTEGER NOT NULL DEFAULT 1');
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_notifs_uid_event_key
+      ON user_notifications(uid, event_key)
+      WHERE event_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_user_notifs_uid_kind_created
+      ON user_notifications(uid, kind, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_profile_views_viewer_target
+      ON profile_views(viewer_uid, target_uid, created_at DESC);
+  `);
 
   dbInstance = db;
   dbInstancePath = targetDbPath;

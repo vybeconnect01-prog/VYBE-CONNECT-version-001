@@ -124,6 +124,8 @@ import {
   getStoredSoundDetail,
   getStoredSoundFileInfo,
   getUnreadNotificationCountForUid,
+  deleteUserNotifications,
+  getUserAccountByHandle,
   getUserAccountByUid,
   getUserE2eePublicKeyBundle,
   getUserPresenceRecord,
@@ -148,6 +150,7 @@ import {
   listMaskedAdminUsers,
   listModerationReports,
   listPayoutReceiptsForUid,
+  listRecentProfileVisitorsForOwner,
   countServerSocialPostsForViewer,
   listServerSocialPosts,
   listServerSocialPostsForViewer,
@@ -666,9 +669,14 @@ export async function startServer(options?: StartServerOptions) {
         },
         data: {
           kind: notification.kind,
+          category: notification.category || notification.kind,
           notificationId: notification.id,
+          eventKey: notification.eventKey || '',
           threadId: notification.threadId || '',
           sourceMessageId: notification.sourceMessageId || '',
+          entityType: notification.entityType || '',
+          entityId: notification.entityId || '',
+          deepLink: notification.deepLink || '',
           senderHandle: notification.senderHandle || '',
           senderName: notification.senderName || '',
           senderAvatarUrl: notification.senderAvatarUrl || '',
@@ -689,6 +697,35 @@ export async function startServer(options?: StartServerOptions) {
     } catch {
       // FCM push is best-effort alongside WebSocket & browser Notification alerts
     }
+  }
+
+  /**
+   * Single trusted backend notification dispatcher.
+   * Persists idempotently, respects blocks/self-guards, pushes over WebSocket,
+   * and triggers best-effort FCM push notifications.
+   */
+  function notifyUserEvent(input: Parameters<typeof createUserNotification>[0]) {
+    try {
+      const { notification, created } = createUserNotification(input);
+      if (created && notification) {
+        const unreadTotal = getUnreadNotificationCountForUid(notification.uid);
+        dispatchUserNotificationWs?.(notification.uid, notification, unreadTotal);
+        void dispatchFcmPushToUid(notification.uid, notification, unreadTotal);
+      }
+      return { notification, created };
+    } catch (err) {
+      console.error(
+        '[Notifications][DispatchError]',
+        err instanceof Error ? err.message : err
+      );
+      return { notification: null, created: false };
+    }
+  }
+
+  function extractMentionHandles(text: string): string[] {
+    if (!text) return [];
+    const matches = text.match(/@([a-zA-Z0-9_.]{2,32})/g) || [];
+    return Array.from(new Set(matches.map((m) => m.toLowerCase()))).slice(0, 8);
   }
 
   const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
@@ -2827,6 +2864,138 @@ export async function startServer(options?: StartServerOptions) {
         res.status(404).json({ error: 'Post not found on server feed.' });
         return;
       }
+
+      // Emit trusted social notifications (never notify self; respect blocks & idempotency)
+      if (!updated.duplicateIgnored) {
+        const actorName =
+          acctRecord?.displayName ||
+          acctRecord?.handle?.replace(/^@/, '') ||
+          'Someone';
+        const actorHandle = acctRecord?.handle || '';
+        const actorAvatarUrl = acctRecord?.avatarUrl || '';
+        const postAuthorAcct =
+          (updated.authorUid ? getUserAccountByUid(updated.authorUid) : undefined) ||
+          getUserAccountByHandle(updated.authorHandle);
+        const postAuthorUid = postAuthorAcct?.uid || updated.authorUid;
+        const postSnippet = String(updated.caption || '').trim().slice(0, 60);
+
+        if (action === 'like' && updated.likedByMe && postAuthorUid && postAuthorUid !== uid) {
+          notifyUserEvent({
+            uid: postAuthorUid,
+            kind: 'social',
+            category: 'like',
+            eventKey: `like:${postId}:${uid}`,
+            senderUid: uid,
+            senderHandle: actorHandle,
+            senderName: actorName,
+            senderAvatarUrl: actorAvatarUrl,
+            entityType: 'post',
+            entityId: postId,
+            deepLink: `post:${postId}`,
+            title: `${actorName} liked your post`,
+            body: postSnippet ? `${actorName} liked "${postSnippet}"` : `${actorName} liked your post`,
+          });
+        } else if ((action === 'repost' && updated.repostedByMe) || action === 'share') {
+          if (postAuthorUid && postAuthorUid !== uid) {
+            notifyUserEvent({
+              uid: postAuthorUid,
+              kind: 'social',
+              category: action === 'repost' ? 'repost' : 'share',
+              eventKey: action === 'repost' ? `repost:${postId}:${uid}` : undefined,
+              dedupeWindowMs: action === 'share' ? 10 * 60_000 : undefined,
+              senderUid: uid,
+              senderHandle: actorHandle,
+              senderName: actorName,
+              senderAvatarUrl: actorAvatarUrl,
+              entityType: 'post',
+              entityId: postId,
+              deepLink: `post:${postId}`,
+              title: `${actorName} shared your post`,
+              body: postSnippet
+                ? `${actorName} ${action === 'repost' ? 'reposted' : 'shared'} "${postSnippet}"`
+                : `${actorName} ${action === 'repost' ? 'reposted' : 'shared'} your post`,
+            });
+          }
+        } else if (action === 'comment' && commentText) {
+          const latestComment =
+            updated.comments && updated.comments.length > 0
+              ? updated.comments[updated.comments.length - 1]
+              : undefined;
+          const commentId = latestComment?.id || `${Date.now()}`;
+          const preview = commentText.slice(0, 120);
+          const replyToHandle =
+            typeof req.body?.replyToHandle === 'string'
+              ? req.body.replyToHandle.trim()
+              : '';
+          const replyToAcct = replyToHandle ? getUserAccountByHandle(replyToHandle) : undefined;
+          const notifiedUids = new Set<string>();
+
+          if (replyToAcct?.uid && replyToAcct.uid !== uid) {
+            notifiedUids.add(replyToAcct.uid);
+            notifyUserEvent({
+              uid: replyToAcct.uid,
+              kind: 'social',
+              category: 'reply',
+              eventKey: `reply:${postId}:${commentId}:${replyToAcct.uid}`,
+              senderUid: uid,
+              senderHandle: actorHandle,
+              senderName: actorName,
+              senderAvatarUrl: actorAvatarUrl,
+              entityType: 'post',
+              entityId: postId,
+              deepLink: `post:${postId}`,
+              title: `${actorName} replied to your comment`,
+              body: `${actorName} replied: "${preview}"`,
+            });
+          }
+
+          if (postAuthorUid && postAuthorUid !== uid && !notifiedUids.has(postAuthorUid)) {
+            notifiedUids.add(postAuthorUid);
+            notifyUserEvent({
+              uid: postAuthorUid,
+              kind: 'social',
+              category: 'comment',
+              eventKey: `comment:${postId}:${commentId}:${postAuthorUid}`,
+              senderUid: uid,
+              senderHandle: actorHandle,
+              senderName: actorName,
+              senderAvatarUrl: actorAvatarUrl,
+              entityType: 'post',
+              entityId: postId,
+              deepLink: `post:${postId}`,
+              title: `${actorName} commented on your post`,
+              body: `${actorName}: "${preview}"`,
+            });
+          }
+
+          for (const mention of extractMentionHandles(commentText)) {
+            const mentionedAcct = getUserAccountByHandle(mention);
+            if (
+              mentionedAcct?.uid &&
+              mentionedAcct.uid !== uid &&
+              !notifiedUids.has(mentionedAcct.uid)
+            ) {
+              notifiedUids.add(mentionedAcct.uid);
+              notifyUserEvent({
+                uid: mentionedAcct.uid,
+                kind: 'social',
+                category: 'mention',
+                eventKey: `mention:${postId}:${commentId}:${mentionedAcct.uid}`,
+                senderUid: uid,
+                senderHandle: actorHandle,
+                senderName: actorName,
+                senderAvatarUrl: actorAvatarUrl,
+                entityType: 'post',
+                entityId: postId,
+                deepLink: `post:${postId}`,
+                title: `${actorName} mentioned you`,
+                body: `${actorName} mentioned you in a comment: "${preview}"`,
+              });
+            }
+          }
+        }
+      }
+
       res.json({ post: updated });
     }
   );
@@ -2884,6 +3053,31 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       invalidateUserRecommendationCache(uid);
+      if (result.following) {
+        const followerAcct = getUserAccountByUid(uid);
+        const targetAcct = getUserAccountByHandle(targetHandle);
+        if (targetAcct?.uid && targetAcct.uid !== uid) {
+          const followerName =
+            followerAcct?.displayName ||
+            followerAcct?.handle?.replace(/^@/, '') ||
+            'Someone';
+          notifyUserEvent({
+            uid: targetAcct.uid,
+            kind: 'social',
+            category: 'follow',
+            eventKey: `follow:${uid}:${targetAcct.uid}`,
+            senderUid: uid,
+            senderHandle: followerAcct?.handle || '',
+            senderName: followerName,
+            senderAvatarUrl: followerAcct?.avatarUrl || '',
+            entityType: 'profile',
+            entityId: uid,
+            deepLink: `profile:${followerAcct?.handle || uid}`,
+            title: `${followerName} started following you`,
+            body: `${followerName} (${followerAcct?.handle || 'member'}) started following you`,
+          });
+        }
+      }
       res.json(result);
     }
   );
@@ -3204,8 +3398,9 @@ export async function startServer(options?: StartServerOptions) {
       });
       if (!duplicate) {
         dispatchDirectMessageWs?.(msg);
-        if (!msg.threadId.startsWith('grp-') && msg.recipientUid && msg.recipientUid !== uid) {
+        if (msg.recipientUid && msg.recipientUid !== uid) {
           const senderAcct = getUserAccountByUid(uid);
+          const recipientAcct = getUserAccountByUid(msg.recipientUid);
           const senderName =
             senderAcct?.displayName || msg.senderHandle.replace(/^@/, '') || 'Member';
           const preview = buildDmNotificationPreview({
@@ -3215,23 +3410,26 @@ export async function startServer(options?: StartServerOptions) {
             durationSec: msg.durationSec,
             isE2ee: Boolean(msg.e2eeVersion),
           });
-          const { notification, created } = createUserNotification({
+          const isGroup = msg.threadId.startsWith('grp-');
+          const isRequest =
+            !isGroup &&
+            recipientAcct?.allowMessagesFrom === 'followers';
+          notifyUserEvent({
             uid: msg.recipientUid,
             kind: 'dm',
+            category: isGroup ? 'group_message' : isRequest ? 'message_request' : 'dm',
             senderUid: uid,
             senderHandle: msg.senderHandle,
             senderName,
             senderAvatarUrl: senderAcct?.avatarUrl || '',
             threadId: msg.conversationId || msg.threadId,
             sourceMessageId: msg.id,
-            title: senderName,
+            entityType: 'thread',
+            entityId: msg.conversationId || msg.threadId,
+            deepLink: `thread:${msg.conversationId || msg.threadId}`,
+            title: isGroup ? `${senderName} in group chat` : isRequest ? `Message request from ${senderName}` : senderName,
             body: preview,
           });
-          if (created && notification) {
-            const unreadTotal = getUnreadNotificationCountForUid(msg.recipientUid);
-            dispatchUserNotificationWs?.(msg.recipientUid, notification, unreadTotal);
-            void dispatchFcmPushToUid(msg.recipientUid, notification, unreadTotal);
-          }
         }
       }
       res.status(duplicate ? 200 : 201).json({ message: msg, duplicate });
@@ -3249,9 +3447,21 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const limit = Number(req.query.limit ?? 80);
+      const rawFilter = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
+      const rawKind = typeof req.query.kind === 'string' ? req.query.kind.trim() : undefined;
+      const notifications = listUserNotificationsForUid(
+        uid,
+        Number.isFinite(limit) ? limit : 80,
+        {
+          kind: rawFilter === 'profile_view' ? 'profile_view' : rawKind,
+          unreadOnly: rawFilter === 'unread',
+          readOnly: rawFilter === 'read',
+        }
+      );
+      const unreadTotal = getUnreadNotificationCountForUid(uid);
       res.json({
-        notifications: listUserNotificationsForUid(uid, Number.isFinite(limit) ? limit : 80),
-        unreadTotal: getUnreadNotificationCountForUid(uid),
+        notifications,
+        unreadTotal,
       });
     }
   );
@@ -3267,6 +3477,7 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim().slice(0, 128) : undefined;
+      const kind = typeof req.body?.kind === 'string' ? req.body.kind.trim().slice(0, 40) : undefined;
       const all = req.body?.all === true;
       const notificationIds = Array.isArray(req.body?.notificationIds)
         ? (req.body.notificationIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
@@ -3274,12 +3485,69 @@ export async function startServer(options?: StartServerOptions) {
       const result = markUserNotificationsRead({
         uid,
         threadId,
+        kind,
         notificationIds,
         all,
       });
       dispatchNotificationsReadWs?.(uid, {
         threadId,
         updatedIds: result.updatedIds,
+        unreadTotal: result.unreadTotal,
+        all,
+      });
+      res.json({ ok: true, ...result });
+    }
+  );
+
+  app.delete(
+    '/api/notifications/:id',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'Notification ID is required.' });
+        return;
+      }
+      const result = deleteUserNotifications({ uid, notificationIds: [id] });
+      dispatchNotificationsReadWs?.(uid, {
+        updatedIds: result.deletedIds,
+        unreadTotal: result.unreadTotal,
+        all: false,
+      });
+      res.json({ ok: true, ...result });
+    }
+  );
+
+  app.delete(
+    '/api/notifications',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const mode = typeof req.query.mode === 'string' ? req.query.mode : req.body?.mode;
+      const readOnly = mode === 'read' || req.body?.readOnly === true;
+      const all = !readOnly && (mode === 'all' || req.body?.all === true);
+      const notificationIds = Array.isArray(req.body?.notificationIds)
+        ? (req.body.notificationIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
+        : undefined;
+      const result = deleteUserNotifications({
+        uid,
+        notificationIds,
+        readOnly,
+        all: all || (!readOnly && !notificationIds?.length),
+      });
+      dispatchNotificationsReadWs?.(uid, {
+        updatedIds: result.deletedIds,
         unreadTotal: result.unreadTotal,
         all,
       });
@@ -3549,6 +3817,29 @@ export async function startServer(options?: StartServerOptions) {
         res.status(400).json({ error: result.error || 'Could not send friend request.' });
         return;
       }
+      const targetAcct =
+        (body.targetUid ? getUserAccountByUid(body.targetUid) : undefined) ||
+        getUserAccountByHandle(targetHandle);
+      if (targetAcct?.uid && targetAcct.uid !== uid) {
+        const senderAcct = getUserAccountByUid(uid);
+        const senderName =
+          senderAcct?.displayName || body.displayName || callerHandle.replace(/^@/, '') || 'Member';
+        notifyUserEvent({
+          uid: targetAcct.uid,
+          kind: 'social',
+          category: 'friend_request',
+          eventKey: `friend_req:${result.requestId || `${uid}:${targetAcct.uid}`}`,
+          senderUid: uid,
+          senderHandle: senderAcct?.handle || callerHandle,
+          senderName,
+          senderAvatarUrl: senderAcct?.avatarUrl || '',
+          entityType: 'profile',
+          entityId: uid,
+          deepLink: `profile:${senderAcct?.handle || callerHandle}`,
+          title: 'New connection request',
+          body: `${senderName} sent you a connection request`,
+        });
+      }
       res.json({
         ok: true,
         status: result.status,
@@ -3592,6 +3883,25 @@ export async function startServer(options?: StartServerOptions) {
       if (!result.ok) {
         res.status(400).json({ error: result.error || 'Unable to update friend request.' });
         return;
+      }
+      if (body.action === 'accept' && result.requesterUid && result.requesterUid !== uid) {
+        const accepterAcct = getUserAccountByUid(uid);
+        const accepterName = accepterAcct?.displayName || callerHandle.replace(/^@+/, '');
+        notifyUserEvent({
+          uid: result.requesterUid,
+          kind: 'social',
+          category: 'friend_accepted',
+          eventKey: `friend_accept:${body.requestId}`,
+          senderUid: uid,
+          senderHandle: callerHandle,
+          senderName: accepterName,
+          senderAvatarUrl: accepterAcct?.avatarUrl,
+          entityType: 'profile',
+          entityId: callerHandle,
+          deepLink: `profile:${callerHandle}`,
+          title: 'Friend request accepted',
+          body: `${accepterName} accepted your friend request.`,
+        });
       }
       res.json({
         ok: true,
@@ -3825,6 +4135,21 @@ export async function startServer(options?: StartServerOptions) {
         res.status(400).json({ error: 'Invalid profileVisibility preference.' });
         return;
       }
+      const rawProfileViewsVis = req.body?.profileViewsVisibility;
+      const profileViewsVisibility =
+        rawProfileViewsVis === 'everyone' ||
+        rawProfileViewsVis === 'followers' ||
+        rawProfileViewsVis === 'nobody'
+          ? rawProfileViewsVis
+          : undefined;
+      if (rawProfileViewsVis !== undefined && !profileViewsVisibility) {
+        res.status(400).json({ error: 'Invalid profileViewsVisibility preference.' });
+        return;
+      }
+      const profileViewNotifications =
+        typeof req.body?.profileViewNotifications === 'boolean'
+          ? req.body.profileViewNotifications
+          : undefined;
       const language =
         typeof req.body?.language === 'string' && req.body.language.trim().length > 0
           ? req.body.language.trim().slice(0, 40)
@@ -3846,6 +4171,8 @@ export async function startServer(options?: StartServerOptions) {
         interests: Array.isArray(req.body?.interests) ? req.body.interests : undefined,
         allowMessagesFrom,
         profileVisibility,
+        profileViewsVisibility,
+        profileViewNotifications,
         language,
         isOfficialVerifiedEmail: isOfficialAdmin,
       });
@@ -4049,6 +4376,38 @@ export async function startServer(options?: StartServerOptions) {
         if (result.giftEvent.contextId && result.giftEvent.contextId !== 'global-live') {
           broadcastToRoom(result.giftEvent.contextId, deliveryPayload);
         }
+        const recipAcct =
+          (result.giftEvent.recipientUid
+            ? getUserAccountByUid(result.giftEvent.recipientUid)
+            : undefined) || getUserAccountByHandle(result.giftEvent.recipientHandle);
+        const senderAcct = getUserAccountByUid(uid);
+        const senderName =
+          senderAcct?.displayName ||
+          result.giftEvent.senderHandle.replace(/^@/, '') ||
+          'Supporter';
+        if (recipAcct?.uid && recipAcct.uid !== uid) {
+          notifyUserEvent({
+            uid: recipAcct.uid,
+            kind: 'gift',
+            category: 'gift_received',
+            eventKey: `gift:${result.giftEvent.id}`,
+            senderUid: uid,
+            senderHandle: result.giftEvent.senderHandle,
+            senderName,
+            senderAvatarUrl: senderAcct?.avatarUrl || '',
+            entityType: 'gift',
+            entityId: result.giftEvent.id,
+            deepLink: 'wallet',
+            metadata: {
+              giftId: result.giftEvent.giftId,
+              giftName: result.giftEvent.giftName,
+              quantity: result.giftEvent.quantity,
+              creatorShareKes: result.giftEvent.creatorShareKes,
+            },
+            title: `${resolvedGift?.emoji || '🎁'} Gift received from ${senderName}`,
+            body: `${senderName} sent ${result.giftEvent.quantity}x ${result.giftEvent.giftName} (+KES ${Number(result.giftEvent.creatorShareKes || 0).toFixed(2)} creator earnings)`,
+          });
+        }
       }
 
       res.json({
@@ -4158,6 +4517,25 @@ export async function startServer(options?: StartServerOptions) {
           wallet: result.wallet,
         });
         return;
+      }
+      if (result.session && result.session.recipientUid && result.session.recipientUid !== uid) {
+        const callerAcct = getUserAccountByUid(uid);
+        const callerName = callerAcct?.displayName || wallet.handle.replace(/^@/, '') || 'Member';
+        notifyUserEvent({
+          uid: result.session.recipientUid,
+          kind: 'dm',
+          category: 'incoming_call',
+          eventKey: `call_start:${result.session.id}`,
+          senderUid: uid,
+          senderHandle: wallet.handle,
+          senderName: callerName,
+          senderAvatarUrl: callerAcct?.avatarUrl || '',
+          entityType: 'call',
+          entityId: result.session.id,
+          deepLink: 'inbox',
+          title: `Incoming ${callType === 'voice' ? 'voice' : 'video'} call`,
+          body: `${callerName} is calling you`,
+        });
       }
       res.json({ ok: true, session: result.session, wallet: result.wallet });
     }
@@ -4277,6 +4655,33 @@ export async function startServer(options?: StartServerOptions) {
       if (!result.ok) {
         res.status(result.statusCode || 400).json({ error: result.error });
         return;
+      }
+      if (
+        result.session &&
+        (finalStatus === 'unanswered' || finalStatus === 'rejected') &&
+        result.session.recipientUid &&
+        result.session.recipientUid !== result.session.callerUid
+      ) {
+        const callerAcct = getUserAccountByUid(result.session.callerUid);
+        const callerName =
+          callerAcct?.displayName ||
+          result.session.callerHandle.replace(/^@/, '') ||
+          'Member';
+        notifyUserEvent({
+          uid: result.session.recipientUid,
+          kind: 'dm',
+          category: 'missed_call',
+          eventKey: `call_missed:${result.session.id}`,
+          senderUid: result.session.callerUid,
+          senderHandle: result.session.callerHandle,
+          senderName: callerName,
+          senderAvatarUrl: callerAcct?.avatarUrl || '',
+          entityType: 'call',
+          entityId: result.session.id,
+          deepLink: 'inbox',
+          title: `Missed ${result.session.callType === 'voice' ? 'voice' : 'video'} call`,
+          body: `You missed a call from ${callerName}`,
+        });
       }
       res.json({ ok: true, session: result.session, wallet: result.wallet });
     }
@@ -5022,6 +5427,35 @@ export async function startServer(options?: StartServerOptions) {
           uid,
           req.authUser?.email
         );
+        const ref = String(req.params.reference || '').trim();
+        const bodyObj = result.body as { verified?: boolean; status?: string; coinsCredited?: number; amountKes?: number; error?: string };
+        if (bodyObj?.verified) {
+          notifyUserEvent({
+            uid,
+            kind: 'wallet',
+            category: 'coin_purchase',
+            eventKey: `paystack_ok:${ref}`,
+            entityType: 'transaction',
+            entityId: ref,
+            deepLink: 'wallet',
+            bypassBlockCheck: true,
+            title: 'Coin purchase verified',
+            body: `Your Paystack payment (${ref}) was verified${bodyObj.coinsCredited ? ` · +${bodyObj.coinsCredited} VC credited` : ''}.`,
+          });
+        } else if (bodyObj?.status === 'failed') {
+          notifyUserEvent({
+            uid,
+            kind: 'wallet',
+            category: 'payment_failed',
+            eventKey: `paystack_fail:${ref}`,
+            entityType: 'transaction',
+            entityId: ref,
+            deepLink: 'wallet',
+            bypassBlockCheck: true,
+            title: 'Payment failed',
+            body: bodyObj.error || `Your Paystack payment (${ref}) could not be completed.`,
+          });
+        }
         res.status(result.httpStatus).type('application/json').json(result.body);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Unexpected error';
@@ -5104,6 +5538,35 @@ export async function startServer(options?: StartServerOptions) {
           uid,
           req.authUser?.email
         );
+        const orderId = String(req.params.orderId || '').trim();
+        const bodyObj = result.body as { verified?: boolean; status?: string; coinsCredited?: number; error?: string };
+        if (bodyObj?.verified) {
+          notifyUserEvent({
+            uid,
+            kind: 'wallet',
+            category: 'coin_purchase',
+            eventKey: `paypal_ok:${orderId}`,
+            entityType: 'transaction',
+            entityId: orderId,
+            deepLink: 'wallet',
+            bypassBlockCheck: true,
+            title: 'Coin purchase verified',
+            body: `Your PayPal payment (${orderId}) was verified${bodyObj.coinsCredited ? ` · +${bodyObj.coinsCredited} VC credited` : ''}.`,
+          });
+        } else if (bodyObj?.status === 'failed') {
+          notifyUserEvent({
+            uid,
+            kind: 'wallet',
+            category: 'payment_failed',
+            eventKey: `paypal_fail:${orderId}`,
+            entityType: 'transaction',
+            entityId: orderId,
+            deepLink: 'wallet',
+            bypassBlockCheck: true,
+            title: 'Payment failed',
+            body: bodyObj.error || `Your PayPal payment (${orderId}) could not be completed.`,
+          });
+        }
         res.status(result.httpStatus).json(result.body);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unexpected error';
@@ -5154,6 +5617,18 @@ export async function startServer(options?: StartServerOptions) {
         paymentStatus: 'cancelled',
         verificationStatus: 'cancelled',
         failureReason: reason || 'Cancelled at payment checkout',
+      });
+      notifyUserEvent({
+        uid,
+        kind: 'wallet',
+        category: 'payment_failed',
+        eventKey: `pay_cancel:${tx.reference}`,
+        entityType: 'transaction',
+        entityId: tx.reference,
+        deepLink: 'wallet',
+        bypassBlockCheck: true,
+        title: 'Payment cancelled',
+        body: `Transaction ${tx.reference} was cancelled. No coins were credited.`,
       });
       res.json({ cancelled: true, found: true, transaction: updated });
     }
@@ -5385,6 +5860,21 @@ export async function startServer(options?: StartServerOptions) {
         deviceId: sanitizeDeviceId(req.header('X-Vybe-Device-Id') || req.body?.deviceId),
         ipHash: hashIpAddress(req.ip),
         eventType,
+      });
+      notifyUserEvent({
+        uid,
+        kind: 'security',
+        category: eventType === 'register' ? 'account_created' : 'new_login',
+        eventKey: `auth_${eventType}:${uid}:${new Date().toISOString().slice(0, 13)}`,
+        entityType: 'account',
+        entityId: uid,
+        deepLink: 'settings',
+        bypassBlockCheck: true,
+        title: eventType === 'register' ? 'Welcome to Vybe Connect' : 'New sign-in detected',
+        body:
+          eventType === 'register'
+            ? 'Your Vybe Connect account is ready. Review your privacy and security settings anytime.'
+            : 'A sign-in to your Vybe Connect account was just recorded.',
       });
       res.json({ ok: true, ...outcome });
     }
@@ -5864,6 +6354,21 @@ export async function startServer(options?: StartServerOptions) {
         targetId: String(req.params.uid),
         details: { status },
       });
+      notifyUserEvent({
+        uid: String(req.params.uid),
+        kind: 'account',
+        category: 'account_status',
+        eventKey: `acct_status:${String(req.params.uid)}:${status}:${Date.now()}`,
+        entityType: 'account',
+        entityId: String(req.params.uid),
+        deepLink: 'settings',
+        bypassBlockCheck: true,
+        title: status === 'suspended' ? 'Account suspended' : 'Account reactivated',
+        body:
+          status === 'suspended'
+            ? 'Your account has been suspended by moderation. Contact support if you believe this is an error.'
+            : 'Your Vybe Connect account is active again.',
+      });
       res.json({ user: updated });
     }
   );
@@ -5922,6 +6427,20 @@ export async function startServer(options?: StartServerOptions) {
           targetHandle: result.user.handle,
         },
       });
+      notifyUserEvent({
+        uid: targetUid,
+        kind: 'account',
+        category: 'verification',
+        eventKey: `verified:${targetUid}:${nextVerified}:${Date.now()}`,
+        entityType: 'profile',
+        entityId: targetUid,
+        deepLink: 'profile',
+        bypassBlockCheck: true,
+        title: nextVerified ? 'Account verified' : 'Verification updated',
+        body: nextVerified
+          ? 'Your Vybe Connect profile has received a verified badge.'
+          : 'Your account verification badge status has been updated.',
+      });
       res.json({ user: result.user });
     }
   );
@@ -5952,6 +6471,21 @@ export async function startServer(options?: StartServerOptions) {
         targetType: 'user_account',
         targetId: String(req.params.uid),
         details: { status, reason: req.body?.reason || '' },
+      });
+      notifyUserEvent({
+        uid: String(req.params.uid),
+        kind: 'account',
+        category: 'kyc_update',
+        eventKey: `kyc:${String(req.params.uid)}:${status}:${Date.now()}`,
+        entityType: 'account',
+        entityId: String(req.params.uid),
+        deepLink: 'wallet',
+        bypassBlockCheck: true,
+        title: status === 'verified' ? 'Creator verification approved' : 'Creator verification needs attention',
+        body:
+          status === 'verified'
+            ? 'Your creator identity verification has been approved. Payouts are now enabled.'
+            : `Your creator identity verification was not approved${req.body?.reason ? `: ${String(req.body.reason).slice(0, 120)}` : '.'}`,
       });
       res.json({ user: updated });
     }
@@ -6430,6 +6964,30 @@ export async function startServer(options?: StartServerOptions) {
         res.status(400).json({ error: result.error || 'Unable to update withdrawal status.' });
         return;
       }
+      if (result.receipt?.uid) {
+        const statusLabel =
+          mappedTarget === 'completed'
+            ? 'completed'
+            : mappedTarget === 'failed'
+            ? 'rejected'
+            : mappedTarget === 'processing'
+            ? 'processing'
+            : mappedTarget === 'under_review'
+            ? 'under review'
+            : mappedTarget;
+        notifyUserEvent({
+          uid: result.receipt.uid,
+          kind: 'wallet',
+          category: `withdrawal_${mappedTarget}`,
+          eventKey: `withdrawal:${result.receipt.reference}:${mappedTarget}`,
+          entityType: 'withdrawal',
+          entityId: result.receipt.reference,
+          deepLink: 'wallet',
+          bypassBlockCheck: true,
+          title: `Withdrawal ${statusLabel}`,
+          body: `Your withdrawal ${result.receipt.reference} (KES ${Number(result.receipt.amountKes || 0).toFixed(2)}) is now ${statusLabel}.`,
+        });
+      }
       res.json({ receipt: result.receipt, wallet: result.wallet, auditLog: result.auditLog });
     }
   );
@@ -6458,6 +7016,23 @@ export async function startServer(options?: StartServerOptions) {
       if (!result.ok) {
         res.status(result.statusCode || 400).json({ error: result.error });
         return;
+      }
+      if (result.transaction?.uid) {
+        notifyUserEvent({
+          uid: result.transaction.uid,
+          kind: 'wallet',
+          category: decision === 'approved' ? 'wallet_credit' : 'payment_failed',
+          eventKey: `deposit_review:${result.transaction.reference}:${decision}`,
+          entityType: 'transaction',
+          entityId: result.transaction.reference,
+          deepLink: 'wallet',
+          bypassBlockCheck: true,
+          title: decision === 'approved' ? 'Deposit credited' : 'Deposit rejected',
+          body:
+            decision === 'approved'
+              ? `Your deposit ${result.transaction.reference} was approved and credited to your wallet.`
+              : `Your deposit ${result.transaction.reference} was rejected${req.body?.reason ? `: ${String(req.body.reason).slice(0, 120)}` : '.'}`,
+        });
       }
       res.json({
         ok: true,
@@ -6957,6 +7532,18 @@ export async function startServer(options?: StartServerOptions) {
         res.status(400).json({ error: result.error || 'Invalid 2FA verification code.' });
         return;
       }
+      notifyUserEvent({
+        uid,
+        kind: 'security',
+        category: 'security_2fa',
+        eventKey: `2fa_enabled:${uid}:${Date.now()}`,
+        entityType: 'account',
+        entityId: uid,
+        deepLink: 'settings',
+        bypassBlockCheck: true,
+        title: 'Two-factor authentication enabled',
+        body: 'Two-factor authentication is now active on your Vybe Connect account.',
+      });
       res.json({
         status: getPublicBiometricStatus(uid),
         loginProof: issueBiometricProofToken(uid, 'login'),
@@ -6986,6 +7573,18 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const status = disableUserTotp2fa(uid);
+      notifyUserEvent({
+        uid,
+        kind: 'security',
+        category: 'security_2fa_disabled',
+        eventKey: `2fa_disabled:${uid}:${Math.floor(Date.now() / 60_000)}`,
+        entityType: 'settings',
+        entityId: 'security',
+        deepLink: 'settings',
+        bypassBlockCheck: true,
+        title: 'Two-factor authentication disabled',
+        body: 'Two-factor authentication was turned off for your account. If this was not you, re-enable it immediately.',
+      });
       res.json({ status });
     }
   );
@@ -7515,6 +8114,24 @@ export async function startServer(options?: StartServerOptions) {
             dispatchNote = dispatch.error || 'Queued for admin review (PayPal payout deferred).';
           }
         }
+      }
+
+      if (!creation.duplicate) {
+        notifyUserEvent({
+          uid,
+          kind: 'wallet',
+          category: `withdrawal_${finalReceipt.status}`,
+          eventKey: `withdrawal:${finalReceipt.reference}:${finalReceipt.status}`,
+          entityType: 'withdrawal',
+          entityId: finalReceipt.reference,
+          deepLink: 'wallet',
+          bypassBlockCheck: true,
+          title:
+            finalReceipt.status === 'processing'
+              ? 'Withdrawal processing'
+              : 'Withdrawal submitted',
+          body: `Your withdrawal request ${finalReceipt.reference} for KES ${Number(finalReceipt.amountKes || 0).toFixed(2)} is ${finalReceipt.status.replace('_', ' ')}.`,
+        });
       }
 
       res.status(creation.duplicate ? 200 : 201).json({
@@ -9389,9 +10006,8 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
-  app.post(
-    '/api/profile/visit',
-    createRateLimiter(40, 60_000),
+  app.get(
+    '/api/profile/views',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -9403,23 +10019,75 @@ export async function startServer(options?: StartServerOptions) {
         uid,
         req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
       );
-      const targetHandle = String(req.body?.targetHandle || '').trim();
-      const targetUid = String(req.body?.targetUid || targetHandle).trim();
-      if (!targetHandle) {
-        res.status(400).json({ error: 'targetHandle is required.' });
+      const limit = Number(req.query.limit ?? 50);
+      const history = listRecentProfileVisitorsForOwner({
+        uid,
+        handle: acct.handle,
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      res.json(history);
+    }
+  );
+
+  app.post(
+    '/api/profile/visit',
+    createRateLimiter(40, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      recordProfileVisit({
+      const viewerAcct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const viewerProfile = getUserAccountByUid(uid);
+      const targetHandle = String(req.body?.targetHandle || '').trim();
+      const targetUid = String(req.body?.targetUid || '').trim();
+      if (!targetHandle && !targetUid) {
+        res.status(400).json({ error: 'targetHandle or targetUid is required.' });
+        return;
+      }
+      const visitResult = recordProfileVisit({
         viewerUid: uid,
-        viewerHandle: acct.handle,
+        viewerHandle: viewerProfile?.handle || viewerAcct.handle,
         viewerName:
-          typeof req.body?.viewerName === 'string' && req.body.viewerName.trim()
+          viewerProfile?.displayName ||
+          (typeof req.body?.viewerName === 'string' && req.body.viewerName.trim()
             ? req.body.viewerName.trim()
-            : acct.handle,
-        targetUid,
-        targetHandle,
+            : viewerAcct.handle.replace(/^@/, '')),
+        viewerAvatarUrl: viewerProfile?.avatarUrl || '',
+        targetUid: targetUid || undefined,
+        targetHandle: targetHandle || targetUid,
       });
-      res.json({ ok: true });
+
+      if (visitResult.recorded && visitResult.shouldNotify && visitResult.resolvedTargetUid && visitResult.visitor) {
+        const windowBucket = Math.floor(Date.now() / (30 * 60 * 1000));
+        notifyUserEvent({
+          uid: visitResult.resolvedTargetUid,
+          kind: 'profile_view',
+          category: 'profile_view',
+          eventKey: `profile_view:${uid}:${visitResult.resolvedTargetUid}:${windowBucket}`,
+          senderUid: uid,
+          senderHandle: visitResult.visitor.viewerHandle,
+          senderName: visitResult.visitor.viewerName,
+          senderAvatarUrl: visitResult.visitor.viewerAvatarUrl || '',
+          entityType: 'profile',
+          entityId: uid,
+          deepLink: `profile:${visitResult.visitor.viewerHandle}`,
+          dedupeWindowMs: 30 * 60 * 1000,
+          title: `${visitResult.visitor.viewerName} viewed your profile`,
+          body: `${visitResult.visitor.viewerName} (${visitResult.visitor.viewerHandle}) viewed your profile`,
+        });
+      }
+
+      res.json({
+        ok: true,
+        recorded: visitResult.recorded,
+        reason: visitResult.reason,
+      });
     }
   );
 

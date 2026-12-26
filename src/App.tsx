@@ -201,7 +201,12 @@ import {
   updatePublicProfileInFirestore,
   upsertGiftCatalogItemToFirestore,
   upsertMatchInFirestore,
+  deleteFirestoreNotification,
+  markFirestoreNotificationRead,
+  subscribeToUserNotificationsInFirestore,
+  updateProfileViewPrivacyInFirestore,
   type FirestoreDirectMessageRecord,
+  type FirestoreNotificationDoc,
 } from './lib/vybeFirestore';
 import { createWalletSyncController } from './lib/walletSync';
 import {
@@ -1021,9 +1026,11 @@ export default function App() {
     avatarUrl?: string;
     initials: string;
     threadId?: string;
+    notification?: InboxNotification;
   } | null>(null);
   const inAppNotifTimerRef = useRef<number | null>(null);
   const notifiedMessageKeysRef = useRef<Set<string>>(new Set());
+  const recordedProfileVisitsRef = useRef<Map<string, number>>(new Map());
   const inFlightGiftSendRef = useRef<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -1104,7 +1111,7 @@ export default function App() {
       : 'unsupported'
   );
   const [inboxDrawerRequest, setInboxDrawerRequest] = useState<{
-    mode: 'none' | 'activity' | 'system';
+    mode: 'none' | 'activity' | 'system' | 'profile_views' | 'all';
     seq: number;
   }>({ mode: 'none', seq: 0 });
   const [pendingInboxThread, setPendingInboxThread] = useState<{
@@ -1314,6 +1321,7 @@ export default function App() {
       avatarUrl?: string;
       initials?: string;
       threadId?: string;
+      notification?: InboxNotification;
       openOnDevice?: boolean;
     }) => {
       if (!params.dedupKey || notifiedMessageKeysRef.current.has(params.dedupKey)) {
@@ -1339,6 +1347,7 @@ export default function App() {
         avatarUrl: params.avatarUrl,
         initials: params.initials || getInitials(params.title || 'VC'),
         threadId: params.threadId,
+        notification: params.notification,
       });
       if (inAppNotifTimerRef.current) window.clearTimeout(inAppNotifTimerRef.current);
       inAppNotifTimerRef.current = window.setTimeout(() => {
@@ -1374,6 +1383,111 @@ export default function App() {
     []
   );
 
+  const normalizeNotificationCategory = useCallback(
+    (rawKind?: string): InboxNotification['category'] => {
+      switch (rawKind) {
+        case 'dm':
+        case 'social':
+        case 'profile_view':
+        case 'gift':
+        case 'creator':
+        case 'wallet':
+        case 'account':
+        case 'system':
+        case 'security':
+          return rawKind;
+        default:
+          return 'social';
+      }
+    },
+    []
+  );
+
+  const mapRawNotificationRecord = useCallback(
+    (
+      n: {
+        id?: string;
+        kind?: string;
+        category?: string;
+        eventKey?: string;
+        senderUid?: string;
+        senderHandle?: string;
+        senderName?: string;
+        senderAvatarUrl?: string;
+        threadId?: string;
+        sourceMessageId?: string;
+        entityType?: string;
+        entityId?: string;
+        deepLink?: string;
+        title?: string;
+        body?: string;
+        read?: boolean;
+        createdAt?: string;
+      },
+      idx = 0
+    ): InboxNotification => {
+      const notifId = String(n.id || '');
+      const ms = n.createdAt ? Date.parse(n.createdAt) || Date.now() - idx : Date.now() - idx;
+      const numericId =
+        Math.abs(
+          (notifId || n.eventKey || n.sourceMessageId || String(ms))
+            .split('')
+            .reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0)
+        ) || ms + idx;
+      const category = normalizeNotificationCategory(n.kind);
+      return {
+        id: numericId,
+        serverId: notifId || undefined,
+        eventKey: n.eventKey,
+        category,
+        subCategory: n.category,
+        title: n.title,
+        text:
+          category === 'dm' && n.senderName
+            ? `${n.senderName}: ${n.body || ''}`
+            : n.body || n.title || 'New notification',
+        time: new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        unread: !n.read,
+        threadId: n.threadId,
+        messageId: n.sourceMessageId,
+        entityType: n.entityType,
+        entityId: n.entityId,
+        deepLink: n.deepLink,
+        senderUid: n.senderUid,
+        senderHandle: n.senderHandle,
+        senderName: n.senderName,
+        senderAvatarUrl: n.senderAvatarUrl,
+        createdAtMs: ms,
+      };
+    },
+    [normalizeNotificationCategory]
+  );
+
+  const mergeNotificationLists = useCallback(
+    (incoming: InboxNotification[], prev: InboxNotification[]): InboxNotification[] => {
+      const byKey = new Map<string, InboxNotification>();
+      const getDedupKeys = (item: InboxNotification) => {
+        const keys: string[] = [];
+        if (item.serverId) keys.push(`sid:${item.serverId}`);
+        if (item.eventKey) keys.push(`ev:${item.eventKey}`);
+        if (item.messageId) keys.push(`msg:${item.messageId}`);
+        if (keys.length === 0) keys.push(`id:${item.id}`);
+        return keys;
+      };
+      const seen = new Set<string>();
+      for (const item of [...incoming, ...prev]) {
+        const keys = getDedupKeys(item);
+        if (keys.some((k) => seen.has(k))) continue;
+        for (const k of keys) seen.add(k);
+        byKey.set(keys[0], item);
+      }
+      return Array.from(byKey.values())
+        .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0))
+        .slice(0, 120);
+    },
+    []
+  );
+
   const hydrateUserNotifications = useCallback(
     async (authUser: FirebaseUser | null = auth.currentUser) => {
       if (!authUser) return;
@@ -1387,13 +1501,18 @@ export default function App() {
         const data = (await res.json()) as {
           notifications?: Array<{
             id: string;
-            kind: 'dm' | 'social' | 'gift' | 'system' | 'security';
+            kind: string;
+            category?: string;
+            eventKey?: string;
             senderUid?: string;
             senderHandle?: string;
             senderName?: string;
             senderAvatarUrl?: string;
             threadId?: string;
             sourceMessageId?: string;
+            entityType?: string;
+            entityId?: string;
+            deepLink?: string;
             title?: string;
             body?: string;
             read: boolean;
@@ -1401,40 +1520,16 @@ export default function App() {
           }>;
         };
         if (!Array.isArray(data.notifications)) return;
-        const mapped: InboxNotification[] = data.notifications.map((n, idx) => {
-          const ms = Date.parse(n.createdAt) || Date.now() - idx;
-          return {
-            id: Math.abs(
-              n.id.split('').reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0)
-            ) || ms + idx,
-            serverId: n.id,
-            category: n.kind === 'dm' || n.kind === 'gift' || n.kind === 'security' || n.kind === 'system' ? n.kind : 'social',
-            text: n.senderName && n.kind === 'dm' ? `${n.senderName}: ${n.body || ''}` : n.body || n.title || 'New notification',
-            time: new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            unread: !n.read,
-            threadId: n.threadId,
-            messageId: n.sourceMessageId,
-            senderUid: n.senderUid,
-            senderHandle: n.senderHandle,
-            senderName: n.senderName,
-            senderAvatarUrl: n.senderAvatarUrl,
-            createdAtMs: ms,
-          };
-        });
+        const mapped = data.notifications.map((n, idx) => mapRawNotificationRecord(n, idx));
         setNotifications((prev) => {
-          const serverKeySet = new Set(mapped.map((m) => m.serverId || String(m.id)));
-          const localOnly = prev.filter(
-            (n) => !n.serverId && n.id > 1000 && !serverKeySet.has(String(n.id))
-          );
-          const merged = [...mapped, ...localOnly];
-          merged.sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
-          return merged.slice(0, 120);
+          const localOnly = prev.filter((n) => !n.serverId && n.id > 1000);
+          return mergeNotificationLists(mapped, localOnly);
         });
       } catch {
         // Optional offline fallback
       }
     },
-    []
+    [mapRawNotificationRecord, mergeNotificationLists]
   );
 
   const hydrateThreadsPresence = useCallback(
@@ -3980,6 +4075,8 @@ export default function App() {
                 interests?: string[];
                 allowMessagesFrom?: 'everyone' | 'followers' | 'nobody';
                 profileVisibility?: 'public' | 'followers';
+                profileViewsVisibility?: 'everyone' | 'followers' | 'nobody';
+                profileViewNotifications?: boolean;
                 language?: string;
                 verified?: boolean;
                 isOfficialAccount?: boolean;
@@ -4037,6 +4134,12 @@ export default function App() {
                   syncData.account?.allowMessagesFrom ?? prev.allowMessagesFrom,
                 profileVisibility:
                   syncData.account?.profileVisibility ?? prev.profileVisibility,
+                profileViewsVisibility:
+                  syncData.account?.profileViewsVisibility ?? prev.profileViewsVisibility,
+                profileViewNotifications:
+                  typeof syncData.account?.profileViewNotifications === 'boolean'
+                    ? syncData.account.profileViewNotifications
+                    : prev.profileViewNotifications,
                 language: syncData.account?.language || prev.language,
                 verified: serverVerified !== undefined ? serverVerified : prev.verified,
                 interests:
@@ -4347,11 +4450,24 @@ export default function App() {
       );
     }
 
+    let unsubFsNotifications: (() => void) | undefined;
+    if (fbUser.emailVerified) {
+      unsubFsNotifications = subscribeToUserNotificationsInFirestore(
+        fbUser.uid,
+        (fsNotifs: FirestoreNotificationDoc[]) => {
+          if (!active || fsNotifs.length === 0) return;
+          const mapped = fsNotifs.map((n, idx) => mapRawNotificationRecord(n, idx));
+          setNotifications((prev) => mergeNotificationLists(mapped, prev));
+        }
+      );
+    }
+
     return () => {
       active = false;
       window.removeEventListener('focus', handleFocusResync);
       document.removeEventListener('visibilitychange', handleFocusResync);
       if (unsubFsMessages) unsubFsMessages();
+      if (unsubFsNotifications) unsubFsNotifications();
     };
   }, [
     fbUser,
@@ -4359,7 +4475,9 @@ export default function App() {
     enrichMissingThreadProfiles,
     hydrateThreadsPresence,
     hydrateUserNotifications,
+    mapRawNotificationRecord,
     mergeDirectMessagesIntoThreads,
+    mergeNotificationLists,
     syncMessagesFromServer,
   ]);
 
@@ -5208,31 +5326,26 @@ export default function App() {
             const rawNotif = (msg.payload.notification || msg.payload) as {
               id?: string;
               kind?: string;
+              category?: string;
+              eventKey?: string;
               senderUid?: string;
               senderHandle?: string;
               senderName?: string;
               senderAvatarUrl?: string;
               threadId?: string;
               sourceMessageId?: string;
+              entityType?: string;
+              entityId?: string;
+              deepLink?: string;
               title?: string;
               body?: string;
               read?: boolean;
               createdAt?: string;
             };
-            const notifId = String(rawNotif.id || '');
-            const sourceMessageId =
-              typeof rawNotif.sourceMessageId === 'string' ? rawNotif.sourceMessageId : undefined;
             const myUid = auth.currentUser?.uid || '';
             if (rawNotif.read || (myUid && rawNotif.senderUid === myUid)) {
               return;
             }
-            const ms = rawNotif.createdAt ? Date.parse(rawNotif.createdAt) || Date.now() : Date.now();
-            const numericId =
-              Math.abs(
-                (notifId || sourceMessageId || String(ms))
-                  .split('')
-                  .reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0)
-              ) || ms;
             const isViewingThread =
               typeof document !== 'undefined' &&
               document.visibilityState === 'visible' &&
@@ -5254,48 +5367,41 @@ export default function App() {
               return;
             }
 
-            const mapped: InboxNotification = {
-              id: numericId,
-              serverId: notifId || undefined,
-              category:
-                rawNotif.kind === 'dm' ||
-                rawNotif.kind === 'gift' ||
-                rawNotif.kind === 'security' ||
-                rawNotif.kind === 'system'
-                  ? rawNotif.kind
-                  : 'social',
-              text:
-                rawNotif.senderName && rawNotif.kind === 'dm'
-                  ? `${rawNotif.senderName}: ${rawNotif.body || ''}`
-                  : rawNotif.body || rawNotif.title || 'New message',
-              time: 'Just now',
-              unread: true,
-              threadId: rawNotif.threadId,
-              messageId: sourceMessageId,
-              senderUid: rawNotif.senderUid,
-              senderHandle: rawNotif.senderHandle,
-              senderName: rawNotif.senderName,
-              senderAvatarUrl: rawNotif.senderAvatarUrl,
-              createdAtMs: ms,
-            };
+            const mapped = mapRawNotificationRecord(rawNotif, 0);
+            mapped.time = 'Just now';
+            mapped.unread = true;
 
-            setNotifications((prev) => {
-              const dup = prev.some(
-                (n) =>
-                  (mapped.serverId && n.serverId === mapped.serverId) ||
-                  (mapped.messageId && n.messageId === mapped.messageId)
-              );
-              if (dup) return prev;
-              return [mapped, ...prev].slice(0, 120);
-            });
+            setNotifications((prev) => mergeNotificationLists([mapped], prev));
+
+            const defaultTitle =
+              mapped.category === 'profile_view'
+                ? 'Profile view'
+                : mapped.category === 'wallet'
+                ? 'Wallet update'
+                : mapped.category === 'creator'
+                ? 'Creator update'
+                : mapped.category === 'gift'
+                ? 'Gift received'
+                : mapped.category === 'security'
+                ? 'Security alert'
+                : mapped.category === 'account'
+                ? 'Account update'
+                : mapped.category === 'dm'
+                ? rawNotif.senderName || rawNotif.senderHandle || 'New message'
+                : 'New notification';
 
             showInAppMessageBanner({
-              dedupKey: sourceMessageId || notifId || `${rawNotif.threadId}:${ms}`,
-              title: rawNotif.title || rawNotif.senderName || rawNotif.senderHandle || 'New Message',
-              body: rawNotif.body || 'Sent you a message',
+              dedupKey:
+                mapped.eventKey ||
+                mapped.messageId ||
+                mapped.serverId ||
+                `${rawNotif.threadId || mapped.category}:${mapped.createdAtMs}`,
+              title: rawNotif.title || defaultTitle,
+              body: rawNotif.body || mapped.text,
               avatarUrl: rawNotif.senderAvatarUrl,
-              initials: getInitials(rawNotif.senderName || rawNotif.senderHandle || 'VC'),
+              initials: getInitials(rawNotif.senderName || rawNotif.senderHandle || defaultTitle),
               threadId: rawNotif.threadId,
+              notification: mapped,
               openOnDevice: true,
             });
           } else if (msg.type === 'notification:read' && msg.payload) {
@@ -9234,6 +9340,93 @@ export default function App() {
     showToast('All notifications marked as read', '✓');
   };
 
+  const handleMarkNotificationRead = useCallback(
+    (notification: InboxNotification) => {
+      if (!notification.unread) return;
+      setNotifications((prev) =>
+        prev.map((n) =>
+          (notification.serverId && n.serverId === notification.serverId) ||
+          n.id === notification.id
+            ? { ...n, unread: false }
+            : n
+        )
+      );
+      const authUser = auth.currentUser || fbUser;
+      if (authUser && notification.serverId) {
+        void (async () => {
+          const token = await authUser.getIdToken().catch(() => null);
+          if (token) {
+            void fetch('/api/notifications/read', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ notificationIds: [notification.serverId] }),
+            }).catch(() => {});
+          }
+          if (authUser.emailVerified) {
+            void markFirestoreNotificationRead(authUser.uid, notification.serverId!);
+          }
+        })();
+      }
+    },
+    [fbUser]
+  );
+
+  const handleDeleteNotification = useCallback(
+    (notification: InboxNotification) => {
+      setNotifications((prev) =>
+        prev.filter((n) =>
+          notification.serverId
+            ? n.serverId !== notification.serverId
+            : n.id !== notification.id
+        )
+      );
+      const authUser = auth.currentUser || fbUser;
+      if (authUser && notification.serverId) {
+        void (async () => {
+          const token = await authUser.getIdToken().catch(() => null);
+          if (token) {
+            void fetch(`/api/notifications/${encodeURIComponent(notification.serverId!)}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            }).catch(() => {});
+          }
+          if (authUser.emailVerified) {
+            void deleteFirestoreNotification(authUser.uid, notification.serverId!);
+          }
+        })();
+      }
+    },
+    [fbUser]
+  );
+
+  const handleClearReadNotifications = useCallback(() => {
+    const readIds = notifications
+      .filter((n) => !n.unread && n.serverId)
+      .map((n) => n.serverId!);
+    setNotifications((prev) => prev.filter((n) => n.unread));
+    const authUser = auth.currentUser || fbUser;
+    if (authUser) {
+      void (async () => {
+        const token = await authUser.getIdToken().catch(() => null);
+        if (token) {
+          void fetch('/api/notifications?mode=read', {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => {});
+        }
+        if (authUser.emailVerified && readIds.length > 0) {
+          for (const id of readIds.slice(0, 40)) {
+            void deleteFirestoreNotification(authUser.uid, id);
+          }
+        }
+      })();
+    }
+    showToast('Cleared read notifications', '✓');
+  }, [fbUser, notifications]);
+
   const handleMarkThreadRead = useCallback(
     (threadId: string) => {
       const targetThread = threadsRef.current.find((t) => t.id === threadId);
@@ -10712,6 +10905,29 @@ export default function App() {
 
         if (creatorLoadSeqRef.current !== reqSeq) return;
 
+        // Record genuine profile visit (server enforces auth, self-guard, blocks, privacy & 30-min dedupe)
+        if (token && fbUser && lookupUid !== fbUser.uid && cleanHandle.toLowerCase() !== (user.handle || '').toLowerCase()) {
+          const visitKey = `${fbUser.uid}:${lookupUid || cleanHandle.toLowerCase()}`;
+          const lastRecordedAt = recordedProfileVisitsRef.current.get(visitKey) || 0;
+          if (Date.now() - lastRecordedAt > 5 * 60_000) {
+            recordedProfileVisitsRef.current.set(visitKey, Date.now());
+            void fetch('/api/profile/visit', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                targetUid: lookupUid || undefined,
+                targetHandle: cleanHandle,
+                viewerHandle: user.handle,
+                viewerName: user.name,
+                viewerAvatarUrl: user.avatarUrl,
+              }),
+            }).catch(() => {});
+          }
+        }
+
         const srvProfile = (srvRes as {
           found?: boolean;
           profile?: {
@@ -10947,6 +11163,77 @@ export default function App() {
       });
     },
     [followedHandles, handleOpenCreatorProfile, matchCandidates, posts]
+  );
+
+  const handleOpenNotificationTarget = useCallback(
+    (notification: InboxNotification) => {
+      const link = (notification.deepLink || '').trim();
+      if (link.startsWith('thread:')) {
+        const tid = link.slice('thread:'.length).trim() || notification.threadId;
+        handleOpenChatInbox(tid);
+        return;
+      }
+      if (notification.threadId) {
+        handleOpenChatInbox(notification.threadId);
+        return;
+      }
+      if (link.startsWith('post:')) {
+        const postId = link.slice('post:'.length).trim();
+        if (postId) {
+          handleJumpToPostFromScope(postId, 'discover');
+          return;
+        }
+      }
+      if (notification.entityType === 'post' && notification.entityId) {
+        handleJumpToPostFromScope(notification.entityId, 'discover');
+        return;
+      }
+      if (link.startsWith('profile:')) {
+        const handle = link.slice('profile:'.length).trim() || notification.senderHandle || '';
+        if (handle) {
+          creatorReturnSectionRef.current = activeSectionRef.current;
+          openCreatorProfileByHandle(handle, {
+            uid: notification.senderUid,
+            name: notification.senderName,
+            avatarUrl: notification.senderAvatarUrl,
+          });
+          return;
+        }
+      }
+      if (link === 'profile') {
+        setActiveSection('profile');
+        return;
+      }
+      if (link === 'wallet') {
+        setActiveSection('wallet');
+        return;
+      }
+      if (link === 'settings') {
+        setActiveSection('settings');
+        return;
+      }
+      if (link === 'inbox') {
+        handleOpenChatInbox();
+        return;
+      }
+      if (notification.category === 'wallet' || notification.category === 'creator') {
+        setActiveSection('wallet');
+        return;
+      }
+      if (notification.category === 'security' || notification.category === 'account') {
+        setActiveSection('settings');
+        return;
+      }
+      if (notification.senderHandle) {
+        creatorReturnSectionRef.current = activeSectionRef.current;
+        openCreatorProfileByHandle(notification.senderHandle, {
+          uid: notification.senderUid,
+          name: notification.senderName,
+          avatarUrl: notification.senderAvatarUrl,
+        });
+      }
+    },
+    [handleJumpToPostFromScope, handleOpenChatInbox, openCreatorProfileByHandle]
   );
 
   const creatorUrlHydratedRef = useRef<string | null>(null);
@@ -11185,9 +11472,13 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              const notif = inAppNotifBanner.notification;
               const tid = inAppNotifBanner.threadId;
               setInAppNotifBanner(null);
-              if (tid) {
+              if (notif) {
+                if (notif.unread) handleMarkNotificationRead(notif);
+                handleOpenNotificationTarget(notif);
+              } else if (tid) {
                 handleOpenChatInbox(tid);
               } else {
                 handleOpenChatInbox();
@@ -11785,6 +12076,10 @@ export default function App() {
               onOpenPremium={() => setActiveSection('premium')}
               onNavigateSection={setActiveSection}
               onMarkAllRead={handleMarkAllRead}
+              onMarkNotificationRead={handleMarkNotificationRead}
+              onDeleteNotification={handleDeleteNotification}
+              onClearReadNotifications={handleClearReadNotifications}
+              onOpenNotificationTarget={handleOpenNotificationTarget}
               onSendDirectMessage={handleSendDirectMessage}
               onMarkThreadRead={handleMarkThreadRead}
               onActiveThreadChange={setActiveInboxThreadId}
@@ -11860,6 +12155,7 @@ export default function App() {
               onToggleLikePost={handleToggleLike}
               onToggleProfileViewHistory={(enabled) => {
                 setProfileViewHistoryEnabled(enabled);
+                const nextVisibility = enabled ? 'everyone' : 'nobody';
                 try {
                   localStorage.setItem(
                     'vybe_profile_view_history_v1',
@@ -11867,6 +12163,35 @@ export default function App() {
                   );
                 } catch {
                   // ignore
+                }
+                setUser((prev) => ({
+                  ...prev,
+                  profileViewsVisibility: nextVisibility,
+                  profileViewNotifications: enabled,
+                }));
+                if (fbUser) {
+                  void (async () => {
+                    const token = await fbUser.getIdToken().catch(() => null);
+                    if (token) {
+                      void fetch('/api/economy/profile-sync', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          handle: user.handle,
+                          displayName: user.name,
+                          profileViewsVisibility: nextVisibility,
+                          profileViewNotifications: enabled,
+                        }),
+                      }).catch(() => {});
+                    }
+                    void updateProfileViewPrivacyInFirestore(fbUser.uid, {
+                      profileViewsVisibility: nextVisibility,
+                      profileViewNotifications: enabled,
+                    });
+                  })();
                 }
                 showToast(
                   enabled
@@ -11888,6 +12213,10 @@ export default function App() {
               onDeletePost={(postId) => void handleDeletePost(postId)}
               onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
               onUploadCover={(file) => void handleUploadProfileCover(file)}
+              onOpenCreatorProfileByHandle={(handle, meta) => {
+                creatorReturnSectionRef.current = 'profile';
+                openCreatorProfileByHandle(handle, meta);
+              }}
             />
           )}
 
@@ -12095,8 +12424,22 @@ export default function App() {
                 }
                 const nextAllow = patch.allowMessagesFrom ?? user.allowMessagesFrom;
                 const nextVisibility = patch.profileVisibility ?? user.profileVisibility;
+                const nextViewsVisibility =
+                  patch.profileViewsVisibility ?? user.profileViewsVisibility ?? 'everyone';
+                const nextViewNotifs =
+                  patch.profileViewNotifications ?? user.profileViewNotifications ?? true;
                 const nextLanguage = patch.language ?? user.language;
-                let backendRes: { ok: boolean; error?: string; account?: { allowMessagesFrom?: UserProfile['allowMessagesFrom']; profileVisibility?: UserProfile['profileVisibility']; language?: string } } = { ok: false };
+                let backendRes: {
+                  ok: boolean;
+                  error?: string;
+                  account?: {
+                    allowMessagesFrom?: UserProfile['allowMessagesFrom'];
+                    profileVisibility?: UserProfile['profileVisibility'];
+                    profileViewsVisibility?: UserProfile['profileViewsVisibility'];
+                    profileViewNotifications?: boolean;
+                    language?: string;
+                  };
+                } = { ok: false };
                 try {
                   const token = await fbUser.getIdToken();
                   const r = await fetch('/api/economy/profile-sync', {
@@ -12110,6 +12453,8 @@ export default function App() {
                       displayName: user.name,
                       allowMessagesFrom: nextAllow,
                       profileVisibility: nextVisibility,
+                      profileViewsVisibility: nextViewsVisibility,
+                      profileViewNotifications: nextViewNotifs,
                       language: nextLanguage,
                     }),
                   });
@@ -12118,6 +12463,8 @@ export default function App() {
                       account?: {
                         allowMessagesFrom?: UserProfile['allowMessagesFrom'];
                         profileVisibility?: UserProfile['profileVisibility'];
+                        profileViewsVisibility?: UserProfile['profileViewsVisibility'];
+                        profileViewNotifications?: boolean;
                         language?: string;
                       };
                     };
@@ -12134,6 +12481,10 @@ export default function App() {
                   allowMessagesFrom: nextAllow,
                   profileVisibility: nextVisibility,
                 });
+                void updateProfileViewPrivacyInFirestore(fbUser.uid, {
+                  profileViewsVisibility: nextViewsVisibility,
+                  profileViewNotifications: nextViewNotifs,
+                });
 
                 if (!backendRes.ok && !fsRes.ok) {
                   showToast(
@@ -12143,11 +12494,25 @@ export default function App() {
                   return;
                 }
 
+                setProfileViewHistoryEnabled(nextViewsVisibility !== 'nobody');
+                try {
+                  localStorage.setItem(
+                    'vybe_profile_view_history_v1',
+                    nextViewsVisibility !== 'nobody' ? 'on' : 'off'
+                  );
+                } catch {
+                  // ignore
+                }
+
                 if (backendRes.ok && backendRes.account) {
                   setUser((prev) => ({
                     ...prev,
                     allowMessagesFrom: backendRes.account?.allowMessagesFrom ?? nextAllow,
                     profileVisibility: backendRes.account?.profileVisibility ?? nextVisibility,
+                    profileViewsVisibility:
+                      backendRes.account?.profileViewsVisibility ?? nextViewsVisibility,
+                    profileViewNotifications:
+                      backendRes.account?.profileViewNotifications ?? nextViewNotifs,
                     language: backendRes.account?.language ?? nextLanguage,
                   }));
                   showToast('Privacy & language preferences saved', '✓');
@@ -12156,6 +12521,8 @@ export default function App() {
                     ...prev,
                     allowMessagesFrom: nextAllow,
                     profileVisibility: nextVisibility,
+                    profileViewsVisibility: nextViewsVisibility,
+                    profileViewNotifications: nextViewNotifs,
                   }));
                   showToast(
                     'Privacy saved to cloud, but language sync failed. Please retry online.',
