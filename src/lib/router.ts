@@ -9,6 +9,7 @@ export interface ParsedVybeRoute {
   creatorIdentifier?: string | null;
   creatorUid?: string | null;
   query?: string | null;
+  postId?: string | null;
   hasPaymentCallback: boolean;
 }
 
@@ -195,6 +196,12 @@ export function parseVybeRoute(
     const q = params.get('q')?.trim();
     if (q) {
       result.query = q;
+    }
+    if (section === 'discover') {
+      const postId = params.get('post')?.trim();
+      if (postId) {
+        result.postId = postId;
+      }
     }
   } else if (section === 'inbox') {
     const tid = params.get('thread')?.trim();

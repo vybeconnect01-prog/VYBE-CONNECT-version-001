@@ -9,6 +9,9 @@ import {
   GiftTier,
 } from '../types/vybe';
 
+export const MIN_WITHDRAWAL_KES = 500;
+export const MAX_WITHDRAWAL_KES = 500_000;
+
 export const DEFAULT_ECONOMY_CONFIG: EconomyConfig = {
   kesPerUsd: 130, // 1 USD = 130 KES
   vcPerUsd: 100, // Official Vybe Coin Standard: 100 VC = $1.00 USD (1 VC = $0.01 USD)
@@ -21,10 +24,10 @@ export const DEFAULT_ECONOMY_CONFIG: EconomyConfig = {
   dailySpendingLimitVc: 20000000,
   monthlySpendingLimitVc: 100000000,
   giftsVisible: true,
-  minWithdrawalKes: 650, // $5.00 USD equivalent at 130 KES/USD
-  maxWithdrawalKes: 1950000, // $15,000.00 USD equivalent at 130 KES/USD
-  minWithdrawalUsd: 5, // Minimum creator withdrawal: $5 USD
-  maxWithdrawalUsd: 15000, // Maximum creator withdrawal per payout: $15,000 USD
+  minWithdrawalKes: MIN_WITHDRAWAL_KES, // Minimum creator withdrawal: KES 500
+  maxWithdrawalKes: MAX_WITHDRAWAL_KES, // Maximum creator withdrawal per payout: KES 500,000
+  minWithdrawalUsd: 3.85, // KES 500 equivalent at 130 KES/USD
+  maxWithdrawalUsd: 3846.15, // KES 500,000 equivalent at 130 KES/USD
   withdrawalCooldownDays: 7, // Creators may request withdrawals once every 7 days
   monthlyAutoPayoutDay: 5, // Automatic payout cycle runs on the 5th of every month
   mpesaFeeKes: 25, // M-Pesa B2C gateway fee in KES

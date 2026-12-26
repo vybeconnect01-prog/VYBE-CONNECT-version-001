@@ -297,7 +297,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'amountKes', 'channel', 'destination', 'status', 'reference', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'amountKes', 'channel', 'destination', 'status', 'reference', 'createdAt', 'updatedAt']) &&
         data.uid is string && data.uid.size() <= 128 &&
-        data.amountKes is number && data.amountKes >= 100 &&
+        data.amountKes is number && data.amountKes >= 500 && data.amountKes <= 500000 &&
         data.channel in ['mpesa', 'bank', 'paypal'] &&
         data.destination is string && data.destination.size() >= 3 && data.destination.size() <= 120 &&
         data.status in ['pending', 'approved', 'paid', 'rejected'] &&

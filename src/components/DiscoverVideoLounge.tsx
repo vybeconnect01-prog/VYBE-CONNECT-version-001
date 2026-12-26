@@ -19,12 +19,15 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  User,
+  SwitchCamera,
   UserCheck,
   UserPlus,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
   Wand2,
+  WifiOff,
   X,
   Zap,
 } from 'lucide-react';
@@ -45,6 +48,7 @@ import {
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
+import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 
 export const CALL_RATE_VC_PER_MIN = 2;
 export const DISCOVER_SESSION_COST_VC = CALL_RATE_VC_PER_MIN;
@@ -66,6 +70,14 @@ interface DiscoverVideoLoungeProps {
   availableCoins?: number;
   economyConfig?: EconomyConfig;
   premiumState?: UserSubscriptionState | null;
+  ws?: WebSocket | null;
+  incomingDiscoverCall?: {
+    callId: string;
+    mode: 'audio' | 'video';
+    caller: { uid: string; handle: string; name: string; avatarUrl?: string };
+    session?: Record<string, unknown>;
+  } | null;
+  onClearIncomingDiscoverCall?: () => void;
   getAuthToken?: () => Promise<string | null>;
   onWalletSync?: (wallet: WalletState, options?: { final?: boolean }) => void;
   onConsumeDiscoverBoost?: (opts: {
@@ -158,6 +170,9 @@ export function DiscoverVideoLounge({
   availableCoins = 0,
   economyConfig,
   premiumState = null,
+  ws = null,
+  incomingDiscoverCall = null,
+  onClearIncomingDiscoverCall,
   getAuthToken,
   onWalletSync,
   onConsumeDiscoverBoost,
@@ -194,9 +209,13 @@ export function DiscoverVideoLounge({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [micMuted, setMicMuted] = useState<boolean>(false);
 
-  const [sessionState, setSessionState] = useState<'idle' | 'searching' | 'connected'>('idle');
+  const [sessionState, setSessionState] = useState<'idle' | 'searching' | 'ringing_out' | 'connected'>('idle');
   const [activeMatch, setActiveMatch] = useState<MatchCandidate | null>(null);
-  const [matchCursor, setMatchCursor] = useState<number>(0);
+  const [activeCallId, setActiveCallId] = useState<string | null>(null);
+  const [activeCallRole, setActiveCallRole] = useState<'caller' | 'callee'>('caller');
+  const [callAccepted, setCallAccepted] = useState<boolean>(false);
+  const [speakerOn, setSpeakerOn] = useState<boolean>(true);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [callSeconds, setCallSeconds] = useState<number>(0);
   const [connectedSeconds, setConnectedSeconds] = useState<number>(0);
   const [sessionVcSpent, setSessionVcSpent] = useState<number>(0);
@@ -249,14 +268,20 @@ export function DiscoverVideoLounge({
   const [historyEntries, setHistoryEntries] = useState<LoungeHistoryEntry[]>([]);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const searchTimerRef = useRef<number | null>(null);
+  const ringTimeoutRef = useRef<number | null>(null);
+  const inQueueRef = useRef<boolean>(false);
+  const sessionStateRef = useRef<'idle' | 'searching' | 'ringing_out' | 'connected'>('idle');
   const billedMinutesRef = useRef<number>(-1);
   const lastHeartbeatSecondRef = useRef<number>(0);
   const billingInFlightRef = useRef<boolean>(false);
   const callSessionIdRef = useRef<string>('');
   const filterBarRef = useRef<HTMLDivElement | null>(null);
   const effectsBarRef = useRef<HTMLDivElement | null>(null);
+
+  sessionStateRef.current = sessionState;
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -346,25 +371,281 @@ export function DiscoverVideoLounge({
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
-    if (localVideoRef.current) {
+    if (localVideoRef.current && !localVideoRef.current.dataset.webrtc) {
       localVideoRef.current.srcObject = null;
     }
   };
 
+  const leaveMatchQueue = () => {
+    if (inQueueRef.current && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'discover:queue-leave' }));
+    }
+    inQueueRef.current = false;
+  };
+
+  const clearDiscoverCallState = (notice?: string) => {
+    if (ringTimeoutRef.current !== null) {
+      window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
+    }
+    leaveMatchQueue();
+    setActiveCallId(null);
+    setCallAccepted(false);
+    setSessionState('idle');
+    setActiveMatch(null);
+    setCallSeconds(0);
+    setConnectedSeconds(0);
+    setSessionVcSpent(0);
+    setSessionPaid(false);
+    setConsentPromptOpen(false);
+    setConsentConfirmed(false);
+    billedMinutesRef.current = -1;
+    lastHeartbeatSecondRef.current = 0;
+    billingInFlightRef.current = false;
+    callSessionIdRef.current = '';
+    setBoostActive(false);
+    if (notice) {
+      setQueueNotice(notice);
+    }
+  };
+
+  const peerCall = usePeerCallWebRTC({
+    ws,
+    callId: activeCallId,
+    role: activeCallRole,
+    mode: 'video',
+    active: Boolean(activeCallId && (sessionState === 'ringing_out' || sessionState === 'connected')),
+    accepted: Boolean(activeCallId && callAccepted),
+    getAuthToken,
+    onRemoteAccepted: () => {
+      if (ringTimeoutRef.current !== null) {
+        window.clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = null;
+      }
+      setCallAccepted(true);
+      setSessionState('connected');
+      setQueueNotice(null);
+    },
+    onRemoteEnded: ({ status, reason }) => {
+      const msg =
+        status === 'rejected'
+          ? 'Video call was declined.'
+          : status === 'unanswered' || reason === 'unanswered'
+          ? 'No answer. 0 VC charged.'
+          : 'The other participant ended the video call.';
+      clearDiscoverCallState(msg);
+    },
+    onRemotePeerDisconnected: () => {
+      setQueueNotice('Peer connection interrupted. Attempting to reconnect...');
+    },
+    onCallError: ({ code, error }) => {
+      if (code === 'FORBIDDEN' || code === 'NOT_FOUND' || code === 'CALL_ENDED' || code === 'SESSION_FAILED') {
+        clearDiscoverCallState(error);
+      } else {
+        setQueueNotice(error);
+      }
+    },
+  });
+
+  // Sync remote stream to <video> and <audio> elements (playsInline for Android/iOS)
+  useEffect(() => {
+    if (remoteVideoRef.current) {
+      if (peerCall.remoteStream && peerCall.hasRemoteVideo && peerCall.remoteCameraOn) {
+        remoteVideoRef.current.srcObject = peerCall.remoteStream;
+        void remoteVideoRef.current.play().catch(() => {});
+      } else {
+        remoteVideoRef.current.srcObject = null;
+      }
+    }
+  }, [peerCall.remoteStream, peerCall.hasRemoteVideo, peerCall.remoteCameraOn, sessionState]);
+
+  useEffect(() => {
+    const audioEl = remoteAudioRef.current;
+    if (!audioEl) return;
+    if (peerCall.remoteStream) {
+      audioEl.srcObject = peerCall.remoteStream;
+      audioEl.muted = !speakerOn;
+      void audioEl.play().catch(() => {});
+    } else {
+      audioEl.srcObject = null;
+    }
+  }, [peerCall.remoteStream, speakerOn]);
+
+  // Keep local preview video bound to active call stream during call, or idle preview stream otherwise
+  useEffect(() => {
+    if (!localVideoRef.current) return;
+    if (activeCallId && callAccepted && peerCall.localStream) {
+      localVideoRef.current.dataset.webrtc = '1';
+      localVideoRef.current.srcObject = peerCall.localStream;
+      void localVideoRef.current.play().catch(() => {});
+    } else if (cameraActive && mediaStreamRef.current) {
+      delete localVideoRef.current.dataset.webrtc;
+      localVideoRef.current.srcObject = mediaStreamRef.current;
+      void localVideoRef.current.play().catch(() => {});
+    } else {
+      localVideoRef.current.srcObject = null;
+    }
+  }, [activeCallId, callAccepted, peerCall.localStream, cameraActive, sessionState, loungeTab]);
+
+  // Sync micMuted display with peerCall hook
+  useEffect(() => {
+    setMicMuted(peerCall.isMuted);
+  }, [peerCall.isMuted]);
+
+  // Release standalone preview camera when real WebRTC call takes over hardware
+  useEffect(() => {
+    if (activeCallId && callAccepted && mediaStreamRef.current) {
+      stopCameraStream();
+      setCameraActive(false);
+    }
+  }, [activeCallId, callAccepted]);
+
+  // Listen for live Discover matchmaking queue events (discover:queued / discover:matched)
+  useEffect(() => {
+    if (!ws) return;
+    const onMessage = (ev: MessageEvent) => {
+      let msg: {
+        type?: string;
+        callId?: string;
+        code?: string;
+        error?: string;
+        payload?: Record<string, unknown>;
+      };
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (msg.type === 'discover:queued') {
+        inQueueRef.current = true;
+        setQueueNotice('Waiting for another live authenticated user to join Discover...');
+      } else if (msg.type === 'discover:matched' && msg.callId && msg.payload) {
+        inQueueRef.current = false;
+        const rawPeer = (msg.payload.peer || {}) as {
+          uid?: string;
+          handle?: string;
+          name?: string;
+          avatarUrl?: string;
+          city?: string;
+          country?: string;
+        };
+        const matchedRole: 'caller' | 'callee' =
+          msg.payload.role === 'callee' ? 'callee' : 'caller';
+        const peerCandidate: MatchCandidate = {
+          id: String(rawPeer.uid || msg.callId),
+          uid: String(rawPeer.uid || ''),
+          name: String(rawPeer.name || rawPeer.handle || 'Vybe Creator'),
+          handle: String(rawPeer.handle || '@creator'),
+          avatarUrl: rawPeer.avatarUrl ? String(rawPeer.avatarUrl) : undefined,
+          city: String(rawPeer.city || 'Live'),
+          country: String(rawPeer.country || 'Global'),
+          gender: 'All',
+          language: 'English',
+          interests: [],
+          bio: 'Live Discover video match.',
+          status: 'none',
+          isOnline: true,
+        } as MatchCandidate;
+
+        // Release standalone preview camera before WebRTC opens audio+video
+        stopCameraStream();
+        setCameraActive(false);
+        callSessionIdRef.current = msg.callId;
+        setActiveCallId(msg.callId);
+        setActiveCallRole(matchedRole);
+        setCallAccepted(true);
+        setActiveMatch(peerCandidate);
+        setSessionState('connected');
+        setQueueNotice(null);
+        setCallSeconds(0);
+        setConnectedSeconds(0);
+        setSessionVcSpent(0);
+        setConsentPromptOpen(false);
+        setConsentConfirmed(false);
+        setSessionPaid(false);
+        lastHeartbeatSecondRef.current = 0;
+        billedMinutesRef.current = -1;
+        setLiveMatchesCount((c) => c + 1);
+        setHistoryEntries((prev) => [
+          {
+            id: `hist-${msg.callId}`,
+            candidate: peerCandidate,
+            when: 'Just now',
+            duration: 'Live',
+          },
+          ...prev.filter((h) => h.candidate.id !== peerCandidate.id).slice(0, 7),
+        ]);
+      } else if (msg.type === 'call:error' && sessionStateRef.current === 'searching') {
+        inQueueRef.current = false;
+        setSessionState('idle');
+        setQueueNotice(msg.error || 'Could not join Discover matchmaking.');
+      }
+    };
+    ws.addEventListener('message', onMessage);
+    return () => {
+      ws.removeEventListener('message', onMessage);
+    };
+  }, [ws]);
+
+  // Accept incoming Discover call handed off from App global banner
+  useEffect(() => {
+    if (!incomingDiscoverCall) return;
+    stopCameraStream();
+    setCameraActive(false);
+    leaveMatchQueue();
+    const { callId, caller } = incomingDiscoverCall;
+    const callerCandidate: MatchCandidate = {
+      id: caller.uid,
+      uid: caller.uid,
+      name: caller.name || caller.handle,
+      handle: caller.handle,
+      avatarUrl: caller.avatarUrl,
+      city: 'Live',
+      country: 'Global',
+      gender: 'All',
+      language: 'English',
+      interests: [],
+      bio: 'Incoming Discover video call.',
+      status: 'none',
+      isOnline: true,
+    } as MatchCandidate;
+    setLoungeTab('video');
+    callSessionIdRef.current = callId;
+    setActiveCallId(callId);
+    setActiveCallRole('callee');
+    setCallAccepted(true);
+    setActiveMatch(callerCandidate);
+    setSessionState('connected');
+    setQueueNotice(null);
+    setCallSeconds(0);
+    setConnectedSeconds(0);
+    setSessionVcSpent(0);
+    setConsentPromptOpen(false);
+    setConsentConfirmed(false);
+    setSessionPaid(false);
+    lastHeartbeatSecondRef.current = 0;
+    billedMinutesRef.current = -1;
+    onClearIncomingDiscoverCall?.();
+  }, [incomingDiscoverCall, onClearIncomingDiscoverCall]);
+
   useEffect(() => {
     return () => {
       stopCameraStream();
-      if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+      leaveMatchQueue();
+      if (ringTimeoutRef.current !== null) window.clearTimeout(ringTimeoutRef.current);
+      if (callSessionIdRef.current && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'call:hangup',
+            callId: callSessionIdRef.current,
+          })
+        );
+      }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (cameraActive && localVideoRef.current && mediaStreamRef.current) {
-      localVideoRef.current.srcObject = mediaStreamRef.current;
-    }
-  }, [cameraActive, sessionState, loungeTab]);
-
-  // Always auto-activate camera without extra prompts when logged in & agreed to Terms & Conditions
+  // Auto-activate idle camera preview only when signed in, agreed to Terms, and not in an active WebRTC call
   useEffect(() => {
     if (
       !isSignedIn ||
@@ -373,7 +654,8 @@ export function DiscoverVideoLounge({
       discoverLockedNoCoins ||
       userPausedCamera ||
       cameraActive ||
-      mediaStreamRef.current
+      mediaStreamRef.current ||
+      Boolean(activeCallId && callAccepted)
     ) {
       return;
     }
@@ -388,7 +670,7 @@ export function DiscoverVideoLounge({
           return;
         }
         mediaStreamRef.current = stream;
-        if (localVideoRef.current) {
+        if (localVideoRef.current && !localVideoRef.current.dataset.webrtc) {
           localVideoRef.current.srcObject = stream;
         }
         setCameraError(null);
@@ -408,6 +690,8 @@ export function DiscoverVideoLounge({
     discoverLockedNoCoins,
     userPausedCamera,
     cameraActive,
+    activeCallId,
+    callAccepted,
   ]);
 
   useEffect(() => {
@@ -434,10 +718,11 @@ export function DiscoverVideoLounge({
     }
   }, [hasCoinsForDiscover]);
 
+  // Timer ticks strictly when genuine WebRTC media connection is established
   useEffect(() => {
-    if (sessionState !== 'connected') {
-      setCallSeconds(0);
+    if (sessionState !== 'connected' || peerCall.callPhase !== 'connected') {
       if (sessionState === 'idle') {
+        setCallSeconds(0);
         setConnectedSeconds(0);
         setSessionVcSpent(0);
         setConsentPromptOpen(false);
@@ -455,7 +740,7 @@ export function DiscoverVideoLounge({
       setConnectedSeconds((s) => s + 1);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [sessionState, consentPromptOpen]);
+  }, [sessionState, peerCall.callPhase, consentPromptOpen]);
 
   const sendDiscoverEndCall = async (
     status: 'ended' | 'unanswered' | 'rejected' | 'failed' = 'ended',
@@ -657,6 +942,10 @@ export function DiscoverVideoLounge({
       );
       return;
     }
+    if (activeCallId && callAccepted) {
+      await peerCall.toggleCamera();
+      return;
+    }
     if (cameraActive) {
       setUserPausedCamera(true);
       stopCameraStream();
@@ -689,13 +978,34 @@ export function DiscoverVideoLounge({
     return `${mins}:${rem}`;
   };
 
-  const beginSearchingPool = (nextOffset = 0) => {
-    if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
-    if (callSessionIdRef.current) {
-      void sendDiscoverEndCall(sessionState === 'searching' ? 'unanswered' : 'ended', connectedSeconds);
+  const beginSearchingPool = () => {
+    setQueueNotice(null);
+    if (!isSignedIn) {
+      onRequestSignIn?.();
+      setQueueNotice('Sign in to match with another live authenticated user.');
+      return;
     }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setQueueNotice('Live signaling connection is offline. Reconnecting—please try again in a moment.');
+      return;
+    }
+    if (callSessionIdRef.current) {
+      const sid = callSessionIdRef.current;
+      ws.send(
+        JSON.stringify({
+          type: sessionState === 'ringing_out' ? 'call:cancel' : 'call:hangup',
+          callId: sid,
+          payload: { elapsedSeconds: connectedSeconds },
+        })
+      );
+      void sendDiscoverEndCall(sessionState === 'ringing_out' ? 'unanswered' : 'ended', connectedSeconds);
+    }
+    peerCall.cleanup();
     setLoungeTab('video');
     setPickerOpen(null);
+    setActiveCallId(null);
+    setCallAccepted(false);
+    setActiveMatch(null);
     setSessionState('searching');
     setCallSeconds(0);
     setConnectedSeconds(0);
@@ -704,68 +1014,105 @@ export function DiscoverVideoLounge({
     setConsentConfirmed(false);
     setSessionPaid(false);
     lastHeartbeatSecondRef.current = 0;
-
-    searchTimerRef.current = window.setTimeout(() => {
-      const pool = matchingPool;
-      if (pool.length === 0) {
-        setSessionState('idle');
-        return;
-      }
-      const idx = (matchCursor + nextOffset) % pool.length;
-      const chosen = pool[idx];
-      setMatchCursor(idx + 1);
-      setActiveMatch(chosen);
-      setSessionState('connected');
-      setLiveMatchesCount((c) => c + 1);
-      setHistoryEntries((prev) => [
-        {
-          id: `hist-${Date.now()}`,
-          candidate: chosen,
-          when: 'Just now',
-          duration: 'Live',
+    inQueueRef.current = true;
+    ws.send(
+      JSON.stringify({
+        type: 'discover:queue-join',
+        payload: {
+          gender: genderFilter,
+          country: countryFilter,
+          language: languageFilter,
+          vibe: vibeFilter,
         },
-        ...prev.filter((h) => h.candidate.id !== chosen.id).slice(0, 7),
-      ]);
-
-      if (isSignedIn && getAuthToken) {
-        void getAuthToken().then(async (token) => {
-          if (!token) return;
-          try {
-            const res = await fetch('/api/calls/start', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
-                callType: 'discover_video',
-                recipientUid: chosen.id,
-                recipientHandle: chosen.handle,
-                autoConnect: true,
-                consentConfirmed: false,
-              }),
-            });
-            if (res.ok) {
-              const data = (await res.json()) as {
-                session?: { id: string };
-                wallet?: WalletState;
-              };
-              if (data.session?.id) {
-                callSessionIdRef.current = data.session.id;
-              }
-              if (data.wallet && onWalletSync) {
-                onWalletSync(data.wallet);
-              }
-            }
-          } catch {
-            // graceful local fallback
-          }
-        });
-      }
-    }, 900);
+      })
+    );
   };
 
-  const launchMatchSearch = async (nextOffset = 0) => {
+  const startDirectDiscoverCall = async (candidate: MatchCandidate) => {
+    setDiscoverEndedNotice(null);
+    setQueueNotice(null);
+    if (!isSignedIn) {
+      onRequestSignIn?.();
+      return;
+    }
+    if (!candidate.uid) {
+      setQueueNotice('This user does not have an active account ID to ring directly.');
+      return;
+    }
+    if (!getAuthToken) {
+      setQueueNotice('Authentication token unavailable. Please sign in again.');
+      return;
+    }
+    const token = await getAuthToken();
+    if (!token) {
+      onRequestSignIn?.();
+      return;
+    }
+    leaveMatchQueue();
+    peerCall.cleanup();
+    stopCameraStream();
+    setCameraActive(false);
+
+    try {
+      const res = await fetch('/api/calls/start', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          callType: 'discover_video',
+          recipientUid: candidate.uid,
+          recipientHandle: candidate.handle,
+          autoConnect: false,
+          consentConfirmed: false,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        session?: { id: string };
+        wallet?: WalletState;
+        error?: string;
+      };
+      if (!res.ok || !data.session?.id) {
+        setQueueNotice(data.error || 'Could not start video call.');
+        return;
+      }
+      if (data.wallet && onWalletSync) {
+        onWalletSync(data.wallet);
+      }
+      const sid = data.session.id;
+      callSessionIdRef.current = sid;
+      setLoungeTab('video');
+      setActiveMatch(candidate);
+      setActiveCallId(sid);
+      setActiveCallRole('caller');
+      setCallAccepted(false);
+      setSessionState('ringing_out');
+      setCallSeconds(0);
+      setConnectedSeconds(0);
+      setSessionVcSpent(0);
+      setConsentPromptOpen(false);
+      setConsentConfirmed(false);
+      setSessionPaid(false);
+      lastHeartbeatSecondRef.current = 0;
+
+      if (ringTimeoutRef.current !== null) window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = window.setTimeout(() => {
+        if (callSessionIdRef.current === sid && sessionStateRef.current === 'ringing_out') {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'call:cancel', callId: sid }));
+          }
+          void sendDiscoverEndCall('unanswered', 0);
+          peerCall.cleanup();
+          clearDiscoverCallState('No answer after 45s. 0 VC charged.');
+        }
+      }, 45_000);
+    } catch {
+      setQueueNotice('Network error while starting video call.');
+    }
+  };
+
+  const launchMatchSearch = async (_nextOffset = 0) => {
     setDiscoverEndedNotice(null);
     if (!isDiscoverFree && !hasCoinsForDiscover && trialSecondsLeft <= 0 && isSignedIn) {
       setDiscoverEndedNotice(
@@ -773,7 +1120,7 @@ export function DiscoverVideoLounge({
       );
       return;
     }
-    beginSearchingPool(nextOffset);
+    beginSearchingPool();
   };
 
   const handleAcceptPaidConsent = async () => {
@@ -819,8 +1166,25 @@ export function DiscoverVideoLounge({
   const handleEndSession = () => {
     const prevState = sessionState;
     const prevElapsed = connectedSeconds;
-    if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
-    void sendDiscoverEndCall(prevState === 'searching' ? 'unanswered' : 'ended', prevElapsed);
+    const sid = callSessionIdRef.current;
+    if (ringTimeoutRef.current !== null) {
+      window.clearTimeout(ringTimeoutRef.current);
+      ringTimeoutRef.current = null;
+    }
+    leaveMatchQueue();
+    if (sid && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: prevState === 'ringing_out' ? 'call:cancel' : 'call:hangup',
+          callId: sid,
+          payload: { elapsedSeconds: prevElapsed },
+        })
+      );
+    }
+    void sendDiscoverEndCall(
+      prevState === 'searching' || prevState === 'ringing_out' ? 'unanswered' : 'ended',
+      prevElapsed
+    );
     if (activeMatch && callSeconds > 0) {
       const recorded = formatDuration(callSeconds);
       setHistoryEntries((prev) =>
@@ -831,18 +1195,8 @@ export function DiscoverVideoLounge({
         )
       );
     }
-    setSessionState('idle');
-    setActiveMatch(null);
-    setCallSeconds(0);
-    setConnectedSeconds(0);
-    setSessionVcSpent(0);
-    setSessionPaid(false);
-    setConsentPromptOpen(false);
-    setConsentConfirmed(false);
-    billedMinutesRef.current = -1;
-    lastHeartbeatSecondRef.current = 0;
-    callSessionIdRef.current = '';
-    setBoostActive(false);
+    peerCall.cleanup();
+    clearDiscoverCallState();
   };
 
   const handleTriggerDiscoverBoost = async () => {
@@ -891,22 +1245,47 @@ export function DiscoverVideoLounge({
       }
     >
       <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
-        {/* Optional User Camera Feed ONLY when user explicitly activates camera (with selected visual filter applied) */}
-        {cameraActive && loungeTab === 'video' && (
-          <video
-            ref={localVideoRef}
-            autoPlay
-            muted
-            playsInline
-            className="absolute inset-0 w-full h-full object-cover opacity-85 scale-x-[-1]"
-            style={{ filter: activeEffect.css }}
-          />
-        )}
+        {/* Remote Audio Element (unlocked with playsInline for mobile/Android browsers) */}
+        <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
+        {/* Genuine Remote Participant Video Stream when matched & connected */}
+        {loungeTab === 'video' &&
+          sessionState === 'connected' &&
+          peerCall.remoteStream &&
+          peerCall.hasRemoteVideo &&
+          peerCall.remoteCameraOn && (
+            <video
+              ref={remoteVideoRef}
+              autoPlay
+              playsInline
+              className="absolute inset-0 w-full h-full object-cover"
+            />
+          )}
+
+        {/* Local Self-View: Fullscreen preview when idle/searching, PIP when in an active WebRTC call */}
+        {loungeTab === 'video' &&
+          ((activeCallId && callAccepted && peerCall.isCameraOn && peerCall.hasLocalVideo) ||
+            (!(activeCallId && callAccepted) && cameraActive)) && (
+            <video
+              ref={localVideoRef}
+              autoPlay
+              muted
+              playsInline
+              className={
+                activeCallId && callAccepted
+                  ? `absolute top-16 right-3 z-20 w-24 h-32 sm:w-28 sm:h-40 rounded-2xl object-cover border border-white/25 shadow-2xl ${
+                      peerCall.facingMode === 'user' ? 'scale-x-[-1]' : ''
+                    }`
+                  : 'absolute inset-0 w-full h-full object-cover opacity-85 scale-x-[-1]'
+              }
+              style={{ filter: activeEffect.css }}
+            />
+          )}
 
         {/* Subtle Ambient Visual Scrim matching VYBE obsidian */}
         <div
           aria-hidden="true"
-          className="absolute inset-0 pointer-events-none bg-gradient-to-b from-obsidian/50 via-transparent to-obsidian/85"
+          className="absolute inset-0 pointer-events-none bg-gradient-to-b from-obsidian/55 via-transparent to-obsidian/85"
         />
       </div>
 
@@ -1022,20 +1401,40 @@ export function DiscoverVideoLounge({
             <button
               type="button"
               onClick={() => void handleToggleCamera()}
-              aria-label={cameraActive ? 'Turn off camera' : 'Turn on camera'}
-              title={cameraActive ? 'Camera On (Click to hide)' : 'Camera Off (Studio mode)'}
+              aria-label={
+                (activeCallId && callAccepted ? peerCall.isCameraOn : cameraActive)
+                  ? 'Turn off camera'
+                  : 'Turn on camera'
+              }
+              title={
+                (activeCallId && callAccepted ? peerCall.isCameraOn : cameraActive)
+                  ? 'Camera On'
+                  : 'Camera Off'
+              }
               className={`w-10 h-10 rounded-xl flex items-center justify-center transition cursor-pointer ${
-                cameraActive
+                (activeCallId && callAccepted ? peerCall.isCameraOn : cameraActive)
                   ? 'bg-vybePurple text-white'
                   : 'text-zinc-300 hover:text-white hover:bg-white/10'
               }`}
             >
-              {cameraActive ? (
+              {(activeCallId && callAccepted ? peerCall.isCameraOn : cameraActive) ? (
                 <Video className="w-4.5 h-4.5" />
               ) : (
                 <VideoOff className="w-4.5 h-4.5" />
               )}
             </button>
+
+            {activeCallId && callAccepted && peerCall.canSwitchCamera && (
+              <button
+                type="button"
+                onClick={() => void peerCall.switchCamera()}
+                aria-label="Switch camera"
+                title="Switch front/back camera"
+                className="w-10 h-10 rounded-xl flex items-center justify-center text-zinc-200 hover:text-white hover:bg-white/10 transition cursor-pointer"
+              >
+                <SwitchCamera className="w-4.5 h-4.5" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -1077,9 +1476,15 @@ export function DiscoverVideoLounge({
 
           {/* Center Stage Canvas (Stylized Match Avatar / Radar — Never Displays User Photo) */}
           <div className="flex-1 flex flex-col items-center justify-center text-center px-2 min-w-0">
-            {cameraError && (
-              <div className="mb-2 px-3 py-1 rounded-xl bg-black/70 border border-white/15 text-[11px] text-amber-300 max-w-xs">
-                {cameraError}
+            {(cameraError || peerCall.mediaError) && (
+              <div className="mb-2 px-3 py-1.5 rounded-xl bg-black/75 border border-amber-400/35 text-[11px] text-amber-200 max-w-xs">
+                {peerCall.mediaError || cameraError}
+              </div>
+            )}
+
+            {queueNotice && sessionState !== 'connected' && (
+              <div className="mb-2 px-3 py-1.5 rounded-xl bg-black/75 border border-vybeCyan/30 text-[11px] text-zinc-100 max-w-xs">
+                {queueNotice}
               </div>
             )}
 
@@ -1090,20 +1495,61 @@ export function DiscoverVideoLounge({
                 </div>
                 <div>
                   <h2 className="font-display font-extrabold text-lg text-white">
-                    Finding your next Vybe match...
+                    Waiting for a live match...
                   </h2>
-                  <p className="text-xs text-zinc-400 mt-1">
+                  <p className="text-xs text-zinc-300 mt-1 max-w-xs">
+                    {queueNotice || 'Matching you with another signed-in user currently live in Discover.'}
+                  </p>
+                  <p className="text-[11px] text-zinc-400 mt-1">
                     {genderFilter} · {countryFilter} · {languageFilter}
                   </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={handleEndSession}
+                  className="px-4 py-2 min-h-[38px] rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  <span>Cancel Search</span>
+                </button>
+              </div>
+            )}
+
+            {sessionState === 'ringing_out' && activeMatch && (
+              <div className="flex flex-col items-center gap-3 animate-slide-up">
+                <div className="w-24 h-24 rounded-full p-1 vybe-gradient-bg animate-pulse">
+                  <UserAvatar
+                    uid={activeMatch.uid}
+                    handle={activeMatch.handle}
+                    name={activeMatch.name}
+                    src={activeMatch.avatarUrl}
+                    sizeClass="w-full h-full"
+                  />
+                </div>
+                <div>
+                  <h2 className="font-display font-extrabold text-lg text-white">
+                    Ringing {activeMatch.name}...
+                  </h2>
+                  <p className="text-xs text-zinc-300 mt-1">
+                    Waiting for {activeMatch.handle} to accept · 0 VC charged while ringing
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleEndSession}
+                  className="px-4 py-2 min-h-[40px] rounded-xl bg-red-500 hover:bg-red-400 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <PhoneOff className="w-4 h-4" />
+                  <span>Cancel Call</span>
+                </button>
               </div>
             )}
 
             {sessionState === 'connected' && activeMatch && (
-              <div className="w-full max-w-sm bg-surface/95 backdrop-blur-md border border-white/10 rounded-2xl p-4 text-left animate-slide-up">
-                <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="w-full max-w-sm mt-auto bg-surface/85 backdrop-blur-md border border-white/15 rounded-2xl p-3.5 text-left animate-slide-up">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-11 h-11 rounded-full vybe-gradient-bg p-0.5 shrink-0">
+                    <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shrink-0">
                       <UserAvatar
                         uid={activeMatch.uid}
                         handle={activeMatch.handle}
@@ -1122,8 +1568,26 @@ export function DiscoverVideoLounge({
                           handle: activeMatch.handle,
                         }) && <VerifiedBadge size="xs" isOfficial />}
                       </div>
-                      <div className="text-[11px] text-vybeCyan truncate">
-                        {activeMatch.handle} · {activeMatch.city}
+                      <div className="text-[11px] text-vybeCyan truncate flex items-center gap-1.5">
+                        <span>{activeMatch.handle}</span>
+                        <span>·</span>
+                        <span className={
+                          peerCall.callPhase === 'connected'
+                            ? 'text-emerald-300'
+                            : peerCall.callPhase === 'failed'
+                            ? 'text-rose-300'
+                            : 'text-amber-300'
+                        }>
+                          {peerCall.callPhase === 'connected'
+                            ? peerCall.iceCandidateType === 'relay'
+                              ? 'Live (TURN Relay)'
+                              : 'Live'
+                            : peerCall.callPhase === 'reconnecting'
+                            ? 'Reconnecting...'
+                            : peerCall.callPhase === 'failed'
+                            ? 'Connection failed'
+                            : 'Connecting WebRTC...'}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1133,13 +1597,45 @@ export function DiscoverVideoLounge({
                     </div>
                     <div className="text-[10px] font-mono text-zinc-400">
                       {isDiscoverFree
-                        ? 'Free connection'
+                        ? 'Free'
                         : consentConfirmed
-                        ? `${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/m) · ${formatVc(availableCoins)} VC left`
-                        : `Free Intro (${Math.max(0, discoverFreeSeconds - connectedSeconds)}s left)`}
+                        ? `${discoverRateVcPerMin} VC/m · ${formatVc(availableCoins)} VC`
+                        : `${Math.max(0, discoverFreeSeconds - connectedSeconds)}s free`}
                     </div>
                   </div>
                 </div>
+
+                {peerCall.callPhase === 'failed' && (
+                  <div className="mb-2.5 p-2.5 rounded-xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-between gap-2 text-[11px] text-rose-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                      <span>Peer connection failed.</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void peerCall.sendIceRestart()}
+                      className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {(!peerCall.hasRemoteVideo || !peerCall.remoteCameraOn) &&
+                  peerCall.callPhase === 'connected' && (
+                    <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-black/50 text-[11px] text-zinc-300 text-center">
+                      {!peerCall.remoteCameraOn
+                        ? `${activeMatch.name} turned their camera off`
+                        : 'Audio connected · Waiting for remote video'}
+                    </div>
+                  )}
+
+                {peerCall.remoteMuted && (
+                  <div className="mb-2 px-2.5 py-1 rounded-lg bg-black/50 text-[10px] text-amber-200 text-center inline-flex items-center gap-1 w-full justify-center">
+                    <MicOff className="w-3 h-3" />
+                    <span>{activeMatch.name} is muted</span>
+                  </div>
+                )}
 
                 {consentPromptOpen && (
                   <div className="mb-3 p-3 rounded-xl bg-vybePurple/20 border border-vybePurple/50 space-y-2.5">
@@ -1237,7 +1733,7 @@ export function DiscoverVideoLounge({
 
                   <button
                     type="button"
-                    onClick={() => setMicMuted((m) => !m)}
+                    onClick={() => peerCall.toggleMute()}
                     aria-label={micMuted ? 'Unmute mic' : 'Mute mic'}
                     className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer transition ${
                       micMuted
@@ -1249,6 +1745,23 @@ export function DiscoverVideoLounge({
                       <MicOff className="w-4 h-4" />
                     ) : (
                       <Mic className="w-4 h-4" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSpeakerOn((s) => !s)}
+                    aria-label={speakerOn ? 'Mute speaker' : 'Enable speaker'}
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer transition ${
+                      speakerOn
+                        ? 'bg-vybeCyan/20 text-vybeCyan border border-vybeCyan/40'
+                        : 'bg-white/10 text-zinc-300 hover:bg-white/20'
+                    }`}
+                  >
+                    {speakerOn ? (
+                      <Volume2 className="w-4 h-4" />
+                    ) : (
+                      <VolumeX className="w-4 h-4" />
                     )}
                   </button>
 
@@ -1389,6 +1902,17 @@ export function DiscoverVideoLounge({
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {item.candidate.uid && (
+                    <button
+                      type="button"
+                      onClick={() => void startDirectDiscoverCall(item.candidate)}
+                      aria-label={`Video call ${item.candidate.name}`}
+                      className="px-2.5 py-1.5 min-h-[34px] rounded-xl bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-vybeCyan font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Video className="w-3.5 h-3.5" />
+                      <span>Call</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onMatchConnect(item.candidate.id)}
@@ -1399,6 +1923,11 @@ export function DiscoverVideoLounge({
                 </div>
               </div>
             ))}
+            {historyEntries.length === 0 && (
+              <div className="bg-surface/60 border border-white/10 rounded-2xl p-6 text-center text-xs text-zinc-400">
+                Your live Discover video matches will appear here after you connect with another member.
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1806,13 +2335,15 @@ export function DiscoverVideoLounge({
             <button
               type="button"
               onClick={() => void launchMatchSearch(0)}
-              disabled={sessionState === 'searching'}
+              disabled={sessionState === 'searching' || sessionState === 'ringing_out'}
               className="w-full min-h-[42px] px-4 py-2 rounded-xl vybe-gradient-bg disabled:opacity-75 text-white font-display font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(124,58,237,0.3)] hover:brightness-110 active:scale-[0.99] transition cursor-pointer"
             >
               <Video className="w-4 h-4 fill-white" />
               <span>
                 {sessionState === 'searching'
-                  ? 'Matching...'
+                  ? 'Waiting for Live Match...'
+                  : sessionState === 'ringing_out'
+                  ? 'Ringing...'
                   : isDiscoverFree
                   ? 'Start Free Video Chat'
                   : `Start Video Chat (${discoverFreeSeconds}s free, then ${discoverRateVcPerMin} VC/min)`}

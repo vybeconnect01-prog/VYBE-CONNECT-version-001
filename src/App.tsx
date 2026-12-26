@@ -11,7 +11,7 @@ import {
   updateProfile,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { ArrowLeft, Compass, Home, LayoutGrid, MessageCircle, Plus, Search, User, UserPlus } from 'lucide-react';
+import { ArrowLeft, Compass, Home, LayoutGrid, MessageCircle, Phone, PhoneOff, Plus, Search, User, UserPlus, Video } from 'lucide-react';
 import { CreatorStudioView } from './components/CreatorStudioView';
 import type {
   KycSubmitPayload,
@@ -1035,6 +1035,30 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsSocket, setWsSocket] = useState<WebSocket | null>(null);
+  const [incomingCall, setIncomingCall] = useState<{
+    callId: string;
+    mode: 'audio' | 'video';
+    source: 'inbox' | 'discover';
+    callType?: 'voice' | 'video_standard' | 'video_premium' | 'video_vip' | 'discover_video';
+    caller: { uid: string; handle: string; name: string; avatarUrl?: string };
+    session?: Record<string, unknown>;
+  } | null>(null);
+  const [incomingCallBusy, setIncomingCallBusy] = useState(false);
+  const [acceptedInboxCall, setAcceptedInboxCall] = useState<{
+    callId: string;
+    mode: 'audio' | 'video';
+    callType?: 'voice' | 'video_standard' | 'video_premium' | 'video_vip';
+    caller: { uid: string; handle: string; name: string; avatarUrl?: string };
+    autoAccept: boolean;
+    session?: Record<string, unknown>;
+  } | null>(null);
+  const [acceptedDiscoverCall, setAcceptedDiscoverCall] = useState<{
+    callId: string;
+    mode: 'audio' | 'video';
+    caller: { uid: string; handle: string; name: string; avatarUrl?: string };
+    session?: Record<string, unknown>;
+  } | null>(null);
+  const incomingCallTimerRef = useRef<number | null>(null);
   const verifiedPaystackRefHandled = useRef<string | null>(null);
   const verifiedPayPalOrderHandled = useRef<string | null>(null);
   const processedGiftIdsRef = useRef<Set<string>>(new Set());
@@ -1130,6 +1154,8 @@ export default function App() {
   const activeSectionRef = useRef<AppSection>(activeSection);
   const threadsRef = useRef<DirectMessageThread[]>(threads);
   const unresolvedPeerKeysRef = useRef<Set<string>>(new Set());
+  const openNotificationTargetRef = useRef<((n: InboxNotification) => void) | null>(null);
+  const initialPostDeepLinkHandledRef = useRef(false);
   useEffect(() => {
     activeInboxThreadIdRef.current = activeSection === 'inbox' ? activeInboxThreadId : null;
     hardwareBackStateRef.current.activeInboxThreadId = activeSection === 'inbox' ? activeInboxThreadId : null;
@@ -4592,10 +4618,64 @@ export default function App() {
     };
 
     const handleSwMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; threadId?: string } | null;
-      if (data?.type === 'vybe-open-thread' && data.threadId) {
+      const data = event.data as {
+        type?: string;
+        threadId?: string;
+        deepLink?: string;
+        postId?: string;
+        profileHandle?: string;
+      } | null;
+      if (!data) return;
+      if (data.type === 'vybe-open-thread' && data.threadId) {
         setPendingInboxThread({ threadId: data.threadId, seq: Date.now() });
         setActiveSection('inbox');
+        return;
+      }
+      if (data.type === 'vybe-open-notification') {
+        const deepLink = typeof data.deepLink === 'string' ? data.deepLink.trim() : '';
+        const threadId = typeof data.threadId === 'string' ? data.threadId.trim() : '';
+        const postId = typeof data.postId === 'string' ? data.postId.trim() : '';
+        const profileHandle = typeof data.profileHandle === 'string' ? data.profileHandle.trim() : '';
+
+        if (deepLink === 'wallet') {
+          setActiveSection('wallet');
+          return;
+        }
+        if (deepLink === 'settings') {
+          setActiveSection('settings');
+          return;
+        }
+        if (deepLink === 'profile') {
+          setActiveSection('profile');
+          return;
+        }
+        if (deepLink === 'inbox' && !threadId) {
+          setActiveSection('inbox');
+          return;
+        }
+        if (threadId || deepLink.startsWith('thread:')) {
+          const tid = threadId || deepLink.slice('thread:'.length).trim();
+          if (tid) {
+            setPendingInboxThread({ threadId: tid, seq: Date.now() });
+          }
+          setActiveSection('inbox');
+          return;
+        }
+        if (openNotificationTargetRef.current) {
+          openNotificationTargetRef.current({
+            id: Date.now(),
+            category: 'system',
+            text: '',
+            time: '',
+            unread: false,
+            deepLink:
+              deepLink ||
+              (postId ? `post:${postId}` : profileHandle ? `profile:${profileHandle}` : undefined),
+            entityType: postId ? 'post' : undefined,
+            entityId: postId || undefined,
+            senderHandle: profileHandle || undefined,
+          });
+        }
       }
     };
 
@@ -5465,6 +5545,72 @@ export default function App() {
                   };
                 })
               );
+            }
+          } else if (msg.type === 'call:incoming' && msg.payload) {
+            const rawCallId =
+              typeof (msg as { callId?: unknown }).callId === 'string'
+                ? String((msg as { callId?: unknown }).callId)
+                : '';
+            const caller = (msg.payload.caller || {}) as {
+              uid?: string;
+              handle?: string;
+              name?: string;
+              avatarUrl?: string;
+            };
+            const session = (msg.payload.session || {}) as Record<string, unknown>;
+            const myUid = auth.currentUser?.uid || '';
+            if (!rawCallId || !caller.uid || (myUid && caller.uid === myUid)) {
+              return;
+            }
+            const mode: 'audio' | 'video' =
+              msg.payload.mode === 'audio' ? 'audio' : 'video';
+            const source: 'inbox' | 'discover' =
+              msg.payload.source === 'discover' ? 'discover' : 'inbox';
+            const rawCallType = typeof session.callType === 'string' ? session.callType : undefined;
+            const callType =
+              rawCallType === 'voice' ||
+              rawCallType === 'video_standard' ||
+              rawCallType === 'video_premium' ||
+              rawCallType === 'video_vip' ||
+              rawCallType === 'discover_video'
+                ? rawCallType
+                : undefined;
+
+            if (incomingCallTimerRef.current !== null) {
+              window.clearTimeout(incomingCallTimerRef.current);
+            }
+            setIncomingCall({
+              callId: rawCallId,
+              mode,
+              source,
+              callType,
+              caller: {
+                uid: String(caller.uid),
+                handle: String(caller.handle || '@creator'),
+                name: String(caller.name || caller.handle || 'Vybe Member'),
+                avatarUrl: caller.avatarUrl ? String(caller.avatarUrl) : undefined,
+              },
+              session,
+            });
+            incomingCallTimerRef.current = window.setTimeout(() => {
+              setIncomingCall((curr) => (curr?.callId === rawCallId ? null : curr));
+            }, 45_000);
+          } else if (msg.type === 'call:ended' || msg.type === 'call:accepted') {
+            const evtCallId =
+              typeof (msg as { callId?: unknown }).callId === 'string'
+                ? String((msg as { callId?: unknown }).callId)
+                : '';
+            if (evtCallId) {
+              setIncomingCall((curr) => {
+                if (curr?.callId === evtCallId) {
+                  if (incomingCallTimerRef.current !== null) {
+                    window.clearTimeout(incomingCallTimerRef.current);
+                    incomingCallTimerRef.current = null;
+                  }
+                  return null;
+                }
+                return curr;
+              });
             }
           } else if (msg.type === 'live:comment' && msg.payload) {
             const sender = String(msg.payload.user || '@viewer');
@@ -11236,6 +11382,24 @@ export default function App() {
     [handleJumpToPostFromScope, handleOpenChatInbox, openCreatorProfileByHandle]
   );
 
+  useEffect(() => {
+    openNotificationTargetRef.current = handleOpenNotificationTarget;
+  }, [handleOpenNotificationTarget]);
+
+  useEffect(() => {
+    if (
+      initialPostDeepLinkHandledRef.current ||
+      !initialRoute.postId ||
+      !authInitialized ||
+      !fbUser ||
+      posts.length === 0
+    ) {
+      return;
+    }
+    initialPostDeepLinkHandledRef.current = true;
+    handleJumpToPostFromScope(initialRoute.postId, 'discover');
+  }, [authInitialized, fbUser, handleJumpToPostFromScope, initialRoute.postId, posts.length]);
+
   const creatorUrlHydratedRef = useRef<string | null>(null);
   useEffect(() => {
     if (activeSection !== 'creator_profile' || !authInitialized || !fbUser) return;
@@ -11883,6 +12047,9 @@ export default function App() {
               availableCoins={fbUser ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0) : 0}
               economyConfig={economyConfig}
               premiumState={premiumState}
+              ws={wsSocket}
+              incomingDiscoverCall={acceptedDiscoverCall}
+              onClearIncomingDiscoverCall={() => setAcceptedDiscoverCall(null)}
               initialSearchQuery={discoverQuery}
               followedHandles={followedHandles}
               blockedHandles={blockedHandles}
@@ -11936,6 +12103,9 @@ export default function App() {
               userPhoneNumber={fbUser?.phoneNumber ?? undefined}
               followedHandles={followedHandles}
               premiumState={premiumState}
+              ws={wsSocket}
+              incomingInboxCall={acceptedInboxCall}
+              onClearIncomingInboxCall={() => setAcceptedInboxCall(null)}
               getAuthToken={getAuthToken}
               onUpdatePremiumPreferences={(patch) =>
                 handleUpdatePremiumPreferences(patch).then((r) => r.ok)
@@ -13513,6 +13683,148 @@ export default function App() {
                 Exit App
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {incomingCall && (
+        <div
+          className="fixed inset-x-4 top-4 sm:inset-x-auto sm:right-5 sm:top-5 sm:w-96 z-[120] rounded-3xl bg-[#161623]/95 backdrop-blur-xl border border-vybeCyan/40 shadow-2xl p-4 animate-slide-up"
+          role="dialog"
+          aria-modal="false"
+          aria-label={`Incoming ${incomingCall.mode} call from ${incomingCall.caller.name}`}
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-12 h-12 rounded-full p-0.5 vybe-gradient-bg shrink-0 animate-pulse">
+              <UserAvatar
+                uid={incomingCall.caller.uid}
+                handle={incomingCall.caller.handle}
+                name={incomingCall.caller.name}
+                src={incomingCall.caller.avatarUrl}
+                sizeClass="w-full h-full"
+              />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="text-[10px] uppercase tracking-wider font-extrabold text-vybeCyan">
+                Incoming {incomingCall.source === 'discover' ? 'Discover ' : ''}
+                {incomingCall.mode === 'video' ? 'Video' : 'Voice'} Call
+              </div>
+              <div className="font-display font-bold text-sm text-white truncate">
+                {incomingCall.caller.name}
+              </div>
+              <div className="text-[11px] text-zinc-400 truncate">
+                {incomingCall.caller.handle}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5 mt-3.5">
+            <button
+              type="button"
+              disabled={incomingCallBusy}
+              onClick={() => {
+                const call = incomingCall;
+                if (incomingCallTimerRef.current !== null) {
+                  window.clearTimeout(incomingCallTimerRef.current);
+                  incomingCallTimerRef.current = null;
+                }
+                setIncomingCall(null);
+                if (wsRef.current?.readyState === WebSocket.OPEN) {
+                  wsRef.current.send(
+                    JSON.stringify({ type: 'call:reject', callId: call.callId })
+                  );
+                }
+                void getAuthToken().then(async (token) => {
+                  if (!token) return;
+                  await fetch(`/api/calls/${encodeURIComponent(call.callId)}/end`, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      status: 'rejected',
+                      elapsedSeconds: 0,
+                      idempotencyKey: `${call.callId}_end_rejected_0`,
+                    }),
+                  }).catch(() => {});
+                });
+              }}
+              className="flex-1 min-h-[42px] px-4 rounded-2xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-60"
+            >
+              <PhoneOff className="w-4 h-4" />
+              <span>Decline</span>
+            </button>
+            <button
+              type="button"
+              disabled={incomingCallBusy}
+              onClick={() => {
+                const call = incomingCall;
+                setIncomingCallBusy(true);
+                void (async () => {
+                  try {
+                    const token = await getAuthToken();
+                    if (!token) {
+                      showToast('Sign in required to accept call.', '🔒');
+                      return;
+                    }
+                    const res = await fetch(
+                      `/api/calls/${encodeURIComponent(call.callId)}/accept`,
+                      {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                      }
+                    );
+                    if (!res.ok) {
+                      const data = (await res.json().catch(() => ({}))) as { error?: string };
+                      showToast(data.error || 'Call is no longer available.', '⚠️');
+                      setIncomingCall(null);
+                      return;
+                    }
+                    if (incomingCallTimerRef.current !== null) {
+                      window.clearTimeout(incomingCallTimerRef.current);
+                      incomingCallTimerRef.current = null;
+                    }
+                    setIncomingCall(null);
+                    if (call.source === 'discover') {
+                      setAcceptedDiscoverCall({
+                        callId: call.callId,
+                        mode: call.mode,
+                        caller: call.caller,
+                        session: call.session,
+                      });
+                      setActiveSection('discover');
+                    } else {
+                      setAcceptedInboxCall({
+                        callId: call.callId,
+                        mode: call.mode,
+                        callType:
+                          call.callType && call.callType !== 'discover_video'
+                            ? call.callType
+                            : undefined,
+                        caller: call.caller,
+                        autoAccept: true,
+                        session: call.session,
+                      });
+                      setActiveSection('inbox');
+                    }
+                  } catch {
+                    showToast('Network error while accepting call.', '⚠️');
+                  } finally {
+                    setIncomingCallBusy(false);
+                  }
+                })();
+              }}
+              className="flex-1 min-h-[42px] px-4 rounded-2xl bg-emerald-500 hover:brightness-110 text-white font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-60"
+            >
+              {incomingCall.mode === 'video' ? (
+                <Video className="w-4 h-4" />
+              ) : (
+                <Phone className="w-4 h-4" />
+              )}
+              <span>{incomingCallBusy ? 'Joining...' : 'Accept'}</span>
+            </button>
           </div>
         </div>
       )}

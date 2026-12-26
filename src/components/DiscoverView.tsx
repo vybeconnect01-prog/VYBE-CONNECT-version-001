@@ -32,6 +32,14 @@ interface DiscoverViewProps {
   followedHandles?: string[];
   blockedHandles?: string[];
   hiddenHandles?: string[];
+  ws?: WebSocket | null;
+  incomingDiscoverCall?: {
+    callId: string;
+    mode: 'audio' | 'video';
+    caller: { uid: string; handle: string; name: string; avatarUrl?: string };
+    session?: Record<string, unknown>;
+  } | null;
+  onClearIncomingDiscoverCall?: () => void;
   getAuthToken?: () => Promise<string | null>;
   onWalletSync?: (wallet: WalletState, options?: { final?: boolean }) => void;
   onConsumeDiscoverBoost?: (opts: {
@@ -90,6 +98,9 @@ export function DiscoverView({
   followedHandles = [],
   blockedHandles = [],
   hiddenHandles = [],
+  ws = null,
+  incomingDiscoverCall = null,
+  onClearIncomingDiscoverCall,
   getAuthToken,
   onWalletSync,
   onConsumeDiscoverBoost,
@@ -167,6 +178,9 @@ export function DiscoverView({
           availableCoins={availableCoins}
           economyConfig={economyConfig}
           premiumState={premiumState}
+          ws={ws}
+          incomingDiscoverCall={incomingDiscoverCall}
+          onClearIncomingDiscoverCall={onClearIncomingDiscoverCall}
           getAuthToken={getAuthToken}
           onWalletSync={onWalletSync}
           onConsumeDiscoverBoost={onConsumeDiscoverBoost}

@@ -1281,14 +1281,25 @@ export function runInSqlTransaction<T>(fn: () => T): T {
   }
 }
 
-export function resetSqlDbForTest() {
-  if (dbInstance) {
-    try {
-      dbInstance.close();
-    } catch {
-      // ignore close error
-    }
-    dbInstance = null;
-    txDepth = 0;
+export function closeSqlDb(): { closed: boolean } {
+  if (!dbInstance) return { closed: false };
+  const handle = dbInstance;
+  dbInstance = null;
+  dbInstancePath = null;
+  txDepth = 0;
+  try {
+    handle.exec('PRAGMA wal_checkpoint(PASSIVE)');
+  } catch {
+    // Best-effort checkpoint; continue closing cleanly
   }
+  try {
+    handle.close();
+  } catch {
+    // ignore close error on already-closed handle
+  }
+  return { closed: true };
+}
+
+export function resetSqlDbForTest() {
+  closeSqlDb();
 }

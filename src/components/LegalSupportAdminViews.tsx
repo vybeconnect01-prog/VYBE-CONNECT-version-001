@@ -3435,11 +3435,12 @@ export function AdminDashboardView({
 
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Min Withdrawal (KES)
+                  Min Withdrawal (KES 500–500,000)
                 </label>
                 <input
                   type="number"
-                  min={50}
+                  min={500}
+                  max={500000}
                   value={draftConfig.minWithdrawalKes ?? 500}
                   onChange={(e) =>
                     setDraftConfig((c) => ({ ...c, minWithdrawalKes: Number(e.target.value) }))
@@ -3450,11 +3451,12 @@ export function AdminDashboardView({
 
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Max Withdrawal (KES)
+                  Max Withdrawal (KES 500–500,000)
                 </label>
                 <input
                   type="number"
                   min={500}
+                  max={500000}
                   value={draftConfig.maxWithdrawalKes ?? 500000}
                   onChange={(e) =>
                     setDraftConfig((c) => ({ ...c, maxWithdrawalKes: Number(e.target.value) }))

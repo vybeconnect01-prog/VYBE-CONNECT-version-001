@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/zero_bots_integrity.test.ts && tsx tests/security.test.ts && tsx tests/payments_railway.test.ts && tsx tests/payout_scheduler.test.ts && tsx tests/messaging_presence_e2e.test.ts && tsx tests/production_inbox_audit.test.ts && tsx tests/platform_upgrade.test.ts && tsx tests/video_playback.test.ts && tsx tests/video_playback_isolation.test.ts && tsx tests/social_persistence.test.ts && tsx tests/persistence_refresh_suite.test.ts && tsx tests/feed_refresh.test.ts && tsx tests/notifications_complete_suite.test.ts"
+    "test": "tsx tests/zero_bots_integrity.test.ts && tsx tests/security.test.ts && tsx tests/payments_railway.test.ts && tsx tests/payout_scheduler.test.ts && tsx tests/messaging_presence_e2e.test.ts && tsx tests/production_inbox_audit.test.ts && tsx tests/platform_upgrade.test.ts && tsx tests/video_playback.test.ts && tsx tests/video_playback_isolation.test.ts && tsx tests/social_persistence.test.ts && tsx tests/persistence_refresh_suite.test.ts && tsx tests/feed_refresh.test.ts && tsx tests/notifications_complete_suite.test.ts && tsx tests/stage1_hardening.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

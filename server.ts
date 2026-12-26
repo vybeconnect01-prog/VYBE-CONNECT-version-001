@@ -19,7 +19,7 @@ import {
   encryptMediaBuffer,
   verifyWebAuthnAssertionSignature,
 } from './server/crypto';
-import { getSqlDb, getSqlDbPath } from './server/sqlDb';
+import { closeSqlDb, getSqlDb, getSqlDbPath } from './server/sqlDb';
 import {
   buildPasswordResetEmailContent,
   buildTestEmailContent,
@@ -644,12 +644,69 @@ export async function startServer(options?: StartServerOptions) {
   let dispatchNotificationsReadWs:
     | ((uid: string, payload: { threadId?: string; updatedIds: string[]; unreadTotal: number; all?: boolean }) => void)
     | null = null;
+  let dispatchCallEventWs:
+    | ((targetUid: string, event: { type: string; callId?: string; payload?: Record<string, unknown> }) => number)
+    | null = null;
   let touchPresenceHeartbeat:
     | ((uid: string, sessionId: string, ws?: WebSocket, invisibleOverride?: boolean) => { online: boolean; invisible: boolean; activeSessions: number; lastSeenAt: string })
     | null = null;
   let dropPresenceSession:
     | ((uid: string, sessionId?: string) => { online: boolean; invisible: boolean; activeSessions: number; lastSeenAt: string })
     | null = null;
+
+  function buildRtcIceConfiguration(uid: string): {
+    iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+    turnConfigured: boolean;
+    authMode: 'ephemeral_hmac' | 'static_env' | 'stun_only';
+    ttlSeconds: number;
+  } {
+    const parseUrlList = (raw: string | undefined, allowedSchemes: string[]): string[] => {
+      if (!raw) return [];
+      return raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => {
+          if (!s) return false;
+          const lower = s.toLowerCase();
+          return allowedSchemes.some((scheme) => lower.startsWith(`${scheme}:`));
+        });
+    };
+
+    const stunUrls = parseUrlList(
+      process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302',
+      ['stun', 'stuns']
+    );
+    const turnUrls = parseUrlList(process.env.TURN_URLS, ['turn', 'turns']);
+    const turnSecret = (process.env.TURN_STATIC_AUTH_SECRET || '').trim();
+    const turnUsername = (process.env.TURN_USERNAME || '').trim();
+    const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+    const rawTtl = Number(process.env.TURN_CREDENTIAL_TTL_SECONDS || 3600);
+    const ttlSeconds = Number.isFinite(rawTtl)
+      ? Math.max(60, Math.min(86_400, Math.floor(rawTtl)))
+      : 3600;
+
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [];
+    if (stunUrls.length > 0) {
+      iceServers.push({ urls: stunUrls });
+    }
+
+    if (turnUrls.length > 0 && turnSecret) {
+      // RFC / coturn REST API ephemeral HMAC-SHA1 credential scoped to expiry and anonymized user hash
+      const expiryUnix = Math.floor(Date.now() / 1000) + ttlSeconds;
+      const userTag = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 12);
+      const username = `${expiryUnix}:${userTag}`;
+      const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+      iceServers.push({ urls: turnUrls, username, credential });
+      return { iceServers, turnConfigured: true, authMode: 'ephemeral_hmac', ttlSeconds };
+    }
+
+    if (turnUrls.length > 0 && turnUsername && turnCredential) {
+      iceServers.push({ urls: turnUrls, username: turnUsername, credential: turnCredential });
+      return { iceServers, turnConfigured: true, authMode: 'static_env', ttlSeconds };
+    }
+
+    return { iceServers, turnConfigured: false, authMode: 'stun_only', ttlSeconds };
+  }
 
   async function dispatchFcmPushToUid(
     recipientUid: string,
@@ -4457,6 +4514,22 @@ export async function startServer(options?: StartServerOptions) {
     res.json({ rates: getCallRatesSummary() });
   });
 
+  // Stage 2: Authenticated WebRTC ICE (STUN/TURN) Configuration Endpoint
+  app.get(
+    '/api/rtc/ice-servers',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildRtcIceConfiguration(uid));
+    }
+  );
+
   app.get(
     '/api/calls/history',
     requireFirebaseAuth,
@@ -4536,6 +4609,23 @@ export async function startServer(options?: StartServerOptions) {
           title: `Incoming ${callType === 'voice' ? 'voice' : 'video'} call`,
           body: `${callerName} is calling you`,
         });
+        if (result.session.status === 'ringing') {
+          dispatchCallEventWs?.(result.session.recipientUid, {
+            type: 'call:incoming',
+            callId: result.session.id,
+            payload: {
+              session: result.session,
+              mode: callType === 'voice' ? 'audio' : 'video',
+              source: callType === 'discover_video' ? 'discover' : 'inbox',
+              caller: {
+                uid,
+                handle: wallet.handle,
+                name: callerName,
+                avatarUrl: callerAcct?.avatarUrl || '',
+              },
+            },
+          });
+        }
       }
       res.json({ ok: true, session: result.session, wallet: result.wallet });
     }
@@ -4558,6 +4648,19 @@ export async function startServer(options?: StartServerOptions) {
       if (!result.ok) {
         res.status(result.statusCode || 400).json({ error: result.error });
         return;
+      }
+      if (result.session) {
+        const payload = { session: result.session, acceptedByUid: uid };
+        dispatchCallEventWs?.(result.session.callerUid, {
+          type: 'call:accepted',
+          callId: result.session.id,
+          payload,
+        });
+        dispatchCallEventWs?.(result.session.recipientUid, {
+          type: 'call:accepted',
+          callId: result.session.id,
+          payload,
+        });
       }
       res.json({ ok: true, session: result.session });
     }
@@ -4655,6 +4758,24 @@ export async function startServer(options?: StartServerOptions) {
       if (!result.ok) {
         res.status(result.statusCode || 400).json({ error: result.error });
         return;
+      }
+      if (result.session) {
+        const endPayload = {
+          session: result.session,
+          status: result.session.status,
+          endedByUid: uid,
+          reason: typeof req.body?.reason === 'string' ? req.body.reason : result.session.status,
+        };
+        dispatchCallEventWs?.(result.session.callerUid, {
+          type: 'call:ended',
+          callId: result.session.id,
+          payload: endPayload,
+        });
+        dispatchCallEventWs?.(result.session.recipientUid, {
+          type: 'call:ended',
+          callId: result.session.id,
+          payload: endPayload,
+        });
       }
       if (
         result.session &&
@@ -7959,12 +8080,21 @@ export async function startServer(options?: StartServerOptions) {
 
       const cfg = getEconomyConfig();
       const kesPerUsd = Math.max(1, cfg.kesPerUsd || 130);
-      const requestedKes =
-        amountKes !== undefined && Number.isFinite(Number(amountKes))
-          ? Math.round(Number(amountKes) * 100) / 100
-          : Number.isFinite(Number(amountUsd))
-          ? Math.round(Number(amountUsd) * kesPerUsd)
-          : 0;
+      let requestedKes = NaN;
+      if (amountKes !== undefined && amountKes !== null && String(amountKes).trim() !== '') {
+        const parsedKes = Number(amountKes);
+        requestedKes = Number.isFinite(parsedKes) ? Math.round(parsedKes * 100) / 100 : NaN;
+      } else if (amountUsd !== undefined && amountUsd !== null && String(amountUsd).trim() !== '') {
+        const parsedUsd = Number(amountUsd);
+        requestedKes = Number.isFinite(parsedUsd) ? Math.round(parsedUsd * kesPerUsd) : NaN;
+      }
+
+      if (!Number.isFinite(requestedKes) || requestedKes <= 0) {
+        res.status(400).json({
+          error: 'Enter a valid withdrawal amount between KES 500 and KES 500,000.',
+        });
+        return;
+      }
 
       if (channel !== 'mpesa' && channel !== 'bank' && channel !== 'paypal') {
         res.status(400).json({
@@ -8627,10 +8757,29 @@ export async function startServer(options?: StartServerOptions) {
   const roomMutedHandles = new Map<string, Set<string>>();
   const roomKickedHandles = new Map<string, Set<string>>();
   const wsMessageRate = new Map<WebSocket, number[]>();
+  const wsCallSignalRate = new Map<WebSocket, number[]>();
   const wsChatMeta = new Map<
     WebSocket,
     { uid?: string; handle?: string; isAdmin?: boolean; sessionId?: string; threads: Set<string> }
   >();
+  // Active authenticated Discover random-matchmaking queue (uid -> queued socket & prefs)
+  const discoverMatchQueue = new Map<
+    string,
+    {
+      uid: string;
+      handle: string;
+      name: string;
+      avatarUrl: string;
+      ws: WebSocket;
+      gender: string;
+      country: string;
+      language: string;
+      vibe: string;
+      joinedAt: number;
+    }
+  >();
+  // Active 1-to-1 call participation index (callId -> { callerUid, recipientUid })
+  const activeCallWatchers = new Map<string, { callerUid: string; recipientUid: string }>();
 
   // Multi-session authoritative online presence tracker
   const PRESENCE_TTL_MS = Math.max(100, options?.presenceTtlMs ?? 35_000);
@@ -8853,6 +9002,56 @@ export async function startServer(options?: StartServerOptions) {
       client.send(eventRaw);
     }
   };
+
+  dispatchCallEventWs = (
+    targetUid: string,
+    event: { type: string; callId?: string; payload?: Record<string, unknown> }
+  ): number => {
+    if (!targetUid) return 0;
+    const raw = JSON.stringify({
+      type: event.type,
+      callId: event.callId,
+      payload: event.payload ?? {},
+      serverTime: new Date().toISOString(),
+    });
+    let delivered = 0;
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN || meta.uid !== targetUid) continue;
+      client.send(raw);
+      delivered += 1;
+    }
+    if (event.callId && event.payload?.session) {
+      const s = event.payload.session as { callerUid?: string; recipientUid?: string; status?: string };
+      if (s.callerUid && s.recipientUid) {
+        if (s.status === 'ringing' || s.status === 'active') {
+          activeCallWatchers.set(event.callId, {
+            callerUid: s.callerUid,
+            recipientUid: s.recipientUid,
+          });
+        } else {
+          activeCallWatchers.delete(event.callId);
+        }
+      }
+    }
+    return delivered;
+  };
+
+  function checkWsCallSignalRateLimit(ws: WebSocket): boolean {
+    const now = Date.now();
+    const recent = (wsCallSignalRate.get(ws) ?? []).filter((t) => now - t < 10_000);
+    if (recent.length >= 160) return false;
+    recent.push(now);
+    wsCallSignalRate.set(ws, recent);
+    return true;
+  }
+
+  function hasOpenSocketForUid(uid: string, excludeWs?: WebSocket): boolean {
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client === excludeWs) continue;
+      if (client.readyState === WebSocket.OPEN && meta.uid === uid) return true;
+    }
+    return false;
+  }
 
   function broadcastToRoom(roomId: string, event: unknown) {
     const clients = liveRooms.get(roomId);
@@ -9508,11 +9707,418 @@ export async function startServer(options?: StartServerOptions) {
             msg.type === 'rtc:ice-candidate') &&
           typeof msg.toPeerId === 'string'
         ) {
+          // Enforce room isolation and host-peer pairing for livestream RTC relay
+          const targetSocket = peerSockets.get(msg.toPeerId);
+          const roomClients = liveRooms.get(targetRoom);
+          const hostId = roomHostPeer.get(targetRoom);
+          if (
+            !targetSocket ||
+            !roomClients ||
+            !roomClients.has(ws) ||
+            !roomClients.has(targetSocket) ||
+            !hostId ||
+            (peerId !== hostId && msg.toPeerId !== hostId)
+          ) {
+            return;
+          }
           sendToPeer(msg.toPeerId, {
             type: msg.type,
             roomId: targetRoom,
             fromPeerId: peerId,
             payload: msg.payload ?? {},
+          });
+          return;
+        }
+
+        // ==================== STAGE 2: AUTHENTICATED 1-TO-1 CALL SIGNALING ====================
+        if (msg.type === 'discover:queue-join') {
+          const callerMeta = wsChatMeta.get(ws);
+          if (!callerMeta?.uid) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'UNAUTHORIZED',
+                error: 'Sign in to join live Discover video matching.',
+              })
+            );
+            return;
+          }
+          const acct = getUserAccountByUid(callerMeta.uid);
+          if (acct?.accountStatus === 'suspended') {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'FORBIDDEN',
+                error: 'Suspended accounts cannot join Discover video matching.',
+              })
+            );
+            return;
+          }
+          const myHandle = callerMeta.handle || acct?.handle || `@user_${callerMeta.uid.slice(0, 6)}`;
+          const myName = acct?.displayName || myHandle.replace(/^@/, '');
+          const myAvatar = acct?.avatarUrl || '';
+          const prefs = msg.payload ?? {};
+          const gender = String(prefs.gender || 'All').slice(0, 32);
+          const country = String(prefs.country || 'Global').slice(0, 40);
+          const language = String(prefs.language || 'All').slice(0, 40);
+          const vibe = String(prefs.vibe || 'Any Vibe').slice(0, 50);
+
+          // Remove stale closed sockets from queue
+          for (const [qUid, entry] of discoverMatchQueue.entries()) {
+            if (entry.ws.readyState !== WebSocket.OPEN) {
+              discoverMatchQueue.delete(qUid);
+            }
+          }
+
+          // Find another distinct authenticated live user waiting in Discover queue
+          let candidate: (typeof discoverMatchQueue extends Map<string, infer V> ? V : never) | null = null;
+          for (const [qUid, entry] of discoverMatchQueue.entries()) {
+            if (qUid === callerMeta.uid) continue;
+            if (entry.ws.readyState !== WebSocket.OPEN) continue;
+            const countryOk =
+              country === 'Global' || entry.country === 'Global' || country === entry.country;
+            const langOk =
+              language === 'All' || entry.language === 'All' || language === entry.language;
+            if (countryOk && langOk) {
+              candidate = entry;
+              break;
+            }
+            if (!candidate) candidate = entry;
+          }
+
+          if (!candidate) {
+            discoverMatchQueue.set(callerMeta.uid, {
+              uid: callerMeta.uid,
+              handle: myHandle,
+              name: myName,
+              avatarUrl: myAvatar,
+              ws,
+              gender,
+              country,
+              language,
+              vibe,
+              joinedAt: Date.now(),
+            });
+            ws.send(
+              JSON.stringify({
+                type: 'discover:queued',
+                payload: { waitingCount: discoverMatchQueue.size },
+              })
+            );
+            return;
+          }
+
+          discoverMatchQueue.delete(candidate.uid);
+          discoverMatchQueue.delete(callerMeta.uid);
+
+          const sessionRes = startCallSession({
+            callerUid: callerMeta.uid,
+            callerHandle: myHandle,
+            recipientUid: candidate.uid,
+            recipientHandle: candidate.handle,
+            callType: 'discover_video',
+            autoConnect: true,
+            consentConfirmed: false,
+          });
+          if (!sessionRes.ok || !sessionRes.session) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'SESSION_FAILED',
+                error: sessionRes.error || 'Could not start Discover call session.',
+              })
+            );
+            return;
+          }
+
+          activeCallWatchers.set(sessionRes.session.id, {
+            callerUid: sessionRes.session.callerUid,
+            recipientUid: sessionRes.session.recipientUid,
+          });
+
+          dispatchCallEventWs?.(callerMeta.uid, {
+            type: 'discover:matched',
+            callId: sessionRes.session.id,
+            payload: {
+              session: sessionRes.session,
+              role: 'caller',
+              mode: 'video',
+              peer: {
+                uid: candidate.uid,
+                handle: candidate.handle,
+                name: candidate.name,
+                avatarUrl: candidate.avatarUrl,
+                city: candidate.country === 'Global' ? 'Live' : candidate.country,
+                country: candidate.country,
+              },
+            },
+          });
+          dispatchCallEventWs?.(candidate.uid, {
+            type: 'discover:matched',
+            callId: sessionRes.session.id,
+            payload: {
+              session: sessionRes.session,
+              role: 'callee',
+              mode: 'video',
+              peer: {
+                uid: callerMeta.uid,
+                handle: myHandle,
+                name: myName,
+                avatarUrl: myAvatar,
+                city: country === 'Global' ? 'Live' : country,
+                country,
+              },
+            },
+          });
+          return;
+        }
+
+        if (msg.type === 'discover:queue-leave') {
+          const callerMeta = wsChatMeta.get(ws);
+          if (callerMeta?.uid) {
+            discoverMatchQueue.delete(callerMeta.uid);
+          }
+          return;
+        }
+
+        if (
+          msg.type === 'call:accept' ||
+          msg.type === 'call:reject' ||
+          msg.type === 'call:cancel' ||
+          msg.type === 'call:hangup' ||
+          msg.type === 'call:offer' ||
+          msg.type === 'call:answer' ||
+          msg.type === 'call:ice-candidate' ||
+          msg.type === 'call:renegotiate' ||
+          msg.type === 'call:state'
+        ) {
+          const callerMeta = wsChatMeta.get(ws);
+          if (!callerMeta?.uid) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'UNAUTHORIZED',
+                error: 'Authenticated session required for call signaling.',
+              })
+            );
+            return;
+          }
+          if (!checkWsCallSignalRateLimit(ws)) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'RATE_LIMITED',
+                error: 'Call signaling rate limit exceeded.',
+              })
+            );
+            return;
+          }
+          const callId =
+            typeof (msg as { callId?: unknown }).callId === 'string'
+              ? String((msg as { callId?: unknown }).callId).trim()
+              : typeof msg.payload?.callId === 'string'
+              ? String(msg.payload.callId).trim()
+              : '';
+          if (!callId || callId.length > 120) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'INVALID_CALL',
+                error: 'Valid callId is required.',
+              })
+            );
+            return;
+          }
+          const session = getCallSessionById(callId);
+          if (!session) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'NOT_FOUND',
+                callId,
+                error: 'Call session not found.',
+              })
+            );
+            return;
+          }
+          const isCaller = callerMeta.uid === session.callerUid;
+          const isRecipient = callerMeta.uid === session.recipientUid;
+          if (!isCaller && !isRecipient) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'FORBIDDEN',
+                callId,
+                error: 'You are not authorized to join or signal this call.',
+              })
+            );
+            return;
+          }
+          const targetUid = isCaller ? session.recipientUid : session.callerUid;
+
+          if (msg.type === 'call:accept') {
+            if (!isRecipient) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:error',
+                  code: 'FORBIDDEN',
+                  callId,
+                  error: 'Only the intended recipient can accept this call.',
+                })
+              );
+              return;
+            }
+            const accepted = acceptCallSession({ sessionId: callId, actorUid: callerMeta.uid });
+            if (!accepted.ok || !accepted.session) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:error',
+                  code: 'ACCEPT_FAILED',
+                  callId,
+                  error: accepted.error || 'Could not accept call.',
+                })
+              );
+              return;
+            }
+            const acceptedPayload = { session: accepted.session, acceptedByUid: callerMeta.uid };
+            dispatchCallEventWs?.(session.callerUid, {
+              type: 'call:accepted',
+              callId,
+              payload: acceptedPayload,
+            });
+            dispatchCallEventWs?.(session.recipientUid, {
+              type: 'call:accepted',
+              callId,
+              payload: acceptedPayload,
+            });
+            return;
+          }
+
+          if (msg.type === 'call:reject' || msg.type === 'call:cancel' || msg.type === 'call:hangup') {
+            const endStatus: 'rejected' | 'unanswered' | 'ended' =
+              msg.type === 'call:reject'
+                ? 'rejected'
+                : msg.type === 'call:cancel'
+                ? 'unanswered'
+                : session.status === 'ringing'
+                ? isRecipient
+                  ? 'rejected'
+                  : 'unanswered'
+                : 'ended';
+            const elapsedSeconds =
+              typeof msg.payload?.elapsedSeconds === 'number' && Number.isFinite(msg.payload.elapsedSeconds)
+                ? Math.max(0, Math.floor(msg.payload.elapsedSeconds))
+                : undefined;
+            const ended = endCallSession({
+              sessionId: callId,
+              actorUid: callerMeta.uid,
+              status: endStatus,
+              reason: endStatus,
+              elapsedSeconds,
+            });
+            if (ended.ok && ended.session) {
+              const endPayload = {
+                session: ended.session,
+                status: ended.session.status,
+                endedByUid: callerMeta.uid,
+                reason: endStatus,
+              };
+              dispatchCallEventWs?.(session.callerUid, {
+                type: 'call:ended',
+                callId,
+                payload: endPayload,
+              });
+              dispatchCallEventWs?.(session.recipientUid, {
+                type: 'call:ended',
+                callId,
+                payload: endPayload,
+              });
+            }
+            return;
+          }
+
+          // Active signaling relay (offer / answer / ice-candidate / renegotiate / state)
+          if (session.status !== 'ringing' && session.status !== 'active') {
+            ws.send(
+              JSON.stringify({
+                type: 'call:error',
+                code: 'CALL_ENDED',
+                callId,
+                error: 'Cannot signal an ended call session.',
+              })
+            );
+            return;
+          }
+
+          const rawPayload = msg.payload ?? {};
+          let relayPayload: Record<string, unknown> = {};
+          if (msg.type === 'call:offer' || msg.type === 'call:answer') {
+            const sdpObj = rawPayload.sdp as { type?: unknown; sdp?: unknown } | undefined;
+            const sdpType = typeof sdpObj?.type === 'string' ? sdpObj.type : '';
+            const sdpText = typeof sdpObj?.sdp === 'string' ? sdpObj.sdp : '';
+            if (
+              !['offer', 'answer', 'pranswer', 'rollback'].includes(sdpType) ||
+              sdpText.length > 65_536
+            ) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:error',
+                  code: 'INVALID_SDP',
+                  callId,
+                  error: 'Invalid WebRTC session description payload.',
+                })
+              );
+              return;
+            }
+            relayPayload = { sdp: { type: sdpType, sdp: sdpText } };
+          } else if (msg.type === 'call:ice-candidate') {
+            const cand = rawPayload.candidate as Record<string, unknown> | undefined;
+            const candStr = typeof cand?.candidate === 'string' ? cand.candidate : '';
+            if (!cand || candStr.length > 4096) {
+              ws.send(
+                JSON.stringify({
+                  type: 'call:error',
+                  code: 'INVALID_ICE',
+                  callId,
+                  error: 'Invalid ICE candidate payload.',
+                })
+              );
+              return;
+            }
+            relayPayload = {
+              candidate: {
+                candidate: candStr,
+                sdpMid: typeof cand.sdpMid === 'string' ? cand.sdpMid.slice(0, 64) : cand.sdpMid === null ? null : undefined,
+                sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : undefined,
+                usernameFragment:
+                  typeof cand.usernameFragment === 'string'
+                    ? cand.usernameFragment.slice(0, 128)
+                    : undefined,
+              },
+            };
+          } else if (msg.type === 'call:state') {
+            relayPayload = {
+              muted: typeof rawPayload.muted === 'boolean' ? rawPayload.muted : undefined,
+              cameraOn: typeof rawPayload.cameraOn === 'boolean' ? rawPayload.cameraOn : undefined,
+            };
+          } else {
+            // call:renegotiate
+            relayPayload = { reason: typeof rawPayload.reason === 'string' ? rawPayload.reason.slice(0, 60) : 'ice_restart' };
+          }
+
+          activeCallWatchers.set(callId, {
+            callerUid: session.callerUid,
+            recipientUid: session.recipientUid,
+          });
+
+          dispatchCallEventWs?.(targetUid, {
+            type: msg.type,
+            callId,
+            payload: {
+              ...relayPayload,
+              fromUid: callerMeta.uid,
+              fromPeerId: peerId,
+            },
           });
           return;
         }
@@ -9777,8 +10383,30 @@ export async function startServer(options?: StartServerOptions) {
       const closingMeta = wsChatMeta.get(ws);
       peerSockets.delete(peerId);
       wsMessageRate.delete(ws);
+      wsCallSignalRate.delete(ws);
       wsChatMeta.delete(ws);
       if (closingMeta?.uid) {
+        const queued = discoverMatchQueue.get(closingMeta.uid);
+        if (queued?.ws === ws) {
+          discoverMatchQueue.delete(closingMeta.uid);
+        }
+        if (!hasOpenSocketForUid(closingMeta.uid, ws)) {
+          for (const [callId, participants] of activeCallWatchers.entries()) {
+            if (participants.callerUid === closingMeta.uid) {
+              dispatchCallEventWs?.(participants.recipientUid, {
+                type: 'call:peer-disconnected',
+                callId,
+                payload: { uid: closingMeta.uid },
+              });
+            } else if (participants.recipientUid === closingMeta.uid) {
+              dispatchCallEventWs?.(participants.callerUid, {
+                type: 'call:peer-disconnected',
+                callId,
+                payload: { uid: closingMeta.uid },
+              });
+            }
+          }
+        }
         dropPresenceSession?.(closingMeta.uid, closingMeta.sessionId || peerId);
       }
       for (const [room, hostId] of roomHostPeer.entries()) {
@@ -10229,28 +10857,119 @@ export async function startServer(options?: StartServerOptions) {
     });
   });
 
+  let closePromise: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      clearInterval(presenceReaperTimer);
+      clearInterval(payoutSchedulerTimer);
+
+      // Notify and close active WebSocket clients cleanly
+      for (const client of wss.clients) {
+        try {
+          if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+            client.close(1001, 'Server shutting down');
+          }
+        } catch {
+          // ignore per-client close error
+        }
+      }
+
+      const wsClosed = new Promise<void>((resolve) => {
+        try {
+          wss.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+
+      // Stop accepting new HTTP connections and drop idle keep-alive sockets immediately
+      const httpClosed = new Promise<void>((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        const forceTimer = setTimeout(() => {
+          try {
+            server.closeAllConnections?.();
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 5000);
+        forceTimer.unref?.();
+        server.close(() => {
+          clearTimeout(forceTimer);
+          resolve();
+        });
+        try {
+          server.closeIdleConnections?.();
+        } catch {
+          // ignore if unsupported
+        }
+      });
+
+      await Promise.allSettled([wsClosed, httpClosed]);
+      closeSqlDb();
+    })();
+    return closePromise;
+  };
+
   return {
     app,
     server,
     wss,
-    close: async () => {
-      clearInterval(presenceReaperTimer);
-      clearInterval(payoutSchedulerTimer);
-      for (const client of wss.clients) {
-        try {
-          client.close();
-        } catch {
-          // ignore
-        }
-      }
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
+    close,
   };
 }
 
 if (process.env.VYBE_NO_AUTO_START !== '1') {
-  startServer().catch((err) => {
-    console.error('Failed to start VYBE CONNECT server:', err);
-    process.exit(1);
+  let activeHandle: Awaited<ReturnType<typeof startServer>> | null = null;
+  let shutdownStarted = false;
+
+  const performGracefulShutdown = (reason: string, exitCode: number) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    console.log(`[Shutdown] Initiating graceful shutdown (${reason})...`);
+
+    const hardExitTimer = setTimeout(() => {
+      console.error(`[Shutdown] Timed out waiting for clean exit (${reason}); forcing exit ${exitCode}.`);
+      process.exit(exitCode);
+    }, 10_000);
+    hardExitTimer.unref?.();
+
+    const closeTask = activeHandle ? activeHandle.close() : Promise.resolve().then(() => { closeSqlDb(); });
+    closeTask
+      .then(() => {
+        clearTimeout(hardExitTimer);
+        console.log(`[Shutdown] Clean shutdown complete (${reason}).`);
+        process.exit(exitCode);
+      })
+      .catch((err) => {
+        clearTimeout(hardExitTimer);
+        console.error(`[Shutdown] Error during shutdown (${reason}):`, err);
+        process.exit(1);
+      });
+  };
+
+  process.once('SIGTERM', () => performGracefulShutdown('SIGTERM', 0));
+  process.once('SIGINT', () => performGracefulShutdown('SIGINT', 0));
+  process.once('unhandledRejection', (reason) => {
+    console.error('[Fatal] Unhandled promise rejection:', reason);
+    performGracefulShutdown('unhandledRejection', 1);
   });
+  process.once('uncaughtException', (err) => {
+    console.error('[Fatal] Uncaught exception:', err);
+    performGracefulShutdown('uncaughtException', 1);
+  });
+
+  startServer()
+    .then((handle) => {
+      activeHandle = handle;
+    })
+    .catch((err) => {
+      console.error('Failed to start VYBE CONNECT server:', err);
+      closeSqlDb();
+      process.exit(1);
+    });
 }

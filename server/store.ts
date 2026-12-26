@@ -8,6 +8,8 @@ import {
   DEFAULT_GIFT_CATEGORY_CONFIGS,
   GIFT_CATEGORIES,
   INITIAL_GIFT_CATALOGUE as GIFT_CATALOGUE,
+  MAX_WITHDRAWAL_KES,
+  MIN_WITHDRAWAL_KES,
   calculateCallBilling,
   calculateGiftCommission,
   calculateWithdrawalFeeKes,
@@ -2489,14 +2491,24 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
       ? roundCurrency4(patch.coinToKesRate)
       : roundCurrency4(kesPerUsd / vcPerUsd);
 
-  const minWithdrawalUsd = Math.max(
-    1,
-    roundCurrency2(Number(patch.minWithdrawalUsd ?? current.minWithdrawalUsd ?? 5))
+  const rawMinKes = Number(patch.minWithdrawalKes ?? current.minWithdrawalKes ?? MIN_WITHDRAWAL_KES);
+  const minWithdrawalKes = Math.min(
+    MAX_WITHDRAWAL_KES,
+    Math.max(
+      MIN_WITHDRAWAL_KES,
+      Number.isFinite(rawMinKes) ? Math.round(rawMinKes) : MIN_WITHDRAWAL_KES
+    )
   );
-  const maxWithdrawalUsd = Math.max(
-    minWithdrawalUsd,
-    Math.min(15000, roundCurrency2(Number(patch.maxWithdrawalUsd ?? current.maxWithdrawalUsd ?? 15000)))
+  const rawMaxKes = Number(patch.maxWithdrawalKes ?? current.maxWithdrawalKes ?? MAX_WITHDRAWAL_KES);
+  const maxWithdrawalKes = Math.max(
+    minWithdrawalKes,
+    Math.min(
+      MAX_WITHDRAWAL_KES,
+      Number.isFinite(rawMaxKes) ? Math.round(rawMaxKes) : MAX_WITHDRAWAL_KES
+    )
   );
+  const minWithdrawalUsd = roundCurrency2(minWithdrawalKes / kesPerUsd);
+  const maxWithdrawalUsd = roundCurrency2(maxWithdrawalKes / kesPerUsd);
   const withdrawalCooldownDays = Math.max(
     1,
     Math.min(31, Math.round(Number(patch.withdrawalCooldownDays ?? current.withdrawalCooldownDays ?? 7)))
@@ -2504,14 +2516,6 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
   const monthlyAutoPayoutDay = Math.max(
     1,
     Math.min(28, Math.round(Number(patch.monthlyAutoPayoutDay ?? current.monthlyAutoPayoutDay ?? 5)))
-  );
-  const minWithdrawalKes = Math.max(
-    Math.round(minWithdrawalUsd * kesPerUsd),
-    Math.round(Number(patch.minWithdrawalKes ?? current.minWithdrawalKes ?? Math.round(minWithdrawalUsd * kesPerUsd)))
-  );
-  const maxWithdrawalKes = Math.max(
-    minWithdrawalKes,
-    Math.round(Number(patch.maxWithdrawalKes ?? current.maxWithdrawalKes ?? Math.round(maxWithdrawalUsd * kesPerUsd)))
   );
   const mpesaFeeKes = Math.max(0, roundCurrency2(Number(patch.mpesaFeeKes ?? current.mpesaFeeKes ?? 25)));
   const bankFeeKes = Math.max(0, roundCurrency2(Number(patch.bankFeeKes ?? current.bankFeeKes ?? 100)));
@@ -3688,6 +3692,9 @@ export function acceptCallSession(params: {
     if (session.status === 'active') return { ok: true, session };
     if (session.status !== 'ringing') {
       return { ok: false, statusCode: 400, error: `Cannot accept call in ${session.status} state.` };
+    }
+    if (session.recipientUid !== params.actorUid) {
+      return { ok: false, statusCode: 403, error: 'Only the intended recipient can accept this call.' };
     }
     const nowIso = new Date().toISOString();
     db.prepare(
@@ -6243,13 +6250,24 @@ export function listEligibleMonthlyPayoutCreators(minKes: number): Array<{
 
 export function getWithdrawalPolicyBounds(cfg: EconomyConfig = getEconomyConfig()) {
   const kesPerUsd = Math.max(1, Number(cfg.kesPerUsd ?? 130));
-  const minWithdrawalUsd = Math.max(1, roundCurrency2(Number(cfg.minWithdrawalUsd ?? 5)));
-  const maxWithdrawalUsd = Math.max(
-    minWithdrawalUsd,
-    Math.min(15000, roundCurrency2(Number(cfg.maxWithdrawalUsd ?? 15000)))
+  const rawMinKes = Number(cfg.minWithdrawalKes ?? MIN_WITHDRAWAL_KES);
+  const rawMaxKes = Number(cfg.maxWithdrawalKes ?? MAX_WITHDRAWAL_KES);
+  const minKes = Math.min(
+    MAX_WITHDRAWAL_KES,
+    Math.max(
+      MIN_WITHDRAWAL_KES,
+      Number.isFinite(rawMinKes) ? Math.round(rawMinKes) : MIN_WITHDRAWAL_KES
+    )
   );
-  const minKes = Math.round(minWithdrawalUsd * kesPerUsd);
-  const maxKes = Math.round(maxWithdrawalUsd * kesPerUsd);
+  const maxKes = Math.max(
+    minKes,
+    Math.min(
+      MAX_WITHDRAWAL_KES,
+      Number.isFinite(rawMaxKes) ? Math.round(rawMaxKes) : MAX_WITHDRAWAL_KES
+    )
+  );
+  const minWithdrawalUsd = roundCurrency2(minKes / kesPerUsd);
+  const maxWithdrawalUsd = roundCurrency2(maxKes / kesPerUsd);
   const cooldownDays = Math.max(1, Math.min(31, Math.round(Number(cfg.withdrawalCooldownDays ?? 7))));
   const monthlyAutoPayoutDay = Math.max(
     1,
@@ -6357,20 +6375,27 @@ export function createCreatorWithdrawalRequest(params: {
       }
     }
 
-    const amountKes = roundCurrency2(Number(params.amountKes));
-    const amountUsd = roundCurrency2(amountKes / bounds.kesPerUsd);
-    if (!Number.isFinite(amountKes) || amountKes < bounds.minKes - 0.01) {
+    const rawAmountKes = Number(params.amountKes);
+    const amountKes = roundCurrency2(rawAmountKes);
+    if (!Number.isFinite(rawAmountKes) || !Number.isFinite(amountKes) || amountKes <= 0) {
       return {
         ok: false,
         statusCode: 400,
-        error: `Minimum withdrawal is $${bounds.minWithdrawalUsd.toLocaleString('en-US')} USD (KES ${bounds.minKes.toLocaleString('en-US')}).`,
+        error: `Enter a valid withdrawal amount between KES ${bounds.minKes.toLocaleString('en-US')} and KES ${bounds.maxKes.toLocaleString('en-US')}.`,
       };
     }
-    if (amountKes > bounds.maxKes + 0.01 || amountUsd > bounds.maxWithdrawalUsd + 0.01) {
+    if (amountKes < bounds.minKes) {
       return {
         ok: false,
         statusCode: 400,
-        error: `Maximum withdrawal per payout is $${bounds.maxWithdrawalUsd.toLocaleString('en-US')} USD (KES ${bounds.maxKes.toLocaleString('en-US')}).`,
+        error: `Minimum withdrawal is KES ${bounds.minKes.toLocaleString('en-US')} (~$${bounds.minWithdrawalUsd.toLocaleString('en-US')} USD).`,
+      };
+    }
+    if (amountKes > bounds.maxKes) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Maximum withdrawal per payout is KES ${bounds.maxKes.toLocaleString('en-US')} (~$${bounds.maxWithdrawalUsd.toLocaleString('en-US')} USD).`,
       };
     }
 

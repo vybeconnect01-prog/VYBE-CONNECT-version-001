@@ -638,11 +638,11 @@ async function runTests() {
         status: 'verified',
       });
 
-      // Below $5 USD (KES 650) minimum rejected
+      // Below KES 500 minimum rejected
       const tooLow = createCreatorWithdrawalRequest({
         uid: creatorUid,
         handle: '@wd_sandbox_creator',
-        amountKes: 649,
+        amountKes: 499,
         channel: 'mpesa',
         destination: '254712345678',
         clientRequestId: 'wd_test_low',
@@ -651,11 +651,11 @@ async function runTests() {
       assert.equal(tooLow.ok, false);
       assert.equal(tooLow.statusCode, 400);
 
-      // Above $15,000 USD (KES 1,950,000) maximum rejected
+      // Above KES 500,000 maximum rejected
       const tooHigh = createCreatorWithdrawalRequest({
         uid: creatorUid,
         handle: '@wd_sandbox_creator',
-        amountKes: 1950001,
+        amountKes: 500001,
         channel: 'bank',
         destination: '0110099887766',
         clientRequestId: 'wd_test_high',
@@ -784,8 +784,8 @@ async function runTests() {
       const dashboard = getCreatorEarningsDashboardData(creatorUid, '@wd_sandbox_creator');
       assert.ok(dashboard.withdrawals.some((w) => w.reference === created.receipt?.reference));
       assert.equal(dashboard.payoutSchedule?.manualCooldownActive, true);
-      assert.equal(dashboard.payoutSchedule?.minWithdrawalUsd, 5);
-      assert.equal(dashboard.payoutSchedule?.maxWithdrawalUsd, 15000);
+      assert.equal(dashboard.payoutSchedule?.minWithdrawalUsd, 3.85);
+      assert.equal(dashboard.payoutSchedule?.maxWithdrawalUsd, 3846.15);
       const highDashboard = getCreatorEarningsDashboardData(highUid, '@wd_sandbox_high');
       assert.ok(highDashboard.withdrawals.some((w) => w.reference === highReview.receipt?.reference));
       const ledgerRows = getSqlDb()

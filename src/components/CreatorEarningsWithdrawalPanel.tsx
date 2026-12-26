@@ -24,6 +24,8 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_ECONOMY_CONFIG,
+  MAX_WITHDRAWAL_KES,
+  MIN_WITHDRAWAL_KES,
   calculateWithdrawalFeeKes,
   formatKesCurrency,
   formatUsdAmount,
@@ -184,21 +186,20 @@ export function CreatorEarningsWithdrawalPanel({
 }: CreatorEarningsWithdrawalPanelProps) {
   const wConfig = earningsDashboard?.withdrawalConfig;
   const kesPerUsd = Math.max(1, Number(wConfig?.kesPerUsd ?? config.kesPerUsd ?? 130));
-  const minWithdrawalUsd = Math.max(1, Number(wConfig?.minWithdrawalUsd ?? config.minWithdrawalUsd ?? 5));
-  const maxWithdrawalUsd = Math.max(
-    minWithdrawalUsd,
-    Math.min(15000, Number(wConfig?.maxWithdrawalUsd ?? config.maxWithdrawalUsd ?? 15000))
-  );
-  const cooldownDays = Math.max(1, Number(wConfig?.withdrawalCooldownDays ?? config.withdrawalCooldownDays ?? 7));
-  const monthlyAutoPayoutDay = Math.max(1, Number(wConfig?.monthlyAutoPayoutDay ?? config.monthlyAutoPayoutDay ?? 5));
-  const minWithdrawalKes = Math.max(
-    Math.round(minWithdrawalUsd * kesPerUsd),
-    Number(wConfig?.minWithdrawalKes ?? config.minWithdrawalKes ?? Math.round(minWithdrawalUsd * kesPerUsd))
+  const rawMinKes = Number(wConfig?.minWithdrawalKes ?? config.minWithdrawalKes ?? MIN_WITHDRAWAL_KES);
+  const rawMaxKes = Number(wConfig?.maxWithdrawalKes ?? config.maxWithdrawalKes ?? MAX_WITHDRAWAL_KES);
+  const minWithdrawalKes = Math.min(
+    MAX_WITHDRAWAL_KES,
+    Math.max(MIN_WITHDRAWAL_KES, Number.isFinite(rawMinKes) ? Math.round(rawMinKes) : MIN_WITHDRAWAL_KES)
   );
   const maxWithdrawalKes = Math.max(
     minWithdrawalKes,
-    Number(wConfig?.maxWithdrawalKes ?? config.maxWithdrawalKes ?? Math.round(maxWithdrawalUsd * kesPerUsd))
+    Math.min(MAX_WITHDRAWAL_KES, Number.isFinite(rawMaxKes) ? Math.round(rawMaxKes) : MAX_WITHDRAWAL_KES)
   );
+  const minWithdrawalUsd = Math.round((minWithdrawalKes / kesPerUsd) * 100) / 100;
+  const maxWithdrawalUsd = Math.round((maxWithdrawalKes / kesPerUsd) * 100) / 100;
+  const cooldownDays = Math.max(1, Number(wConfig?.withdrawalCooldownDays ?? config.withdrawalCooldownDays ?? 7));
+  const monthlyAutoPayoutDay = Math.max(1, Number(wConfig?.monthlyAutoPayoutDay ?? config.monthlyAutoPayoutDay ?? 5));
   const payoutSchedule = earningsDashboard?.payoutSchedule;
   const savedPayoutMethod = earningsDashboard?.payoutMethod ?? null;
   const requireAdminApprovalAboveKes = Number(
