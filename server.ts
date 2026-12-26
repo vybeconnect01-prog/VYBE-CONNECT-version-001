@@ -148,6 +148,7 @@ import {
   listMaskedAdminUsers,
   listModerationReports,
   listPayoutReceiptsForUid,
+  countServerSocialPostsForViewer,
   listServerSocialPosts,
   listServerSocialPostsForViewer,
   listServerUserAccounts,
@@ -2416,9 +2417,25 @@ export async function startServer(options?: StartServerOptions) {
 
   app.get('/api/social/posts', async (req: Request, res: Response) => {
     const viewerUid = await resolveOptionalViewerUid(req);
-    const posts = listServerSocialPostsForViewer(viewerUid).map(annotatePostMediaAvailability);
-    res.setHeader('Cache-Control', viewerUid ? 'private, no-store' : 'no-cache');
-    res.json({ posts });
+    const rawLimit = req.query.limit;
+    const rawOffset = req.query.offset;
+    const parsedLimit =
+      typeof rawLimit === 'string' && rawLimit.trim() !== '' && Number.isFinite(Number(rawLimit))
+        ? Math.max(1, Math.min(200, Math.floor(Number(rawLimit))))
+        : undefined;
+    const parsedOffset =
+      typeof rawOffset === 'string' && rawOffset.trim() !== '' && Number.isFinite(Number(rawOffset))
+        ? Math.max(0, Math.floor(Number(rawOffset)))
+        : 0;
+    const total = countServerSocialPostsForViewer(viewerUid);
+    const posts = listServerSocialPostsForViewer(viewerUid, {
+      limit: parsedLimit,
+      offset: parsedOffset,
+    }).map(annotatePostMediaAvailability);
+    const nextOffset = parsedOffset + posts.length;
+    const hasMore = nextOffset < total;
+    res.setHeader('Cache-Control', viewerUid ? 'private, no-store' : 'no-store');
+    res.json({ posts, total, hasMore, nextOffset });
   });
 
   app.get('/api/social/posts/:id', async (req: Request, res: Response) => {

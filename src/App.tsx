@@ -171,6 +171,7 @@ import {
   incrementLiveStreamGiftsIfRemote,
   isSeedPostId,
   loadGiftCatalogAndEconomyConfig,
+  loadLatestPublishedVideosFromFirestore,
   loadReceivedGiftsForUser,
   loadUserAccountCollections,
   markFirestoreConversationRead,
@@ -450,6 +451,10 @@ export default function App() {
   );
   const mainContainerRef = useRef<HTMLElement | null>(null);
   const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
+  const [feedRefreshing, setFeedRefreshing] = useState(false);
+  const [feedRefreshError, setFeedRefreshError] = useState<string | null>(null);
+  const feedRefreshingRef = useRef(false);
+  const prevActiveSectionRef = useRef<AppSection>(activeSection);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
   useEffect(() => {
@@ -493,6 +498,10 @@ export default function App() {
       avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
     };
   });
+  const userInterestsRef = useRef<string[]>(user.interests);
+  useEffect(() => {
+    userInterestsRef.current = user.interests;
+  }, [user.interests]);
   useEffect(() => {
     if (!fbUser?.uid || user.uid !== fbUser.uid) return;
     saveUserUiSnapshot({
@@ -3140,15 +3149,161 @@ export default function App() {
 
   const feedHydrationSeqRef = useRef(0);
 
+  const mapServerSocialPost = useCallback(
+    (
+      sp: {
+        id: string;
+        authorUid: string;
+        authorHandle: string;
+        authorName?: string;
+        authorAvatarUrl?: string;
+        authorVerified?: boolean;
+        authorIsOfficial?: boolean;
+        caption: string;
+        sound?: string;
+        soundId?: string;
+        soundStartSec?: number;
+        soundEndSec?: number;
+        videoVolume?: number;
+        musicVolume?: number;
+        visualTag?: string;
+        themeIndex?: number;
+        mediaUrl?: string;
+        posterUrl?: string;
+        mediaType?: 'image' | 'video';
+        mediaId?: string;
+        storagePath?: string;
+        originalStoragePath?: string;
+        mimeType?: string;
+        videoCodec?: string;
+        audioCodec?: string;
+        durationSec?: number;
+        fileSizeBytes?: number;
+        videoStatus?: 'processing' | 'ready' | 'failed';
+        isPrivate?: boolean;
+        category: string;
+        hashtags: string[];
+        likes: number;
+        views: number;
+        reposts?: number;
+        saves?: number;
+        shares?: number;
+        likedByMe?: boolean;
+        savedByMe?: boolean;
+        repostedByMe?: boolean;
+        comments: Array<{
+          id: string;
+          userHandle: string;
+          text: string;
+          createdAt: string;
+        }>;
+        createdAt: string;
+      },
+      activeUid: string | null
+    ): VybePost => {
+      const seedCreator = SEED_CREATOR_DIRECTORY.find(
+        (c) =>
+          c.uid === sp.authorUid ||
+          c.handle.toLowerCase() === (sp.authorHandle || '').toLowerCase()
+      );
+      const handleLower = (sp.authorHandle || '').trim().toLowerCase();
+      return {
+        id: sp.id,
+        authorUid: sp.authorUid,
+        authorName: sp.authorName || seedCreator?.name || 'Vybe Creator',
+        handle: sp.authorHandle,
+        avatarInitials: getInitials(sp.authorName || sp.authorHandle),
+        authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
+        verified: isOfficialVybeAccount({
+          uid: sp.authorUid,
+          handle: sp.authorHandle,
+        }),
+        followed: followsHydratedRef.current
+          ? followedHandlesRef.current.has(handleLower)
+          : false,
+        isMine: Boolean(activeUid && sp.authorUid === activeUid),
+        caption: sp.caption,
+        sound: sp.sound || 'Original Sound · Vybe Studio',
+        soundId: sp.soundId,
+        soundStartSec:
+          typeof sp.soundStartSec === 'number' ? sp.soundStartSec : undefined,
+        soundEndSec:
+          typeof sp.soundEndSec === 'number' ? sp.soundEndSec : undefined,
+        videoVolume:
+          typeof sp.videoVolume === 'number' ? sp.videoVolume : undefined,
+        musicVolume:
+          typeof sp.musicVolume === 'number' ? sp.musicVolume : undefined,
+        category: sp.category || 'Creators',
+        hashtags:
+          Array.isArray(sp.hashtags) && sp.hashtags.length > 0
+            ? sp.hashtags
+            : ['#VybeConnect'],
+        mediaUrl: sp.mediaUrl,
+        posterUrl: sp.posterUrl,
+        mediaType: sp.mediaType,
+        mediaId: sp.mediaId,
+        storagePath: sp.storagePath,
+        originalStoragePath: sp.originalStoragePath,
+        mimeType: sp.mimeType,
+        videoCodec: sp.videoCodec,
+        audioCodec: sp.audioCodec,
+        durationSec: sp.durationSec,
+        fileSizeBytes: sp.fileSizeBytes,
+        videoStatus: sp.videoStatus ?? 'ready',
+        isPrivate: Boolean(sp.isPrivate),
+        visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
+        themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
+        likes: sp.likes ?? 0,
+        liked: Boolean(sp.likedByMe),
+        saved: Boolean(sp.savedByMe),
+        reposted: Boolean(sp.repostedByMe),
+        saves: sp.saves ?? 0,
+        shares: sp.shares ?? 0,
+        reposts: sp.reposts ?? 0,
+        views: sp.views ?? 0,
+        watchTimeScore: 90,
+        watchTimeMinutes: 1,
+        publishedAt: sp.createdAt,
+        status: 'published',
+        comments: Array.isArray(sp.comments)
+          ? sp.comments.map((c) => ({
+              id: c.id,
+              user: c.userHandle,
+              text: c.text,
+              time: 'Saved',
+            }))
+          : [],
+      };
+    },
+    []
+  );
+
   const hydrateServerFeed = useCallback(
     async (
       activeUser: { uid: string; getIdToken: () => Promise<string> } | null,
-      options?: { rankWithRecs?: boolean; resetPrivateState?: boolean }
-    ) => {
+      options?: {
+        rankWithRecs?: boolean;
+        resetPrivateState?: boolean;
+        manual?: boolean;
+        showErrors?: boolean;
+      }
+    ): Promise<{ ok: boolean; addedCount: number; error?: string }> => {
+      const isManual = Boolean(options?.manual);
+      const showErrors = Boolean(options?.showErrors ?? isManual);
+      if (isManual && feedRefreshingRef.current) {
+        return { ok: false, addedCount: 0, error: 'Feed is already refreshing.' };
+      }
+
       const seq = ++feedHydrationSeqRef.current;
       const activeUid = activeUser?.uid ?? null;
       const rankWithRecs = options?.rankWithRecs ?? false;
       const seedIds = new Set(INITIAL_POSTS.map((p) => p.id));
+
+      if (isManual) {
+        feedRefreshingRef.current = true;
+        setFeedRefreshing(true);
+        setFeedRefreshError(null);
+      }
 
       if (options?.resetPrivateState) {
         setPosts((prev) =>
@@ -3162,6 +3317,8 @@ export default function App() {
       }
 
       let currentPool: VybePost[] = [...INITIAL_POSTS];
+      let addedCount = 0;
+      let latestPostId: string | undefined;
       try {
         void fetch('/api/verification/official')
           .then((r) => (r.ok ? r.json() : null))
@@ -3180,221 +3337,190 @@ export default function App() {
           }
         }
 
-        const postsRes = await fetch('/api/social/posts', {
-          headers,
-          cache: 'no-store',
-        });
-        if (seq !== feedHydrationSeqRef.current) return;
-
-        if (postsRes.ok) {
-          const data = (await postsRes.json()) as {
-            posts?: Array<{
-              id: string;
-              authorUid: string;
-              authorHandle: string;
-              authorName?: string;
-              authorAvatarUrl?: string;
-              authorVerified?: boolean;
-              authorIsOfficial?: boolean;
-              caption: string;
-              sound?: string;
-              soundId?: string;
-              soundStartSec?: number;
-              soundEndSec?: number;
-              videoVolume?: number;
-              musicVolume?: number;
-              visualTag?: string;
-              themeIndex?: number;
-              mediaUrl?: string;
-              posterUrl?: string;
-              mediaType?: 'image' | 'video';
-              mediaId?: string;
-              storagePath?: string;
-              originalStoragePath?: string;
-              mimeType?: string;
-              videoCodec?: string;
-              audioCodec?: string;
-              durationSec?: number;
-              fileSizeBytes?: number;
-              videoStatus?: 'processing' | 'ready' | 'failed';
-              isPrivate?: boolean;
-              category: string;
-              hashtags: string[];
-              likes: number;
-              views: number;
-              reposts?: number;
-              saves?: number;
-              shares?: number;
-              likedByMe?: boolean;
-              savedByMe?: boolean;
-              repostedByMe?: boolean;
-              comments: Array<{
-                id: string;
-                userHandle: string;
-                text: string;
-                createdAt: string;
-              }>;
-              createdAt: string;
-            }>;
-          };
-
-          const serverRows = Array.isArray(data?.posts) ? data.posts : [];
-          const hydrated: VybePost[] = serverRows
-            .filter((sp) => !sp.mediaUrl?.startsWith('blob:'))
-            .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
-            .map((sp) => {
-              const seedCreator = SEED_CREATOR_DIRECTORY.find(
-                (c) =>
-                  c.uid === sp.authorUid ||
-                  c.handle.toLowerCase() === (sp.authorHandle || '').toLowerCase()
-              );
-              const handleLower = (sp.authorHandle || '').trim().toLowerCase();
-              const isSeedSameUid = Boolean(seedCreator && seedCreator.uid === sp.authorUid);
-              return {
-                id: sp.id,
-                authorUid: sp.authorUid,
-                authorName: sp.authorName || seedCreator?.name || 'Vybe Creator',
-                handle: sp.authorHandle,
-                avatarInitials: getInitials(sp.authorName || sp.authorHandle),
-                authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
-                verified: isOfficialVybeAccount({
-                  uid: sp.authorUid,
-                  handle: sp.authorHandle,
-                }),
-                followed: followsHydratedRef.current
-                  ? followedHandlesRef.current.has(handleLower)
-                  : false,
-                isMine: Boolean(activeUid && sp.authorUid === activeUid),
-                caption: sp.caption,
-                sound: sp.sound || 'Original Sound · Vybe Studio',
-                soundId: sp.soundId,
-                soundStartSec:
-                  typeof sp.soundStartSec === 'number' ? sp.soundStartSec : undefined,
-                soundEndSec:
-                  typeof sp.soundEndSec === 'number' ? sp.soundEndSec : undefined,
-                videoVolume:
-                  typeof sp.videoVolume === 'number' ? sp.videoVolume : undefined,
-                musicVolume:
-                  typeof sp.musicVolume === 'number' ? sp.musicVolume : undefined,
-                category: sp.category || 'Creators',
-                hashtags:
-                  Array.isArray(sp.hashtags) && sp.hashtags.length > 0
-                    ? sp.hashtags
-                    : ['#VybeConnect'],
-                mediaUrl: sp.mediaUrl,
-                posterUrl: sp.posterUrl,
-                mediaType: sp.mediaType,
-                mediaId: sp.mediaId,
-                storagePath: sp.storagePath,
-                originalStoragePath: sp.originalStoragePath,
-                mimeType: sp.mimeType,
-                videoCodec: sp.videoCodec,
-                audioCodec: sp.audioCodec,
-                durationSec: sp.durationSec,
-                fileSizeBytes: sp.fileSizeBytes,
-                videoStatus: sp.videoStatus ?? 'ready',
-                isPrivate: Boolean(sp.isPrivate),
-                visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
-                themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
-                likes: sp.likes ?? 0,
-                liked: Boolean(sp.likedByMe),
-                saved: Boolean(sp.savedByMe),
-                reposted: Boolean(sp.repostedByMe),
-                saves: sp.saves ?? 0,
-                shares: sp.shares ?? 0,
-                reposts: sp.reposts ?? 0,
-                views: sp.views ?? 0,
-                watchTimeScore: 90,
-                watchTimeMinutes: 1,
-                publishedAt: sp.createdAt,
-                status: 'published',
-                comments: Array.isArray(sp.comments)
-                  ? sp.comments.map((c) => ({
-                      id: c.id,
-                      user: c.userHandle,
-                      text: c.text,
-                      time: 'Saved',
-                    }))
-                  : [],
-              };
-            });
-
-          const uniqueServer = hydrated.filter((p) => !seedIds.has(p.id));
-          const serverById = new Map(uniqueServer.map((p) => [p.id, p]));
-          currentPool = [...uniqueServer, ...INITIAL_POSTS];
-
-          const deferredNewOnes: VybePost[] = [];
-          setPosts((prev) => {
-            const prevById = new Map(prev.map((p) => [p.id, p]));
-            const userScrolledMidFeed =
-              feedScrollTopRef.current > 120 &&
-              prev.some((p) => !seedIds.has(p.id)) &&
-              !options?.resetPrivateState;
-
-            const mergedServer: VybePost[] = [];
-            for (const srv of uniqueServer) {
-              const prior = prevById.get(srv.id);
-              if (prior) {
-                mergedServer.push({
-                  ...srv,
-                  liked: activeUid ? srv.liked : prior.liked,
-                  saved: activeUid ? srv.saved : prior.saved,
-                  reposted: activeUid ? srv.reposted : prior.reposted,
-                  likes: Math.max(srv.likes, prior.likes),
-                  saves: Math.max(srv.saves, prior.saves),
-                  shares: Math.max(srv.shares, prior.shares),
-                });
-              } else if (userScrolledMidFeed) {
-                deferredNewOnes.push(srv);
-              } else {
-                mergedServer.push(srv);
-              }
-            }
-            const preservedFirestoreOnly = prev
-              .filter(
-                (p) =>
-                  !seedIds.has(p.id) &&
-                  !serverById.has(p.id) &&
-                  !p.isPrivate &&
-                  !p.mediaUrl?.startsWith('blob:') &&
-                  (Boolean(p.mediaUrl?.startsWith('https://')) ||
-                    Boolean(p.storagePath?.startsWith('vybe-uploads/')))
-              )
-              .map((p) => ({
-                ...p,
-                isMine: Boolean(activeUid && p.authorUid === activeUid),
-              }));
-            const refreshedSeeds = INITIAL_POSTS.map((seed) => {
-              const prior = prevById.get(seed.id);
-              return prior
-                ? { ...seed, liked: prior.liked, saved: prior.saved, likes: prior.likes, comments: prior.comments, isMine: false }
-                : { ...seed, isMine: false };
-            });
-            return [...mergedServer, ...preservedFirestoreOnly, ...refreshedSeeds];
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+        let postsRes: Response;
+        let firestoreVideosPromise: Promise<VybePost[]> = Promise.resolve([]);
+        if (isManual && activeUid) {
+          firestoreVideosPromise = loadLatestPublishedVideosFromFirestore(activeUid, 100);
+        }
+        try {
+          postsRes = await fetch('/api/social/posts', {
+            headers,
+            cache: 'no-store',
+            signal: controller.signal,
           });
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
 
-          if (deferredNewOnes.length > 0) {
-            setPendingNewPosts((prev) => {
-              const seen = new Set(prev.map((p) => p.id));
-              return [...deferredNewOnes.filter((p) => !seen.has(p.id)), ...prev];
-            });
+        if (seq !== feedHydrationSeqRef.current) {
+          return { ok: true, addedCount: 0 };
+        }
+
+        if (!postsRes.ok) {
+          const msg =
+            postsRes.status >= 500
+              ? 'Unable to refresh feed right now. Server is temporarily unavailable.'
+              : `Unable to refresh feed (status ${postsRes.status}).`;
+          if (showErrors) {
+            setFeedRefreshError(msg);
+          }
+          return { ok: false, addedCount: 0, error: msg };
+        }
+
+        const data = (await postsRes.json()) as {
+          posts?: Array<Parameters<typeof mapServerSocialPost>[0]>;
+          total?: number;
+          hasMore?: boolean;
+          nextOffset?: number;
+        };
+
+        const serverRows = Array.isArray(data?.posts) ? data.posts : [];
+        const hydrated: VybePost[] = serverRows
+          .filter((sp) => !sp.mediaUrl?.startsWith('blob:'))
+          .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
+          .map((sp) => mapServerSocialPost(sp, activeUid));
+
+        const firestoreVideos = isManual ? await firestoreVideosPromise : [];
+        if (seq !== feedHydrationSeqRef.current) {
+          return { ok: true, addedCount: 0 };
+        }
+
+        const mergedById = new Map<string, VybePost>();
+        for (const sp of hydrated) {
+          if (!seedIds.has(sp.id)) mergedById.set(sp.id, sp);
+        }
+        for (const fv of firestoreVideos) {
+          if (
+            !seedIds.has(fv.id) &&
+            !fv.mediaUrl?.startsWith('blob:') &&
+            !mergedById.has(fv.id)
+          ) {
+            mergedById.set(fv.id, fv);
           }
         }
-      } catch {
-        // Keep available feed if server social posts endpoint is temporarily unreachable
+
+        const uniqueServer = Array.from(mergedById.values()).sort((a, b) => {
+          const dateDiff = (b.publishedAt || '').localeCompare(a.publishedAt || '');
+          if (dateDiff !== 0) return dateDiff;
+          return b.id.localeCompare(a.id);
+        });
+        latestPostId = uniqueServer[0]?.id;
+        currentPool = [...uniqueServer, ...INITIAL_POSTS];
+
+        if (typeof data.nextOffset === 'number') {
+          forYouOffsetRef.current = data.nextOffset;
+        } else {
+          forYouOffsetRef.current = serverRows.length;
+        }
+        if (typeof data.hasMore === 'boolean') {
+          setHasMoreForYou(data.hasMore);
+        }
+
+        const deferredNewOnes: VybePost[] = [];
+        setPosts((prev) => {
+          const prevById = new Map(prev.map((p) => [p.id, p]));
+          const userScrolledMidFeed =
+            !isManual &&
+            feedScrollTopRef.current > 120 &&
+            prev.some((p) => !seedIds.has(p.id)) &&
+            !options?.resetPrivateState;
+
+          const mergedServer: VybePost[] = [];
+          const includedIds = new Set<string>();
+          for (const srv of uniqueServer) {
+            if (includedIds.has(srv.id)) continue;
+            includedIds.add(srv.id);
+            const prior = prevById.get(srv.id);
+            if (prior) {
+              mergedServer.push({
+                ...srv,
+                liked: activeUid ? srv.liked : prior.liked,
+                saved: activeUid ? srv.saved : prior.saved,
+                reposted: activeUid ? srv.reposted : prior.reposted,
+                likes: Math.max(srv.likes, prior.likes),
+                saves: Math.max(srv.saves, prior.saves),
+                shares: Math.max(srv.shares, prior.shares),
+              });
+            } else if (userScrolledMidFeed) {
+              deferredNewOnes.push(srv);
+            } else {
+              addedCount += 1;
+              mergedServer.push(srv);
+            }
+          }
+          const preservedFirestoreOnly = prev
+            .filter(
+              (p) =>
+                !seedIds.has(p.id) &&
+                !includedIds.has(p.id) &&
+                !p.isPrivate &&
+                !p.mediaUrl?.startsWith('blob:') &&
+                (Boolean(p.mediaUrl?.startsWith('https://')) ||
+                  Boolean(p.storagePath?.startsWith('vybe-uploads/')))
+            )
+            .map((p) => ({
+              ...p,
+              isMine: Boolean(activeUid && p.authorUid === activeUid),
+            }));
+          const refreshedSeeds = INITIAL_POSTS.map((seed) => {
+            const prior = prevById.get(seed.id);
+            return prior
+              ? { ...seed, liked: prior.liked, saved: prior.saved, likes: prior.likes, comments: prior.comments, isMine: false }
+              : { ...seed, isMine: false };
+          });
+          return [...mergedServer, ...preservedFirestoreOnly, ...refreshedSeeds];
+        });
+
+        setFeedRefreshError(null);
+        if (isManual) {
+          setPendingNewPosts([]);
+          feedScrollTopRef.current = 0;
+          if (latestPostId) {
+            setActivePostId(latestPostId);
+          }
+        } else if (deferredNewOnes.length > 0) {
+          setPendingNewPosts((prev) => {
+            const seen = new Set(prev.map((p) => p.id));
+            return [...deferredNewOnes.filter((p) => !seen.has(p.id)), ...prev];
+          });
+        }
+      } catch (err) {
+        const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+        const msg = isTimeout
+          ? 'Feed refresh timed out. Check your connection and try again.'
+          : 'Could not refresh the feed. Check your connection and try again.';
+        if (showErrors) {
+          setFeedRefreshError(msg);
+        }
+        return { ok: false, addedCount: 0, error: msg };
+      } finally {
+        if (isManual) {
+          feedRefreshingRef.current = false;
+          setFeedRefreshing(false);
+        }
       }
 
-      if (!rankWithRecs || seq !== feedHydrationSeqRef.current) return;
+      if (!rankWithRecs || seq !== feedHydrationSeqRef.current) {
+        return { ok: true, addedCount };
+      }
 
       // Avoid interrupting the active viewport when the user has already scrolled down
-      if (feedScrollTopRef.current > 120) return;
+      if (feedScrollTopRef.current > 120) {
+        return { ok: true, addedCount };
+      }
 
       try {
+        const effectiveInterests =
+          Array.isArray(userInterestsRef.current) && userInterestsRef.current.length > 0
+            ? userInterestsRef.current
+            : INITIAL_USER.interests;
         const recRes = await fetch('/api/recommendations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            userInterests: INITIAL_USER.interests,
+            userInterests: effectiveInterests,
             followedHandles: Array.from(followedHandlesRef.current),
             videos: currentPool.map((p) => ({
               id: p.id,
@@ -3414,9 +3540,13 @@ export default function App() {
             })),
           }),
         });
-        if (!recRes.ok || seq !== feedHydrationSeqRef.current) return;
+        if (!recRes.ok || seq !== feedHydrationSeqRef.current) {
+          return { ok: true, addedCount };
+        }
         const data = (await recRes.json()) as { ranked?: { id: string }[] };
-        if (!Array.isArray(data.ranked) || data.ranked.length === 0) return;
+        if (!Array.isArray(data.ranked) || data.ranked.length === 0) {
+          return { ok: true, addedCount };
+        }
         const order = new Map<string, number>();
         data.ranked.forEach((item, idx) => order.set(item.id, idx));
         setPosts((prev) =>
@@ -3432,13 +3562,44 @@ export default function App() {
       } catch {
         // Keep default chronological + seed feed order if recommendation service is unreachable
       }
+
+      return { ok: true, addedCount };
     },
-    []
+    [mapServerSocialPost]
   );
+
+  const handleRefreshFeed = useCallback(async (): Promise<boolean> => {
+    const activeUser = auth.currentUser || fbUser;
+    const result = await hydrateServerFeed(activeUser, {
+      manual: true,
+      showErrors: true,
+      rankWithRecs: false,
+    });
+    if (result.ok) {
+      if (result.addedCount > 0) {
+        showToast(
+          `${result.addedCount} new ${result.addedCount === 1 ? 'post' : 'posts'} loaded`,
+          '✨'
+        );
+      }
+      return true;
+    } else if (result.error && result.error !== 'Feed is already refreshing.') {
+      showToast(result.error, '⚠️');
+    }
+    return false;
+  }, [fbUser, hydrateServerFeed]);
 
   useEffect(() => {
     void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
   }, [hydrateServerFeed]);
+
+  useEffect(() => {
+    const prev = prevActiveSectionRef.current;
+    prevActiveSectionRef.current = activeSection;
+    if (prev !== 'home' && activeSection === 'home') {
+      void hydrateServerFeed(auth.currentUser || fbUser, { rankWithRecs: false });
+    }
+  }, [activeSection, fbUser, hydrateServerFeed]);
 
   // Ensure auth persistence settles BEFORE subscribing to auth state so sessions and routes restore in deterministic order
   useEffect(() => {
@@ -6537,63 +6698,66 @@ export default function App() {
     if (loadingMoreForYou) return;
     setLoadingMoreForYou(true);
     try {
-      const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
-      const nextOffset = forYouOffsetRef.current + 12;
-      const res = await fetch('/api/recommendations/feed', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          userInterests: user.interests,
-          followedHandles,
-          blockedHandles,
-          offset: nextOffset,
-          limit: 12,
-          videos: visibleFeedPosts.map((p) => ({
-            id: p.id,
-            category: p.category,
-            handle: p.handle,
-            sound: p.sound,
-            soundId: p.soundId,
-            hashtags: p.hashtags,
-            watchTimeScore: p.watchTimeScore,
-            likes: p.likes,
-            shares: p.shares,
-            commentsCount: p.comments.length,
-            saves: p.saves,
-            liked: p.liked,
-            saved: p.saved,
-            reposted: p.reposted,
-            followed: p.followed,
-            publishedAt: p.publishedAt,
-          })),
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          ranked?: { id: string }[];
-          hasMore?: boolean;
-        };
-        forYouOffsetRef.current = nextOffset;
-        setHasMoreForYou(Boolean(data.hasMore));
-      } else {
-        setHasMoreForYou(false);
+      const activeUser = auth.currentUser || fbUser;
+      const activeUid = activeUser?.uid ?? null;
+      const token = activeUser ? await activeUser.getIdToken().catch(() => null) : null;
+      const pageSize = 12;
+      const requestOffset = Math.max(0, forYouOffsetRef.current);
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+      let res: Response;
+      try {
+        res = await fetch(
+          `/api/social/posts?limit=${pageSize}&offset=${requestOffset}`,
+          {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            cache: 'no-store',
+            signal: controller.signal,
+          }
+        );
+      } finally {
+        window.clearTimeout(timeoutId);
       }
+
+      if (!res.ok) {
+        showToast('Could not load more posts right now. Try again.', '⚠️');
+        return;
+      }
+
+      const data = (await res.json()) as {
+        posts?: Array<Parameters<typeof mapServerSocialPost>[0]>;
+        hasMore?: boolean;
+        nextOffset?: number;
+      };
+      const rows = Array.isArray(data.posts) ? data.posts : [];
+      const seedIds = new Set(INITIAL_POSTS.map((p) => p.id));
+      const mapped = rows
+        .filter((sp) => !sp.mediaUrl?.startsWith('blob:'))
+        .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
+        .filter((sp) => !seedIds.has(sp.id))
+        .map((sp) => mapServerSocialPost(sp, activeUid));
+
+      if (mapped.length > 0) {
+        setPosts((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const uniqueAdditions = mapped.filter((p) => !existingIds.has(p.id));
+          if (uniqueAdditions.length === 0) return prev;
+          return [...prev, ...uniqueAdditions];
+        });
+      }
+
+      forYouOffsetRef.current =
+        typeof data.nextOffset === 'number'
+          ? data.nextOffset
+          : requestOffset + rows.length;
+      setHasMoreForYou(Boolean(data.hasMore));
     } catch {
-      setHasMoreForYou(false);
+      showToast('Connection issue while loading more posts. Try again.', '⚠️');
     } finally {
       setLoadingMoreForYou(false);
     }
-  }, [
-    loadingMoreForYou,
-    fbUser,
-    user.interests,
-    followedHandles,
-    blockedHandles,
-    visibleFeedPosts,
-  ]);
+  }, [loadingMoreForYou, fbUser, mapServerSocialPost]);
 
   const postAuthenticatedInteraction = useCallback(
     async (
@@ -11315,18 +11479,24 @@ export default function App() {
                   onOpenPremium={() => setActiveSection('premium')}
                   onNavigateSection={setActiveSection}
                   newVybesCount={pendingNewPosts.length}
+                  isRefreshing={feedRefreshing}
+                  refreshError={feedRefreshError}
+                  onRefreshFeed={handleRefreshFeed}
+                  onDismissRefreshError={() => setFeedRefreshError(null)}
                   onRefreshNewVybes={() => {
-                    if (pendingNewPosts.length === 0) return;
-                    const incoming = pendingNewPosts;
-                    setPendingNewPosts([]);
-                    feedScrollTopRef.current = 0;
-                    setPosts((prev) => {
-                      const existingIds = new Set(prev.map((p) => p.id));
-                      return [...incoming.filter((p) => !existingIds.has(p.id)), ...prev];
-                    });
-                    if (incoming[0]?.id) {
-                      setActivePostId(incoming[0].id);
+                    if (pendingNewPosts.length > 0) {
+                      const incoming = pendingNewPosts;
+                      setPendingNewPosts([]);
+                      feedScrollTopRef.current = 0;
+                      setPosts((prev) => {
+                        const existingIds = new Set(prev.map((p) => p.id));
+                        return [...incoming.filter((p) => !existingIds.has(p.id)), ...prev];
+                      });
+                      if (incoming[0]?.id) {
+                        setActivePostId(incoming[0].id);
+                      }
                     }
+                    void handleRefreshFeed();
                   }}
                   savedScrollTop={feedScrollTopRef.current}
                   onScrollPositionChange={(scrollTop) => {

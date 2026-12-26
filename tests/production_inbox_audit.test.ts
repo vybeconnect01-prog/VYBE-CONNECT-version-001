@@ -202,12 +202,32 @@ async function main() {
   assert.ok(dryOut.includes('"demoUsers": 1'));
   assert.ok(dryOut.includes('"demoMessages": 1'));
 
+  assert.throws(
+    () =>
+      execFileSync('npx', ['tsx', 'scripts/cleanup_demo_data.ts', '--apply'], {
+        env: { ...process.env, VYBE_DB_PATH: dbPath },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      }),
+    'cleanup_demo_data.ts --apply must refuse to run without --backup='
+  );
+
   const backupPath = path.join(tmpDir, 'cleanup-backup.json');
-  const applyOut = execFileSync('npx', ['tsx', 'scripts/cleanup_demo_data.ts', '--apply', `--backup=${backupPath}`], {
-    env: { ...process.env, VYBE_DB_PATH: dbPath },
-    encoding: 'utf8',
-  });
+  const applyOut = execFileSync(
+    'npx',
+    ['tsx', 'scripts/cleanup_demo_data.ts', '--apply', `--backup=${backupPath}`],
+    {
+      env: { ...process.env, VYBE_DB_PATH: dbPath },
+      encoding: 'utf8',
+    }
+  );
   assert.ok(applyOut.includes('"applied": true'));
+  assert.ok(fs.existsSync(backupPath), 'Cleanup backup JSON must be written before apply');
+  const backupData = JSON.parse(fs.readFileSync(backupPath, 'utf8')) as {
+    tables?: { user_accounts?: Array<{ handle?: string }>; direct_messages?: Array<{ id?: string }> };
+  };
+  assert.equal(backupData.tables?.user_accounts?.length, 1);
+  assert.equal(backupData.tables?.direct_messages?.length, 1);
 
   const verifyDb = new DatabaseSync(dbPath);
   const demoRemaining = verifyDb

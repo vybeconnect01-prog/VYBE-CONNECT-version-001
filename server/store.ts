@@ -7840,9 +7840,35 @@ export function getServerSocialPostById(postId: string): ServerSocialPostRecord 
   return rowToSocialPost(row, comments);
 }
 
-export function listServerSocialPostsForViewer(viewerUid?: string): ServerSocialPostRecord[] {
+export function countServerSocialPostsForViewer(viewerUid?: string): number {
   const db = getSqlDb();
   const cleanViewer = typeof viewerUid === 'string' ? viewerUid.trim() : '';
+  const row = (
+    cleanViewer
+      ? db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM social_posts WHERE is_private = 0 OR author_uid = ?`
+          )
+          .get(cleanViewer)
+      : db.prepare(`SELECT COUNT(*) AS cnt FROM social_posts WHERE is_private = 0`).get()
+  ) as SqlRow | undefined;
+  return Number(row?.cnt ?? 0);
+}
+
+export function listServerSocialPostsForViewer(
+  viewerUid?: string,
+  pagination?: { limit?: number; offset?: number }
+): ServerSocialPostRecord[] {
+  const db = getSqlDb();
+  const cleanViewer = typeof viewerUid === 'string' ? viewerUid.trim() : '';
+  const safeLimit =
+    pagination?.limit !== undefined && Number.isFinite(pagination.limit)
+      ? Math.max(1, Math.min(1000, Math.floor(pagination.limit)))
+      : 1000;
+  const safeOffset =
+    pagination?.offset !== undefined && Number.isFinite(pagination.offset)
+      ? Math.max(0, Math.floor(pagination.offset))
+      : 0;
   const postRows = (
     cleanViewer
       ? db
@@ -7851,20 +7877,20 @@ export function listServerSocialPostsForViewer(viewerUid?: string): ServerSocial
              FROM social_posts p
              LEFT JOIN user_accounts u ON u.uid = p.author_uid
              WHERE p.is_private = 0 OR p.author_uid = ?
-             ORDER BY p.created_at DESC
-             LIMIT 1000`
+             ORDER BY p.created_at DESC, p.id DESC
+             LIMIT ? OFFSET ?`
           )
-          .all(cleanViewer)
+          .all(cleanViewer, safeLimit, safeOffset)
       : db
           .prepare(
             `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
              FROM social_posts p
              LEFT JOIN user_accounts u ON u.uid = p.author_uid
              WHERE p.is_private = 0
-             ORDER BY p.created_at DESC
-             LIMIT 1000`
+             ORDER BY p.created_at DESC, p.id DESC
+             LIMIT ? OFFSET ?`
           )
-          .all()
+          .all(safeLimit, safeOffset)
   ) as SqlRow[];
   if (postRows.length === 0) return [];
 

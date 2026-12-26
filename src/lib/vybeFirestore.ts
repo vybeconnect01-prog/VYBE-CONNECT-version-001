@@ -1716,6 +1716,91 @@ export async function adminLogAction(
   }
 }
 
+function mapFirestoreVideoDoc(
+  d: { id: string; data: () => Record<string, unknown> },
+  uid: string | null
+): VybePost {
+  const data = d.data();
+  const authorUid = String(data.authorUid ?? '');
+  const handle = String(data.handle ?? '@creator');
+  return {
+    id: d.id,
+    authorUid,
+    authorName: String(data.authorName ?? 'Creator'),
+    handle,
+    avatarInitials: String(data.avatarInitials ?? 'VC'),
+    authorAvatarUrl:
+      typeof data.authorAvatarUrl === 'string' && !data.authorAvatarUrl.startsWith('blob:')
+        ? data.authorAvatarUrl
+        : undefined,
+    verified: isOfficialVybeAccount({ uid: authorUid, handle }),
+    followed: false,
+    isMine: Boolean(uid && authorUid === uid),
+    caption: String(data.caption ?? ''),
+    sound: String(data.sound ?? 'Original Sound'),
+    category: String(data.category ?? 'Entertainment'),
+    hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
+    mediaUrl:
+      typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
+        ? data.mediaUrl
+        : undefined,
+    posterUrl:
+      typeof data.posterUrl === 'string' && !data.posterUrl.startsWith('blob:')
+        ? data.posterUrl
+        : undefined,
+    mediaType:
+      data.mediaType === 'video'
+        ? 'video'
+        : typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
+        ? 'image'
+        : undefined,
+    mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
+    storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+    durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+    fileSizeBytes: typeof data.fileSizeBytes === 'number' ? data.fileSizeBytes : undefined,
+    visualTag: String(data.visualTag ?? 'Vybe Clip'),
+    themeIndex: Number(data.themeIndex ?? 0),
+    likes: Number(data.likesCount ?? 0),
+    liked: false,
+    saved: false,
+    saves: Number(data.savesCount ?? 0),
+    shares: Number(data.sharesCount ?? 0),
+    views: Number(data.viewsCount ?? 0),
+    watchTimeScore: 88,
+    publishedAt:
+      data.createdAt instanceof Timestamp
+        ? data.createdAt.toDate().toISOString()
+        : typeof data.createdAt === 'string'
+        ? data.createdAt
+        : undefined,
+    status: data.status as VybePost['status'],
+    comments: [],
+  };
+}
+
+export async function loadLatestPublishedVideosFromFirestore(
+  currentUid: string | null,
+  maxCount = 100
+): Promise<VybePost[]> {
+  try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
+    const vidQuery = query(
+      collection(db, 'videos'),
+      where('status', '==', 'published'),
+      limit(safeLimit)
+    );
+    const vidSnap = await getDocs(vidQuery);
+    return vidSnap.docs
+      .map((d) => mapFirestoreVideoDoc(d, currentUid))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+  } catch {
+    return [];
+  }
+}
+
 export async function loadUserAccountCollections(
   uid: string,
   isAdmin: boolean
@@ -1844,63 +1929,9 @@ export async function loadUserAccountCollections(
       };
     });
 
-    const remoteVideos: VybePost[] = vidSnap.docs.map((d) => {
-      const data = d.data();
-      const authorUid = String(data.authorUid ?? '');
-      const handle = String(data.handle ?? '@creator');
-      return {
-        id: d.id,
-        authorUid,
-        authorName: String(data.authorName ?? 'Creator'),
-        handle,
-        avatarInitials: String(data.avatarInitials ?? 'VC'),
-        authorAvatarUrl:
-          typeof data.authorAvatarUrl === 'string' && !data.authorAvatarUrl.startsWith('blob:')
-            ? data.authorAvatarUrl
-            : undefined,
-        verified: isOfficialVybeAccount({ uid: authorUid, handle }),
-        followed: false,
-        isMine: authorUid === uid,
-        caption: String(data.caption ?? ''),
-        sound: String(data.sound ?? 'Original Sound'),
-        category: String(data.category ?? 'Entertainment'),
-        hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
-        mediaUrl:
-          typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
-            ? data.mediaUrl
-            : undefined,
-        posterUrl:
-          typeof data.posterUrl === 'string' && !data.posterUrl.startsWith('blob:')
-            ? data.posterUrl
-            : undefined,
-        mediaType:
-          data.mediaType === 'video'
-            ? 'video'
-            : typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
-            ? 'image'
-            : undefined,
-        mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
-        storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
-        mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
-        durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
-        fileSizeBytes: typeof data.fileSizeBytes === 'number' ? data.fileSizeBytes : undefined,
-        visualTag: String(data.visualTag ?? 'Vybe Clip'),
-        themeIndex: Number(data.themeIndex ?? 0),
-        likes: Number(data.likesCount ?? 0),
-        liked: false,
-        saved: false,
-        saves: Number(data.savesCount ?? 0),
-        shares: Number(data.sharesCount ?? 0),
-        views: Number(data.viewsCount ?? 0),
-        watchTimeScore: 88,
-        publishedAt:
-          data.createdAt instanceof Timestamp
-            ? data.createdAt.toDate().toISOString()
-            : undefined,
-        status: data.status,
-        comments: [],
-      };
-    });
+    const remoteVideos: VybePost[] = vidSnap.docs
+      .map((d) => mapFirestoreVideoDoc(d, uid))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
 
     const remoteCommunities: CommunityItem[] = commSnap.docs.map((d) => {
       const data = d.data();
