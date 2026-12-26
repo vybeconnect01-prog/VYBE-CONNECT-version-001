@@ -26,8 +26,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install and verify FFmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg
+          FFMPEG_PATH="$(command -v ffmpeg)"
+          echo "FFmpeg executable: ${FFMPEG_PATH}"
+          ffmpeg -version
 
       - name: TypeScript check
         run: npx tsc --noEmit
