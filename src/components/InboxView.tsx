@@ -70,6 +70,7 @@ import {
   getPersistedVolume,
   releaseAudioFocus,
   setPersistedVolume,
+  subscribeVolumeChange,
 } from '../lib/mediaPlaybackManager';
 import {
   computeSharedSafetyNumber,
@@ -434,6 +435,10 @@ function VoiceMessagePlayer({
       el.muted = volume === 0;
     }
   }, [volume, safeUrl]);
+
+  useEffect(() => subscribeVolumeChange((nextVolume) => {
+    setVolume(nextVolume);
+  }), []);
 
   useEffect(() => {
     const el = audioRef.current;

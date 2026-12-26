@@ -35,6 +35,7 @@ import {
   setActiveFeedVideoId,
   setPersistedVolume,
   stopAllPlayback,
+  subscribeVolumeChange,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
 import { classifyVideoUrl } from '../utils/videoUrl';
@@ -282,6 +283,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     const initialVolume = Number.isFinite(videoVolume) ? videoVolume! : getPersistedVolume();
     return Math.max(0, Math.min(1, initialVolume));
   });
+
+  useEffect(() => {
+    if (Number.isFinite(videoVolume)) {
+      setPlayerVolume(Math.max(0, Math.min(1, videoVolume!)));
+    }
+    return subscribeVolumeChange((nextVolume) => {
+      setPlayerVolume(nextVolume);
+    });
+  }, [videoVolume]);
   const [retryNonce, setRetryNonce] = useState(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
