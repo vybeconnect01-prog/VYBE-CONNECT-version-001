@@ -202,7 +202,8 @@ async function main() {
   assert.ok(dryOut.includes('"demoUsers": 1'));
   assert.ok(dryOut.includes('"demoMessages": 1'));
 
-  const applyOut = execFileSync('npx', ['tsx', 'scripts/cleanup_demo_data.ts', '--apply'], {
+  const backupPath = path.join(tmpDir, 'cleanup-backup.json');
+  const applyOut = execFileSync('npx', ['tsx', 'scripts/cleanup_demo_data.ts', '--apply', `--backup=${backupPath}`], {
     env: { ...process.env, VYBE_DB_PATH: dbPath },
     encoding: 'utf8',
   });
