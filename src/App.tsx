@@ -609,6 +609,7 @@ export default function App() {
 
   const [activePostId, setActivePostId] = useState<string>(INITIAL_POSTS[0]?.id ?? '');
   const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
+  const [videoSoundEnabled, setVideoSoundEnabled] = useState(false);
   const [discoverQuery, setDiscoverQuery] = useState(initialRoute.query ?? '');
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
@@ -11377,6 +11378,7 @@ export default function App() {
                   feedMode={feedMode}
                   activePostId={activePostId}
                   soundEnabled={soundEnabled}
+                  videoSoundEnabled={videoSoundEnabled}
                   unreadCount={unreadNotificationsCount}
                   pendingFriendRequestsCount={pendingFriendRequestsCount}
                   followedHandles={followedHandles}
@@ -11408,6 +11410,7 @@ export default function App() {
                   onActivePostPausedChange={setFeedActivePostPaused}
                   externalPaused={activeSection !== 'home' || createModalOpen || globalSearchOpen || topUpOpen || mobileHubOpen}
                   onToggleSound={() => setSoundEnabled((s) => !s)}
+                  onToggleVideoSound={setVideoSoundEnabled}
                   onToggleLike={handleToggleLike}
                   onDoubleTapLike={handleDoubleTapLike}
                   onToggleSave={handleToggleSave}

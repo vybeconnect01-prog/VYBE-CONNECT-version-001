@@ -69,6 +69,7 @@ interface FeedViewProps {
   feedMode: FeedMode;
   activePostId: string;
   soundEnabled: boolean;
+  videoSoundEnabled: boolean;
   unreadCount?: number;
   pendingFriendRequestsCount?: number;
   followedHandles?: string[];
@@ -105,6 +106,7 @@ interface FeedViewProps {
   onActivePostPausedChange?: (paused: boolean) => void;
   externalPaused?: boolean;
   onToggleSound: () => void;
+  onToggleVideoSound: (enabled: boolean) => void;
   onToggleLike: (postId: string) => void;
   onDoubleTapLike: (postId: string) => void;
   onToggleSave: (postId: string) => void;
@@ -157,7 +159,7 @@ interface ManagedFeedVideoProps {
   isActive: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
-  onToggleSound: () => void;
+  onToggleVideoSound: (enabled: boolean) => void;
   videoVolume?: number;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
@@ -237,7 +239,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActive,
   isPaused,
   soundEnabled,
-  onToggleSound,
+  onToggleVideoSound,
   videoVolume,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
@@ -833,7 +835,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
                 el.muted = !shouldUnmute;
                 if (shouldUnmute) void el.play().catch(() => {});
               }
-              onToggleSound();
+              onToggleVideoSound(shouldUnmute);
             }}
             aria-label={soundEnabled && playerVolume > 0 ? 'Mute video' : 'Unmute video'}
             aria-pressed={soundEnabled && playerVolume > 0}
@@ -914,7 +916,8 @@ interface FeedPostSlideProps {
   distanceFromActive: number;
   isPaused: boolean;
   soundEnabled: boolean;
-  onToggleSound: () => void;
+  videoSoundEnabled: boolean;
+  onToggleVideoSound: (enabled: boolean) => void;
   bursts: HeartBurst[];
   imageFailed: boolean;
   avatarFailed: boolean;
@@ -958,7 +961,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   distanceFromActive,
   isPaused,
   soundEnabled,
-  onToggleSound,
+  videoSoundEnabled,
+  onToggleVideoSound,
   bursts,
   imageFailed,
   avatarFailed,
@@ -1016,8 +1020,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               themeAccent={theme.accent}
               isActive={isActive}
               isPaused={isPaused}
-              soundEnabled={soundEnabled}
-              onToggleSound={onToggleSound}
+              soundEnabled={videoSoundEnabled}
+              onToggleVideoSound={onToggleVideoSound}
               videoVolume={post.videoVolume}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
@@ -1378,6 +1382,7 @@ export function FeedView({
   feedMode,
   activePostId,
   soundEnabled,
+  videoSoundEnabled,
   pendingFriendRequestsCount = 0,
   followedHandles = [],
   liveHostUid,
@@ -1408,6 +1413,7 @@ export function FeedView({
   onActivePostPausedChange,
   externalPaused = false,
   onToggleSound,
+  onToggleVideoSound,
   onToggleLike,
   onDoubleTapLike,
   onToggleSave,
@@ -2178,7 +2184,8 @@ export function FeedView({
                   distanceFromActive={Math.abs(idx - activeIndex)}
                   isPaused={externalPaused || Boolean(pausedPosts[post.id])}
                   soundEnabled={soundEnabled}
-                  onToggleSound={onToggleSound}
+                  videoSoundEnabled={videoSoundEnabled}
+                  onToggleVideoSound={onToggleVideoSound}
                   bursts={bursts[post.id] ?? EMPTY_BURSTS}
                   imageFailed={Boolean(failedImages[post.id])}
                   avatarFailed={Boolean(failedAvatars[post.id])}
