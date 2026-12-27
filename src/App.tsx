@@ -3310,6 +3310,12 @@ export default function App() {
         mimeType?: string;
         videoCodec?: string;
         audioCodec?: string;
+        width?: number;
+        height?: number;
+        sourceWidth?: number;
+        sourceHeight?: number;
+        maxQuality?: VybePost['maxQuality'];
+        renditions?: VybePost['renditions'];
         durationSec?: number;
         fileSizeBytes?: number;
         videoStatus?: 'processing' | 'ready' | 'failed';
@@ -3380,6 +3386,12 @@ export default function App() {
         mimeType: sp.mimeType,
         videoCodec: sp.videoCodec,
         audioCodec: sp.audioCodec,
+        width: sp.width,
+        height: sp.height,
+        sourceWidth: sp.sourceWidth ?? sp.width,
+        sourceHeight: sp.sourceHeight ?? sp.height,
+        maxQuality: sp.maxQuality,
+        renditions: sp.renditions,
         durationSec: sp.durationSec,
         fileSizeBytes: sp.fileSizeBytes,
         videoStatus: sp.videoStatus ?? 'ready',
@@ -8913,6 +8925,12 @@ export default function App() {
     mimeType,
     videoCodec,
     audioCodec,
+    width,
+    height,
+    sourceWidth,
+    sourceHeight,
+    maxQuality,
+    renditions,
     durationSec,
     fileSizeBytes,
     videoStatus,
@@ -8939,6 +8957,12 @@ export default function App() {
     mimeType?: string;
     videoCodec?: string;
     audioCodec?: string;
+    width?: number;
+    height?: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+    maxQuality?: VybePost['maxQuality'];
+    renditions?: VybePost['renditions'];
     durationSec?: number;
     fileSizeBytes?: number;
     videoStatus?: 'processing' | 'ready' | 'failed';
@@ -9011,6 +9035,12 @@ export default function App() {
       mimeType?: string;
       videoCodec?: string;
       audioCodec?: string;
+      width?: number;
+      height?: number;
+      sourceWidth?: number;
+      sourceHeight?: number;
+      maxQuality?: VybePost['maxQuality'];
+      renditions?: VybePost['renditions'];
       durationSec?: number;
       fileSizeBytes?: number;
       videoStatus?: 'processing' | 'ready' | 'failed';
@@ -9049,6 +9079,12 @@ export default function App() {
           mimeType,
           videoCodec,
           audioCodec,
+          width,
+          height,
+          sourceWidth,
+          sourceHeight,
+          maxQuality,
+          renditions,
           durationSec,
           fileSizeBytes,
           videoStatus: videoStatus ?? 'ready',
@@ -9141,6 +9177,12 @@ export default function App() {
       mimeType: savedServerPost.mimeType || mimeType,
       videoCodec: savedServerPost.videoCodec || videoCodec,
       audioCodec: savedServerPost.audioCodec || audioCodec,
+      width: savedServerPost.width ?? width,
+      height: savedServerPost.height ?? height,
+      sourceWidth: savedServerPost.sourceWidth ?? sourceWidth ?? savedServerPost.width ?? width,
+      sourceHeight: savedServerPost.sourceHeight ?? sourceHeight ?? savedServerPost.height ?? height,
+      maxQuality: savedServerPost.maxQuality ?? maxQuality,
+      renditions: savedServerPost.renditions ?? renditions,
       durationSec: savedServerPost.durationSec ?? durationSec,
       fileSizeBytes: savedServerPost.fileSizeBytes ?? fileSizeBytes,
       videoStatus: savedServerPost.videoStatus ?? 'ready',

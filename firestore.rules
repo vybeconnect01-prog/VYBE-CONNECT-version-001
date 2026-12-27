@@ -141,7 +141,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'authorUid', 'authorName', 'authorAvatarUrl', 'handle', 'avatarInitials', 'verified', 'isOfficialAccount',
           'caption', 'sound', 'category', 'mediaUrl', 'posterUrl', 'mediaType', 'mediaId', 'storagePath',
-          'mimeType', 'durationSec', 'fileSizeBytes', 'visualTag', 'themeIndex',
+          'mimeType', 'width', 'height', 'sourceWidth', 'sourceHeight', 'maxQuality', 'durationSec', 'fileSizeBytes', 'visualTag', 'themeIndex',
           'hashtags', 'likesCount', 'commentsCount', 'sharesCount', 'savesCount', 'viewsCount',
           'status', 'createdAt', 'updatedAt'
         ]) &&
@@ -161,8 +161,13 @@ service cloud.firestore {
         (!('mediaId' in data) || (data.mediaId is string && data.mediaId.size() <= 128)) &&
         (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 500)) &&
         (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120)) &&
+        (!('width' in data) || (data.width is int && data.width > 0 && data.width <= 8192)) &&
+        (!('height' in data) || (data.height is int && data.height > 0 && data.height <= 8192)) &&
+        (!('sourceWidth' in data) || (data.sourceWidth is int && data.sourceWidth > 0 && data.sourceWidth <= 8192)) &&
+        (!('sourceHeight' in data) || (data.sourceHeight is int && data.sourceHeight > 0 && data.sourceHeight <= 8192)) &&
+        (!('maxQuality' in data) || data.maxQuality in ['360p', '480p', '720p', '1080p', '1440p', '2160p']) &&
         (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 7200)) &&
-        (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 200000000)) &&
+        (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 524288000)) &&
         (!('visualTag' in data) || (data.visualTag is string && data.visualTag.size() <= 60)) &&
         (!('themeIndex' in data) || (data.themeIndex is int && data.themeIndex >= 0 && data.themeIndex <= 10)) &&
         (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 10 && (data.hashtags.size() == 0 || data.hashtags[0] is string))) &&

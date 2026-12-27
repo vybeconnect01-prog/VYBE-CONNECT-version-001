@@ -66,6 +66,21 @@ export interface VybePost {
   mimeType?: string;
   videoCodec?: string;
   audioCodec?: string;
+  width?: number;
+  height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
+  renditions?: Array<{
+    quality: '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
+    label: string;
+    url: string;
+    width?: number;
+    height?: number;
+    sizeBytes?: number;
+    bitrateKbps?: number;
+    mimeType?: string;
+  }>;
   durationSec?: number;
   fileSizeBytes?: number;
   videoStatus?: 'processing' | 'ready' | 'failed';

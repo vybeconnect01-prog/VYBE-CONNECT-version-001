@@ -3,6 +3,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
+import {
+  ConcreteVideoQualityTier,
+  VIDEO_QUALITY_SPECS,
+  VideoRendition,
+  detectQualityTierFromDimensions,
+  getEligibleQualityTiers,
+  selectH264LevelForDimensions,
+} from '../src/utils/videoQuality';
 
 function resolveMediaBinary(envValue: string | undefined, fallbackCmd: string): string {
   const trimmed = (envValue || '').trim();
@@ -71,6 +79,10 @@ export interface ProcessPublicVideoResult {
   durationSec?: number;
   width?: number;
   height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   videoCodec?: string;
   audioCodec?: string;
   pixFmt?: string;
@@ -97,6 +109,9 @@ export interface ProcessPrivateVideoResult {
   durationSec?: number;
   width?: number;
   height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
   videoCodec?: string;
   audioCodec?: string;
   pixFmt?: string;
@@ -410,23 +425,53 @@ export async function probeMediaFile(filePath: string): Promise<VideoProbeResult
   }
 }
 
+const MAX_UHD_LONG_EDGE = 3840;
+const MAX_UHD_SHORT_EDGE = 2160;
+
+function isWithin4kBounds(width?: number, height?: number): boolean {
+  if (typeof width !== 'number' || typeof height !== 'number' || width <= 0 || height <= 0) {
+    return false;
+  }
+  return Math.max(width, height) <= MAX_UHD_LONG_EDGE && Math.min(width, height) <= MAX_UHD_SHORT_EDGE;
+}
+
+function buildPortraitSafeScaleFilter(
+  sourceWidth?: number,
+  sourceHeight?: number,
+  tier?: ConcreteVideoQualityTier,
+): string {
+  const isPortrait =
+    typeof sourceWidth === 'number' &&
+    typeof sourceHeight === 'number' &&
+    sourceHeight > sourceWidth;
+  if (tier) {
+    const spec = VIDEO_QUALITY_SPECS[tier];
+    const maxW = isPortrait ? spec.shortEdge : spec.longEdge;
+    const maxH = isPortrait ? spec.longEdge : spec.shortEdge;
+    // Never upscale; preserve aspect ratio and guarantee even dimensions
+    return `scale='min(${maxW},iw)':'min(${maxH},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+  }
+  const maxW = isPortrait ? MAX_UHD_SHORT_EDGE : MAX_UHD_LONG_EDGE;
+  const maxH = isPortrait ? MAX_UHD_LONG_EDGE : MAX_UHD_SHORT_EDGE;
+  return `scale='min(${maxW},iw)':'min(${maxH},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+}
+
 function isMobileMp4Compatible(probe: VideoProbeResult): boolean {
   if (!probe.ok || !probe.hasVideo) return false;
   const fmt = probe.formatName || '';
   const hasMp4Container = fmt.split(',').some((token) =>
     token === 'mp4' || token === 'isom' || token === 'mp42' || token === 'm4v',
   );
-  // Keep mobile compatibility strict: H.264 8-bit 4:2:0 + AAC audio (or silent)
+  // Keep broad compatibility: H.264 8-bit 4:2:0 + AAC audio (or silent) up to genuine 4K UHD (2160p)
   const videoOk = probe.videoCodec === 'h264' && probe.pixFmt === 'yuv420p';
   const audioOk = !probe.hasAudio || probe.audioCodec === 'aac';
-  // Also ensure even dimensions (required by many Android hardware decoders)
+  // Ensure even dimensions (required by Android/iOS hardware decoders) within 4K UHD bounds
   const dimsOk =
     typeof probe.width === 'number' &&
     typeof probe.height === 'number' &&
     probe.width % 2 === 0 &&
     probe.height % 2 === 0 &&
-    probe.width <= 1920 &&
-    probe.height <= 1920;
+    isWithin4kBounds(probe.width, probe.height);
   return hasMp4Container && videoOk && audioOk && dimsOk;
 }
 
@@ -452,7 +497,28 @@ async function transcodeToMobileMp4(
   inputPath: string,
   outputPath: string,
   hasAudio: boolean,
+  options?: {
+    sourceWidth?: number;
+    sourceHeight?: number;
+    targetTier?: ConcreteVideoQualityTier;
+    timeoutMs?: number;
+  },
 ): Promise<void> {
+  const targetTier =
+    options?.targetTier ||
+    detectQualityTierFromDimensions(options?.sourceWidth, options?.sourceHeight);
+  const spec = targetTier ? VIDEO_QUALITY_SPECS[targetTier] : undefined;
+  const h264Level = spec
+    ? spec.h264Level
+    : selectH264LevelForDimensions(options?.sourceWidth, options?.sourceHeight);
+  const crf = spec ? String(spec.crf) : '22';
+  const audioBitrate = spec ? spec.audioBitrate : '128k';
+  const scaleFilter = buildPortraitSafeScaleFilter(
+    options?.sourceWidth,
+    options?.sourceHeight,
+    options?.targetTier,
+  );
+
   const args = [
     '-y',
     '-hide_banner',
@@ -472,27 +538,183 @@ async function transcodeToMobileMp4(
     '-preset',
     'veryfast',
     '-crf',
-    '23',
+    crf,
     '-profile:v',
-    'main',
+    h264Level === '3.0' || h264Level === '3.1' ? 'main' : 'high',
     '-level',
-    '3.1',
+    h264Level,
     '-pix_fmt',
     'yuv420p',
     '-vf',
-    "scale='min(1280,trunc(iw/2)*2)':-2:force_original_aspect_ratio=decrease",
+    scaleFilter,
     '-vsync',
     'vfr',
     '-movflags',
     '+faststart',
   );
   if (hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2');
+    args.push('-c:a', 'aac', '-b:a', audioBitrate, '-ar', '44100', '-ac', '2');
   } else {
     args.push('-an');
   }
   args.push('-f', 'mp4', outputPath);
-  await runBinary(FFMPEG_BIN, args, TRANSCODE_TIMEOUT_MS);
+  await runBinary(FFMPEG_BIN, args, options?.timeoutMs ?? TRANSCODE_TIMEOUT_MS);
+}
+
+export async function generateVideoRenditionFile(params: {
+  inputPath: string;
+  outputPath: string;
+  targetTier: ConcreteVideoQualityTier;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  hasAudio: boolean;
+  timeoutMs?: number;
+}): Promise<{ ok: boolean; width?: number; height?: number; sizeBytes?: number }> {
+  const sourceTier = detectQualityTierFromDimensions(params.sourceWidth, params.sourceHeight);
+  // Strictly refuse to upscale above source resolution
+  if (sourceTier) {
+    const eligible = getEligibleQualityTiers(params.sourceWidth, params.sourceHeight);
+    if (!eligible.includes(params.targetTier)) {
+      return { ok: false };
+    }
+  }
+
+  fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
+  try {
+    await transcodeToMobileMp4(params.inputPath, params.outputPath, params.hasAudio, {
+      sourceWidth: params.sourceWidth,
+      sourceHeight: params.sourceHeight,
+      targetTier: params.targetTier,
+      timeoutMs: params.timeoutMs ?? 240_000,
+    });
+    const probe = await probeMediaFile(params.outputPath);
+    if (!probe.ok || !probe.hasVideo || !probe.sizeBytes || probe.sizeBytes <= 0) {
+      safeUnlink(params.outputPath);
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      width: probe.width,
+      height: probe.height,
+      sizeBytes: probe.sizeBytes,
+    };
+  } catch {
+    safeUnlink(params.outputPath);
+    return { ok: false };
+  }
+}
+
+interface RenditionJob {
+  baseId: string;
+  sourcePath: string;
+  renditionsRootDir: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  hasAudio: boolean;
+  primaryUrl: string;
+  primarySizeBytes?: number;
+  onUpdate: (renditions: VideoRendition[], maxQuality?: ConcreteVideoQualityTier) => void;
+}
+
+const renditionJobQueue: RenditionJob[] = [];
+const queuedBaseIds = new Set<string>();
+let renditionWorkerRunning = false;
+
+async function drainRenditionQueue(): Promise<void> {
+  if (renditionWorkerRunning) return;
+  renditionWorkerRunning = true;
+  try {
+    while (renditionJobQueue.length > 0) {
+      const job = renditionJobQueue.shift()!;
+      queuedBaseIds.delete(job.baseId);
+      if (!fs.existsSync(job.sourcePath)) continue;
+
+      const sourceTier = detectQualityTierFromDimensions(job.sourceWidth, job.sourceHeight);
+      if (!sourceTier) continue;
+      const eligibleTiers = getEligibleQualityTiers(job.sourceWidth, job.sourceHeight);
+      const specForSource = VIDEO_QUALITY_SPECS[sourceTier];
+      const built: VideoRendition[] = [
+        {
+          quality: sourceTier,
+          label: specForSource.label,
+          url: job.primaryUrl,
+          width: job.sourceWidth,
+          height: job.sourceHeight,
+          sizeBytes: job.primarySizeBytes,
+          bitrateKbps: specForSource.approxBitrateKbps,
+          mimeType: 'video/mp4',
+        },
+      ];
+      job.onUpdate(built, sourceTier);
+
+      // Generate only downscaled tiers below source resolution so we never upscale or duplicate source
+      const downscaleTiers = eligibleTiers.filter((t) => t !== sourceTier).reverse();
+      const targetDir = resolveInsideDirectory(job.renditionsRootDir, job.baseId);
+      if (!targetDir) continue;
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      for (const tier of downscaleTiers) {
+        const outFileName = `${tier}.mp4`;
+        const outPath = resolveInsideDirectory(targetDir, outFileName);
+        if (!outPath) continue;
+        // Skip if already generated cleanly
+        if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+          const existingProbe = await probeMediaFile(outPath);
+          if (existingProbe.ok && existingProbe.sizeBytes) {
+            const spec = VIDEO_QUALITY_SPECS[tier];
+            built.push({
+              quality: tier,
+              label: spec.label,
+              url: `/uploads/renditions/${job.baseId}/${outFileName}`,
+              width: existingProbe.width,
+              height: existingProbe.height,
+              sizeBytes: existingProbe.sizeBytes,
+              bitrateKbps: spec.approxBitrateKbps,
+              mimeType: 'video/mp4',
+            });
+            job.onUpdate([...built], sourceTier);
+            continue;
+          }
+        }
+        const gen = await generateVideoRenditionFile({
+          inputPath: job.sourcePath,
+          outputPath: outPath,
+          targetTier: tier,
+          sourceWidth: job.sourceWidth,
+          sourceHeight: job.sourceHeight,
+          hasAudio: job.hasAudio,
+        });
+        if (gen.ok) {
+          const spec = VIDEO_QUALITY_SPECS[tier];
+          built.push({
+            quality: tier,
+            label: spec.label,
+            url: `/uploads/renditions/${job.baseId}/${outFileName}`,
+            width: gen.width,
+            height: gen.height,
+            sizeBytes: gen.sizeBytes,
+            bitrateKbps: spec.approxBitrateKbps,
+            mimeType: 'video/mp4',
+          });
+          job.onUpdate([...built], sourceTier);
+        }
+      }
+    }
+  } finally {
+    renditionWorkerRunning = false;
+  }
+}
+
+export function enqueueVideoRenditionLadder(job: RenditionJob): boolean {
+  const safeBase = job.baseId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!safeBase || queuedBaseIds.has(safeBase)) return false;
+  if (!detectQualityTierFromDimensions(job.sourceWidth, job.sourceHeight)) return false;
+  queuedBaseIds.add(safeBase);
+  renditionJobQueue.push({ ...job, baseId: safeBase });
+  setImmediate(() => {
+    void drainRenditionQueue();
+  });
+  return true;
 }
 
 async function extractPosterThumbnail(
@@ -664,7 +886,10 @@ async function convertBufferToMobileMp4InTmp(params: {
       }
       transcoded = true;
       try {
-        await transcodeToMobileMp4(inputTmpPath, outputTmpPath, sourceProbe.hasAudio);
+        await transcodeToMobileMp4(inputTmpPath, outputTmpPath, sourceProbe.hasAudio, {
+          sourceWidth: sourceProbe.width,
+          sourceHeight: sourceProbe.height,
+        });
       } catch (transcodeErr) {
         if (isBinaryUnavailableError(transcodeErr)) {
           return fallbackDirectPassThrough(sourceProbe);
@@ -680,7 +905,10 @@ async function convertBufferToMobileMp4InTmp(params: {
   } else {
     transcoded = true;
     try {
-      await transcodeToMobileMp4(inputTmpPath, outputTmpPath, sourceProbe.hasAudio);
+      await transcodeToMobileMp4(inputTmpPath, outputTmpPath, sourceProbe.hasAudio, {
+        sourceWidth: sourceProbe.width,
+        sourceHeight: sourceProbe.height,
+      });
     } catch (transcodeErr) {
       if (isBinaryUnavailableError(transcodeErr)) {
         return fallbackDirectPassThrough(sourceProbe);
@@ -819,6 +1047,12 @@ export async function processUploadedVideo(
       durationSec: converted.finalProbe.durationSec,
       width: converted.finalProbe.width,
       height: converted.finalProbe.height,
+      sourceWidth: converted.sourceProbe.width ?? converted.finalProbe.width,
+      sourceHeight: converted.sourceProbe.height ?? converted.finalProbe.height,
+      maxQuality: detectQualityTierFromDimensions(
+        converted.finalProbe.width ?? converted.sourceProbe.width,
+        converted.finalProbe.height ?? converted.sourceProbe.height,
+      ),
       videoCodec: converted.finalProbe.videoCodec,
       audioCodec: converted.finalProbe.audioCodec,
       pixFmt: converted.finalProbe.pixFmt,
@@ -869,6 +1103,12 @@ export async function processPrivateVideo(
       durationSec: converted.finalProbe.durationSec,
       width: converted.finalProbe.width,
       height: converted.finalProbe.height,
+      sourceWidth: converted.sourceProbe.width ?? converted.finalProbe.width,
+      sourceHeight: converted.sourceProbe.height ?? converted.finalProbe.height,
+      maxQuality: detectQualityTierFromDimensions(
+        converted.finalProbe.width ?? converted.sourceProbe.width,
+        converted.finalProbe.height ?? converted.sourceProbe.height,
+      ),
       videoCodec: converted.finalProbe.videoCodec,
       audioCodec: converted.finalProbe.audioCodec,
       pixFmt: converted.finalProbe.pixFmt,

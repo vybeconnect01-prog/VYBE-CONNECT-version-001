@@ -28,6 +28,7 @@ interface SectionPlaybackState {
   positions: Map<string, number>;
   scrollTop: number;
   pausedPostIds: Set<string>;
+  qualityPreference: 'auto' | '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 }
 
 const VOLUME_STORAGE_KEY = 'vybe_media_volume';
@@ -57,6 +58,7 @@ function getOrCreateSectionState(scope: string): SectionPlaybackState {
       positions: new Map<string, number>(),
       scrollTop: 0,
       pausedPostIds: new Set<string>(),
+      qualityPreference: 'auto',
     };
     sectionStates.set(key, state);
   }
@@ -126,6 +128,19 @@ export function setSectionPausedState(scope: string, postId: string, paused: boo
 
 export function clearSectionPausedStates(scope: string): void {
   sectionStates.get(normalizePlaybackScope(scope))?.pausedPostIds.clear();
+}
+
+export function getSectionQualityPreference(
+  scope: string
+): 'auto' | '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p' {
+  return sectionStates.get(normalizePlaybackScope(scope))?.qualityPreference ?? 'auto';
+}
+
+export function setSectionQualityPreference(
+  scope: string,
+  quality: 'auto' | '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p'
+): void {
+  getOrCreateSectionState(scope).qualityPreference = quality;
 }
 
 export function resetSectionPlayback(scope: string): void {

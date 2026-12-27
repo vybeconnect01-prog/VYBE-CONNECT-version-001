@@ -108,6 +108,12 @@ import {
   verifyTotpCode,
 } from './crypto';
 import { getSqlDb, resetSqlDbForTest, runInSqlTransaction } from './sqlDb';
+import {
+  ConcreteVideoQualityTier,
+  VideoRendition,
+  detectQualityTierFromDimensions,
+  sanitizeVideoRenditions,
+} from '../src/utils/videoQuality';
 
 export interface WebhookLogEntry {
   id: string;
@@ -311,6 +317,12 @@ export interface ServerSocialPostRecord {
   mimeType?: string;
   videoCodec?: string;
   audioCodec?: string;
+  width?: number;
+  height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   durationSec?: number;
   fileSizeBytes?: number;
   videoStatus?: 'processing' | 'ready' | 'failed';
@@ -348,6 +360,10 @@ export interface ServerMediaAssetRecord {
   audioCodec?: string;
   width?: number;
   height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   durationSec?: number;
   transcoded: boolean;
   status: 'processing' | 'ready' | 'failed';
@@ -967,6 +983,68 @@ function rowToSocialPost(
     mimeType: asOptStr(row.mime_type),
     videoCodec: asOptStr(row.video_codec),
     audioCodec: asOptStr(row.audio_codec),
+    width: row.width !== null && row.width !== undefined ? asNum(row.width, 0) : undefined,
+    height: row.height !== null && row.height !== undefined ? asNum(row.height, 0) : undefined,
+    sourceWidth:
+      row.source_width !== null && row.source_width !== undefined
+        ? asNum(row.source_width, 0)
+        : row.width !== null && row.width !== undefined
+          ? asNum(row.width, 0)
+          : undefined,
+    sourceHeight:
+      row.source_height !== null && row.source_height !== undefined
+        ? asNum(row.source_height, 0)
+        : row.height !== null && row.height !== undefined
+          ? asNum(row.height, 0)
+          : undefined,
+    maxQuality: (() => {
+      const sw =
+        row.source_width !== null && row.source_width !== undefined
+          ? asNum(row.source_width, 0)
+          : row.width !== null && row.width !== undefined
+            ? asNum(row.width, 0)
+            : undefined;
+      const sh =
+        row.source_height !== null && row.source_height !== undefined
+          ? asNum(row.source_height, 0)
+          : row.height !== null && row.height !== undefined
+            ? asNum(row.height, 0)
+            : undefined;
+      const detected = detectQualityTierFromDimensions(sw, sh);
+      if (detected) return detected;
+      const raw = asOptStr(row.max_quality);
+      return raw === '360p' ||
+        raw === '480p' ||
+        raw === '720p' ||
+        raw === '1080p' ||
+        raw === '1440p' ||
+        raw === '2160p'
+        ? raw
+        : undefined;
+    })(),
+    renditions: (() => {
+      const rawJson = asOptStr(row.renditions_json);
+      if (!rawJson) return undefined;
+      try {
+        const parsed = JSON.parse(rawJson);
+        const sw =
+          row.source_width !== null && row.source_width !== undefined
+            ? asNum(row.source_width, 0)
+            : row.width !== null && row.width !== undefined
+              ? asNum(row.width, 0)
+              : undefined;
+        const sh =
+          row.source_height !== null && row.source_height !== undefined
+            ? asNum(row.source_height, 0)
+            : row.height !== null && row.height !== undefined
+              ? asNum(row.height, 0)
+              : undefined;
+        const clean = sanitizeVideoRenditions(parsed, sw, sh);
+        return clean.length > 0 ? clean : undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
     durationSec:
       row.duration_sec !== null && row.duration_sec !== undefined
         ? asNum(row.duration_sec, 0)
@@ -7446,6 +7524,12 @@ export function createServerSocialPost(input: {
   mimeType?: string;
   videoCodec?: string;
   audioCodec?: string;
+  width?: number;
+  height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   durationSec?: number;
   fileSizeBytes?: number;
   videoStatus?: 'processing' | 'ready' | 'failed';
@@ -7508,6 +7592,30 @@ export function createServerSocialPost(input: {
     input.videoStatus === 'processing' || input.videoStatus === 'failed'
       ? input.videoStatus
       : 'ready';
+  const safeWidth =
+    typeof input.width === 'number' && Number.isFinite(input.width) && input.width > 0
+      ? Math.round(input.width)
+      : undefined;
+  const safeHeight =
+    typeof input.height === 'number' && Number.isFinite(input.height) && input.height > 0
+      ? Math.round(input.height)
+      : undefined;
+  const safeSourceWidth =
+    typeof input.sourceWidth === 'number' && Number.isFinite(input.sourceWidth) && input.sourceWidth > 0
+      ? Math.round(input.sourceWidth)
+      : safeWidth;
+  const safeSourceHeight =
+    typeof input.sourceHeight === 'number' && Number.isFinite(input.sourceHeight) && input.sourceHeight > 0
+      ? Math.round(input.sourceHeight)
+      : safeHeight;
+  const safeMaxQuality =
+    detectQualityTierFromDimensions(safeSourceWidth, safeSourceHeight) ??
+    (!safeSourceWidth && !safeSourceHeight ? input.maxQuality : undefined);
+  const safeRenditions = sanitizeVideoRenditions(
+    input.renditions,
+    safeSourceWidth,
+    safeSourceHeight
+  );
   const post: ServerSocialPostRecord = {
     id: candidateId,
     authorUid: input.authorUid,
@@ -7532,6 +7640,12 @@ export function createServerSocialPost(input: {
     mimeType: input.mimeType?.slice(0, 120),
     videoCodec: input.videoCodec?.slice(0, 40),
     audioCodec: input.audioCodec?.slice(0, 40),
+    width: safeWidth,
+    height: safeHeight,
+    sourceWidth: safeSourceWidth,
+    sourceHeight: safeSourceHeight,
+    maxQuality: safeMaxQuality,
+    renditions: safeRenditions.length > 0 ? safeRenditions : undefined,
     durationSec: safeDurationSec,
     fileSizeBytes: safeFileSizeBytes,
     videoStatus: safeVideoStatus,
@@ -7552,9 +7666,10 @@ export function createServerSocialPost(input: {
       sound_id, sound_start_sec, sound_end_sec, video_volume, music_volume,
       visual_tag, theme_index, media_url, poster_url, media_type,
       media_id, storage_path, original_storage_path, mime_type, video_codec, audio_codec,
+      width, height, source_width, source_height, max_quality, renditions_json,
       duration_sec, file_size_bytes, video_status, client_request_id,
       is_private, category, hashtags_json, likes, views, reposts, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       author_handle = excluded.author_handle,
       author_name = excluded.author_name,
@@ -7577,6 +7692,12 @@ export function createServerSocialPost(input: {
       mime_type = COALESCE(excluded.mime_type, social_posts.mime_type),
       video_codec = COALESCE(excluded.video_codec, social_posts.video_codec),
       audio_codec = COALESCE(excluded.audio_codec, social_posts.audio_codec),
+      width = COALESCE(excluded.width, social_posts.width),
+      height = COALESCE(excluded.height, social_posts.height),
+      source_width = COALESCE(excluded.source_width, social_posts.source_width),
+      source_height = COALESCE(excluded.source_height, social_posts.source_height),
+      max_quality = COALESCE(excluded.max_quality, social_posts.max_quality),
+      renditions_json = COALESCE(excluded.renditions_json, social_posts.renditions_json),
       duration_sec = COALESCE(excluded.duration_sec, social_posts.duration_sec),
       file_size_bytes = COALESCE(excluded.file_size_bytes, social_posts.file_size_bytes),
       video_status = excluded.video_status,
@@ -7608,6 +7729,12 @@ export function createServerSocialPost(input: {
     post.mimeType ?? null,
     post.videoCodec ?? null,
     post.audioCodec ?? null,
+    post.width ?? null,
+    post.height ?? null,
+    post.sourceWidth ?? null,
+    post.sourceHeight ?? null,
+    post.maxQuality ?? null,
+    post.renditions && post.renditions.length > 0 ? JSON.stringify(post.renditions) : null,
     post.durationSec ?? null,
     post.fileSizeBytes ?? null,
     post.videoStatus ?? 'ready',
@@ -8044,6 +8171,66 @@ function rowToMediaAsset(row: SqlRow): ServerMediaAssetRecord {
     audioCodec: asOptStr(row.audio_codec),
     width: row.width !== null && row.width !== undefined ? asNum(row.width, 0) : undefined,
     height: row.height !== null && row.height !== undefined ? asNum(row.height, 0) : undefined,
+    sourceWidth:
+      row.source_width !== null && row.source_width !== undefined
+        ? asNum(row.source_width, 0)
+        : row.width !== null && row.width !== undefined
+          ? asNum(row.width, 0)
+          : undefined,
+    sourceHeight:
+      row.source_height !== null && row.source_height !== undefined
+        ? asNum(row.source_height, 0)
+        : row.height !== null && row.height !== undefined
+          ? asNum(row.height, 0)
+          : undefined,
+    maxQuality: (() => {
+      const sw =
+        row.source_width !== null && row.source_width !== undefined
+          ? asNum(row.source_width, 0)
+          : row.width !== null && row.width !== undefined
+            ? asNum(row.width, 0)
+            : undefined;
+      const sh =
+        row.source_height !== null && row.source_height !== undefined
+          ? asNum(row.source_height, 0)
+          : row.height !== null && row.height !== undefined
+            ? asNum(row.height, 0)
+            : undefined;
+      const detected = detectQualityTierFromDimensions(sw, sh);
+      if (detected) return detected;
+      const raw = asOptStr(row.max_quality);
+      return raw === '360p' ||
+        raw === '480p' ||
+        raw === '720p' ||
+        raw === '1080p' ||
+        raw === '1440p' ||
+        raw === '2160p'
+        ? raw
+        : undefined;
+    })(),
+    renditions: (() => {
+      const rawJson = asOptStr(row.renditions_json);
+      if (!rawJson) return undefined;
+      try {
+        const parsed = JSON.parse(rawJson);
+        const sw =
+          row.source_width !== null && row.source_width !== undefined
+            ? asNum(row.source_width, 0)
+            : row.width !== null && row.width !== undefined
+              ? asNum(row.width, 0)
+              : undefined;
+        const sh =
+          row.source_height !== null && row.source_height !== undefined
+            ? asNum(row.source_height, 0)
+            : row.height !== null && row.height !== undefined
+              ? asNum(row.height, 0)
+              : undefined;
+        const clean = sanitizeVideoRenditions(parsed, sw, sh);
+        return clean.length > 0 ? clean : undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
     durationSec:
       row.duration_sec !== null && row.duration_sec !== undefined
         ? asNum(row.duration_sec, 0)
@@ -8068,14 +8255,21 @@ export function upsertMediaAsset(
   const updatedAt = input.updatedAt || now;
   const storageProvider = (input.storageProvider || 'vybe_persistent_server').slice(0, 64);
   const category = (input.category || input.kind || 'other').slice(0, 40);
+  const sourceWidth = input.sourceWidth ?? input.width;
+  const sourceHeight = input.sourceHeight ?? input.height;
+  const maxQuality =
+    detectQualityTierFromDimensions(sourceWidth, sourceHeight) ??
+    (!sourceWidth && !sourceHeight ? input.maxQuality : undefined);
+  const safeRenditions = sanitizeVideoRenditions(input.renditions, sourceWidth, sourceHeight);
   getSqlDb()
     .prepare(
       `INSERT INTO media_assets (
         id, owner_uid, visibility, kind, storage_path, original_storage_path,
         playback_url, thumbnail_path, thumbnail_url, original_name, mime_type,
-        size_bytes, sha256, video_codec, audio_codec, width, height, duration_sec,
+        size_bytes, sha256, video_codec, audio_codec, width, height,
+        source_width, source_height, max_quality, renditions_json, duration_sec,
         transcoded, status, storage_provider, category, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         storage_path = excluded.storage_path,
         original_storage_path = COALESCE(excluded.original_storage_path, media_assets.original_storage_path),
@@ -8088,6 +8282,10 @@ export function upsertMediaAsset(
         audio_codec = COALESCE(excluded.audio_codec, media_assets.audio_codec),
         width = COALESCE(excluded.width, media_assets.width),
         height = COALESCE(excluded.height, media_assets.height),
+        source_width = COALESCE(excluded.source_width, media_assets.source_width),
+        source_height = COALESCE(excluded.source_height, media_assets.source_height),
+        max_quality = COALESCE(excluded.max_quality, media_assets.max_quality),
+        renditions_json = COALESCE(excluded.renditions_json, media_assets.renditions_json),
         duration_sec = COALESCE(excluded.duration_sec, media_assets.duration_sec),
         transcoded = excluded.transcoded,
         status = excluded.status,
@@ -8113,6 +8311,10 @@ export function upsertMediaAsset(
       input.audioCodec ?? null,
       input.width ?? null,
       input.height ?? null,
+      sourceWidth ?? null,
+      sourceHeight ?? null,
+      maxQuality ?? null,
+      safeRenditions.length > 0 ? JSON.stringify(safeRenditions) : null,
       input.durationSec ?? null,
       input.transcoded ? 1 : 0,
       input.status,
@@ -8121,7 +8323,48 @@ export function upsertMediaAsset(
       createdAt,
       updatedAt
     );
-  return { ...input, storageProvider, category, createdAt, updatedAt };
+  return {
+    ...input,
+    sourceWidth,
+    sourceHeight,
+    maxQuality,
+    renditions: safeRenditions.length > 0 ? safeRenditions : undefined,
+    storageProvider,
+    category,
+    createdAt,
+    updatedAt,
+  };
+}
+
+export function updateMediaRenditions(
+  mediaId: string,
+  storagePath: string,
+  renditions: VideoRendition[],
+  sourceWidth?: number,
+  sourceHeight?: number
+): void {
+  const cleanRenditions = sanitizeVideoRenditions(renditions, sourceWidth, sourceHeight);
+  const maxQuality = detectQualityTierFromDimensions(sourceWidth, sourceHeight);
+  const renditionsJson = cleanRenditions.length > 0 ? JSON.stringify(cleanRenditions) : null;
+  const now = new Date().toISOString();
+  const db = getSqlDb();
+  if (mediaId) {
+    db.prepare(
+      `UPDATE media_assets
+       SET renditions_json = ?,
+           max_quality = COALESCE(?, max_quality),
+           updated_at = ?
+       WHERE id = ?`
+    ).run(renditionsJson, maxQuality ?? null, now, mediaId);
+  }
+  if (mediaId || storagePath) {
+    db.prepare(
+      `UPDATE social_posts
+       SET renditions_json = ?,
+           max_quality = COALESCE(?, max_quality)
+       WHERE (media_id = ? AND media_id IS NOT NULL) OR (storage_path = ? AND storage_path IS NOT NULL)`
+    ).run(renditionsJson, maxQuality ?? null, mediaId || '__none__', storagePath || '__none__');
+  }
 }
 
 export function recordMediaStorageEvent(input: {

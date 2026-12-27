@@ -1,8 +1,15 @@
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { storage } from './firebase';
+import {
+  ConcreteVideoQualityTier,
+  VideoRendition,
+  detectQualityTierFromDimensions,
+  sanitizeVideoRenditions,
+} from '../utils/videoQuality';
 
 export const MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-export const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_SERVER_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_VIDEO_UPLOAD_BYTES = 500 * 1024 * 1024;
 const FIREBASE_STORAGE_ENABLED =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_STORAGE_ENABLED) !== 'false';
 const FIREBASE_STALL_TIMEOUT_MS = 45_000;
@@ -268,6 +275,10 @@ export interface MediaUploadResult {
   durationSec?: number;
   width?: number;
   height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   videoCodec?: string;
   audioCodec?: string;
   transcoded?: boolean;
@@ -700,6 +711,10 @@ async function uploadToServerMediaEndpoint(params: {
   durationSec?: number;
   width?: number;
   height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: ConcreteVideoQualityTier;
+  renditions?: VideoRendition[];
   videoCodec?: string;
   audioCodec?: string;
   transcoded?: boolean;
@@ -790,6 +805,10 @@ async function uploadToServerMediaEndpoint(params: {
               durationSec?: number;
               width?: number;
               height?: number;
+              sourceWidth?: number;
+              sourceHeight?: number;
+              maxQuality?: ConcreteVideoQualityTier;
+              renditions?: VideoRendition[];
               videoCodec?: string;
               audioCodec?: string;
               transcoded?: boolean;
@@ -802,6 +821,9 @@ async function uploadToServerMediaEndpoint(params: {
             };
             if (parsed.url && !parsed.url.startsWith('blob:') && parsed.storageBacked !== false) {
               onProgress?.(isVideo ? 92 : 100);
+              const sw = parsed.sourceWidth ?? parsed.width;
+              const sh = parsed.sourceHeight ?? parsed.height;
+              const cleanRenditions = sanitizeVideoRenditions(parsed.renditions, sw, sh);
               resolve({
                 ok: true,
                 mediaId: parsed.mediaId,
@@ -816,6 +838,10 @@ async function uploadToServerMediaEndpoint(params: {
                 durationSec: parsed.durationSec,
                 width: parsed.width,
                 height: parsed.height,
+                sourceWidth: sw,
+                sourceHeight: sh,
+                maxQuality: detectQualityTierFromDimensions(sw, sh) ?? parsed.maxQuality,
+                renditions: cleanRenditions.length > 0 ? cleanRenditions : undefined,
                 videoCodec: parsed.videoCodec,
                 audioCodec: parsed.audioCodec,
                 transcoded: parsed.transcoded,
@@ -879,8 +905,11 @@ async function registerCloudAssetOnServer(
     durationSec?: number;
     width?: number;
     height?: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+    maxQuality?: ConcreteVideoQualityTier;
   }
-): Promise<{ mediaId?: string } | null> {
+): Promise<{ mediaId?: string; maxQuality?: ConcreteVideoQualityTier } | null> {
   try {
     const res = await fetch('/api/media/register-cloud', {
       method: 'POST',
@@ -891,7 +920,7 @@ async function registerCloudAssetOnServer(
       body: JSON.stringify(payload),
     });
     if (!res.ok) return null;
-    return (await res.json()) as { mediaId?: string };
+    return (await res.json()) as { mediaId?: string; maxQuality?: ConcreteVideoQualityTier };
   } catch {
     return null;
   }
@@ -1072,6 +1101,9 @@ export async function uploadMediaWithFallback(params: {
         }
 
         let mediaId: string | undefined;
+        const detectedQuality = isVideo
+          ? detectQualityTierFromDimensions(clientWidth, clientHeight)
+          : undefined;
         if (resolvedToken) {
           const registered = await registerCloudAssetOnServer(resolvedToken, {
             url: mainUploaded.url,
@@ -1088,9 +1120,31 @@ export async function uploadMediaWithFallback(params: {
             durationSec: clientDurationSec,
             width: clientWidth,
             height: clientHeight,
+            sourceWidth: isVideo ? clientWidth : undefined,
+            sourceHeight: isVideo ? clientHeight : undefined,
+            maxQuality: detectedQuality,
           });
           mediaId = registered?.mediaId;
         }
+
+        const originalRendition =
+          isVideo && detectedQuality
+            ? sanitizeVideoRenditions(
+                [
+                  {
+                    quality: detectedQuality,
+                    label: detectedQuality === '2160p' ? '2160p 4K' : detectedQuality,
+                    url: mainUploaded.url,
+                    width: clientWidth,
+                    height: clientHeight,
+                    sizeBytes: workingFile.size,
+                    mimeType: resolvedMime,
+                  },
+                ],
+                clientWidth,
+                clientHeight
+              )
+            : undefined;
 
         onProgress?.(100);
         onStage?.('ready');
@@ -1103,6 +1157,10 @@ export async function uploadMediaWithFallback(params: {
           durationSec: clientDurationSec,
           width: clientWidth,
           height: clientHeight,
+          sourceWidth: isVideo ? clientWidth : undefined,
+          sourceHeight: isVideo ? clientHeight : undefined,
+          maxQuality: detectedQuality,
+          renditions: originalRendition && originalRendition.length > 0 ? originalRendition : undefined,
           sha256,
           videoStatus: 'ready',
           fileName: workingName,
@@ -1126,6 +1184,13 @@ export async function uploadMediaWithFallback(params: {
 
   // 2) Server Persistent Media Pipeline (used for private AES-256-GCM chat media, FFmpeg transcoding, or cloud fallback)
   if (resolvedToken) {
+    if (isVideo && workingFile.size > MAX_SERVER_VIDEO_UPLOAD_BYTES) {
+      onStage?.('error');
+      const serverLimitMb = Math.round(MAX_SERVER_VIDEO_UPLOAD_BYTES / (1024 * 1024));
+      throw new Error(
+        `Cloud upload failed and this video exceeds the ${serverLimitMb} MB server fallback limit. Check your connection and retry direct upload (supports up to 500 MB).`
+      );
+    }
     const serverResult = await uploadToServerMediaEndpoint({
       file: workingFile,
       fileName: workingName,
@@ -1160,6 +1225,19 @@ export async function uploadMediaWithFallback(params: {
         verifiedPlayableUrl = check.playableUrl || verifiedPlayableUrl;
       }
 
+      const finalWidth = serverResult.width ?? clientWidth;
+      const finalHeight = serverResult.height ?? clientHeight;
+      const finalSourceWidth = serverResult.sourceWidth ?? finalWidth;
+      const finalSourceHeight = serverResult.sourceHeight ?? finalHeight;
+      const finalMaxQuality =
+        detectQualityTierFromDimensions(finalSourceWidth, finalSourceHeight) ??
+        serverResult.maxQuality;
+      const finalRenditions = sanitizeVideoRenditions(
+        serverResult.renditions,
+        finalSourceWidth,
+        finalSourceHeight
+      );
+
       onProgress?.(100);
       onStage?.('ready');
       return {
@@ -1170,8 +1248,12 @@ export async function uploadMediaWithFallback(params: {
         originalStoragePath: serverResult.originalStoragePath,
         posterUrl: serverResult.posterUrl || clientPosterUrl,
         durationSec: serverResult.durationSec ?? clientDurationSec,
-        width: serverResult.width ?? clientWidth,
-        height: serverResult.height ?? clientHeight,
+        width: finalWidth,
+        height: finalHeight,
+        sourceWidth: finalSourceWidth,
+        sourceHeight: finalSourceHeight,
+        maxQuality: finalMaxQuality,
+        renditions: finalRenditions.length > 0 ? finalRenditions : undefined,
         videoCodec: serverResult.videoCodec,
         audioCodec: serverResult.audioCodec,
         transcoded: serverResult.transcoded,

@@ -1243,6 +1243,16 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'private_media_files', 'recipient_uid', 'TEXT');
   ensureColumnExists(db, 'media_assets', 'storage_provider', "TEXT NOT NULL DEFAULT 'vybe_persistent_server'");
   ensureColumnExists(db, 'media_assets', 'category', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'media_assets', 'source_width', 'INTEGER');
+  ensureColumnExists(db, 'media_assets', 'source_height', 'INTEGER');
+  ensureColumnExists(db, 'media_assets', 'max_quality', 'TEXT');
+  ensureColumnExists(db, 'media_assets', 'renditions_json', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'width', 'INTEGER');
+  ensureColumnExists(db, 'social_posts', 'height', 'INTEGER');
+  ensureColumnExists(db, 'social_posts', 'source_width', 'INTEGER');
+  ensureColumnExists(db, 'social_posts', 'source_height', 'INTEGER');
+  ensureColumnExists(db, 'social_posts', 'max_quality', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'renditions_json', 'TEXT');
   ensureColumnExists(db, 'post_comments', 'author_uid', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'user_notifications', 'event_key', 'TEXT');
   ensureColumnExists(db, 'user_notifications', 'category', "TEXT NOT NULL DEFAULT ''");

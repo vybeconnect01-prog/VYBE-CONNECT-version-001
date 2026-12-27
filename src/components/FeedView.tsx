@@ -16,6 +16,7 @@ import {
   Repeat2,
   Search,
   Share2,
+  SlidersHorizontal,
   Sparkles,
   UserPlus,
   Volume2,
@@ -32,6 +33,7 @@ import {
   getPersistedVolume,
   getSectionPausedState,
   getSectionPlaybackTimestamp,
+  getSectionQualityPreference,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -40,10 +42,20 @@ import {
   setActiveFeedVideoId,
   setSectionPausedState,
   setSectionPlaybackTimestamp,
+  setSectionQualityPreference,
   setSectionScrollTop,
   stopAllPlayback,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
+import {
+  VideoQualityPreference,
+  VideoRendition,
+  getQualityLabel,
+  getQualityShortLabel,
+  readBrowserNetworkHint,
+  resolveAvailableQualityOptions,
+  resolveRenditionForPreference,
+} from '../utils/videoQuality';
 import { classifyVideoUrl } from '../utils/videoUrl';
 import { VIBE_THEMES } from '../data/seedData';
 import {
@@ -170,6 +182,14 @@ interface ManagedFeedVideoProps {
   hasAttachedAudio?: boolean;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
+  width?: number;
+  height?: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+  maxQuality?: VideoRendition['quality'];
+  renditions?: VideoRendition[];
+  qualityPreference?: VideoQualityPreference;
+  onQualityPreferenceChange?: (quality: VideoQualityPreference) => void;
   onToggleSound?: () => void;
   getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
@@ -252,6 +272,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   hasAttachedAudio = false,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
+  width,
+  height,
+  sourceWidth,
+  sourceHeight,
+  renditions,
+  qualityPreference = 'auto',
+  onQualityPreferenceChange,
   onToggleSound,
   getAuthToken,
   onTrackWatchSeconds,
@@ -266,6 +293,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const autoRetryDoneRef = useRef(false);
   const autoRetryTimerRef = useRef<number | null>(null);
   const watchdogTimerRef = useRef<number | null>(null);
+  const renditionPollDoneRef = useRef<string | null>(null);
+  const lastStallCountedAtRef = useRef(0);
+  const qualitySwitchSnapshotRef = useRef<{
+    currentTime: number;
+    wasPlaying: boolean;
+    muted: boolean;
+    volume: number;
+  } | null>(null);
+  const lastAppliedMediaUrlRef = useRef<string | null>(null);
   const onRecoveredMediaUrlRef = useRef(onRecoveredMediaUrl);
   const onMarkUnavailableRef = useRef(onMarkUnavailable);
   const onMediaErrorRef = useRef(onMediaError);
@@ -280,10 +316,80 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActiveRef.current = isActive;
   isPausedRef.current = isPaused;
 
-  const initialClassification = classifyVideoUrl(src, storagePath);
+  const [fetchedRenditions, setFetchedRenditions] = useState<VideoRendition[] | null>(null);
+  const [fetchedDims, setFetchedDims] = useState<{
+    width?: number;
+    height?: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+  } | null>(null);
+  const [stallCount, setStallCount] = useState(0);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+
+  const effectiveWidth = fetchedDims?.width ?? width;
+  const effectiveHeight = fetchedDims?.height ?? height;
+  const effectiveSourceWidth = fetchedDims?.sourceWidth ?? sourceWidth ?? effectiveWidth;
+  const effectiveSourceHeight = fetchedDims?.sourceHeight ?? sourceHeight ?? effectiveHeight;
+  const effectiveRenditions = useMemo(() => {
+    const merged: VideoRendition[] = [];
+    const seen = new Set<string>();
+    for (const list of [fetchedRenditions, renditions]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item?.quality && !seen.has(item.quality)) {
+          seen.add(item.quality);
+          merged.push(item);
+        }
+      }
+    }
+    return merged.length > 0 ? merged : undefined;
+  }, [fetchedRenditions, renditions]);
+
+  const qualityOptions = useMemo(
+    () =>
+      resolveAvailableQualityOptions({
+        primaryUrl: src,
+        renditions: effectiveRenditions,
+        width: effectiveWidth,
+        height: effectiveHeight,
+        sourceWidth: effectiveSourceWidth,
+        sourceHeight: effectiveSourceHeight,
+      }),
+    [src, effectiveRenditions, effectiveWidth, effectiveHeight, effectiveSourceWidth, effectiveSourceHeight]
+  );
+
+  const viewportMaxDim = useMemo(() => {
+    if (typeof window === 'undefined') return undefined;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    return Math.round(Math.max(window.innerWidth || 0, window.innerHeight || 0) * dpr);
+  }, []);
+
+  const selectedRendition = useMemo(
+    () =>
+      resolveRenditionForPreference({
+        options: qualityOptions,
+        preference: qualityPreference,
+        dataSaverEnabled,
+        network: readBrowserNetworkHint(),
+        viewportMaxDim,
+        stallCount,
+      }),
+    [qualityOptions, qualityPreference, dataSaverEnabled, viewportMaxDim, stallCount]
+  );
+
+  const desiredSourceUrl =
+    selectedRendition?.url && !src.startsWith('/api/media/private/')
+      ? selectedRendition.url
+      : src;
+
+  const initialClassification = classifyVideoUrl(desiredSourceUrl, storagePath);
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(() => {
     if (videoStatus === 'failed' || isMarkedUnavailable || !initialClassification.playable) return null;
-    return src && !src.startsWith('/api/media/private/') && !src.startsWith('blob:') ? src : null;
+    return desiredSourceUrl &&
+      !desiredSourceUrl.startsWith('/api/media/private/') &&
+      !desiredSourceUrl.startsWith('blob:')
+      ? desiredSourceUrl
+      : null;
   });
   const [resolvedPoster, setResolvedPoster] = useState<string | undefined>(() =>
     posterUrl && !posterUrl.startsWith('/api/media/private/') && !posterUrl.startsWith('blob:')
@@ -321,8 +427,34 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
 
   const applyInitialPlaybackTimestamp = useCallback(
     (el: HTMLVideoElement | null) => {
-      if (!el || hasAppliedInitialSeekRef.current) return;
+      if (!el) return;
       if (el.readyState < 1) return;
+      const pendingQuality = qualitySwitchSnapshotRef.current;
+      if (pendingQuality) {
+        qualitySwitchSnapshotRef.current = null;
+        hasAppliedInitialSeekRef.current = true;
+        initialSeekPendingRef.current = 0;
+        try {
+          const maxSeek =
+            Number.isFinite(el.duration) && el.duration > 0.5
+              ? Math.max(0, el.duration - 0.15)
+              : pendingQuality.currentTime;
+          const target = Math.max(0, Math.min(pendingQuality.currentTime, maxSeek));
+          if (target > 0.05) {
+            el.currentTime = target;
+            watchRef.current.lastTime = target;
+          }
+          el.muted = pendingQuality.muted;
+          el.volume = pendingQuality.muted ? 0 : pendingQuality.volume;
+          if (pendingQuality.wasPlaying && isActiveRef.current && !isPausedRef.current) {
+            void el.play().catch(() => {});
+          }
+        } catch {
+          // Ignore seek errors on non-seekable streams
+        }
+        return;
+      }
+      if (hasAppliedInitialSeekRef.current) return;
       const pending = initialSeekPendingRef.current;
       hasAppliedInitialSeekRef.current = true;
       initialSeekPendingRef.current = 0;
@@ -391,6 +523,12 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   useEffect(() => {
     recoveryAttemptedRef.current = false;
     autoRetryDoneRef.current = false;
+    qualitySwitchSnapshotRef.current = null;
+    lastAppliedMediaUrlRef.current = null;
+    setStallCount(0);
+    setQualityMenuOpen(false);
+    setFetchedRenditions(null);
+    setFetchedDims(null);
     const saved = getSectionPlaybackTimestamp(playbackScope, postId);
     initialSeekPendingRef.current = saved > 0.25 ? saved : 0;
     hasAppliedInitialSeekRef.current = false;
@@ -400,6 +538,43 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       autoRetryTimerRef.current = null;
     }
   }, [postId, playbackScope, src, clearWatchdog]);
+
+  // Close quality popover whenever this slide loses focus
+  useEffect(() => {
+    if (!isActive && qualityMenuOpen) {
+      setQualityMenuOpen(false);
+    }
+  }, [isActive, qualityMenuOpen]);
+
+  // Fetch freshly generated background renditions once for active videos with a mediaId
+  useEffect(() => {
+    if (!isActive || !mediaId || src.startsWith('/api/media/private/')) return;
+    if ((effectiveRenditions?.length ?? 0) >= 2) return;
+    if (renditionPollDoneRef.current === `${postId}:${mediaId}`) return;
+    if (typeof fetch !== 'function') return;
+    renditionPollDoneRef.current = `${postId}:${mediaId}`;
+    let cancelled = false;
+    void fetch(`/api/media/renditions/${encodeURIComponent(mediaId)}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (Array.isArray(data.renditions) && data.renditions.length > 0) {
+          setFetchedRenditions(data.renditions as VideoRendition[]);
+        }
+        if (data.width || data.height || data.sourceWidth || data.sourceHeight) {
+          setFetchedDims({
+            width: typeof data.width === 'number' ? data.width : undefined,
+            height: typeof data.height === 'number' ? data.height : undefined,
+            sourceWidth: typeof data.sourceWidth === 'number' ? data.sourceWidth : undefined,
+            sourceHeight: typeof data.sourceHeight === 'number' ? data.sourceHeight : undefined,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, mediaId, postId, src, effectiveRenditions]);
 
   // Clear pending retry and watchdog timers on unmount
   useEffect(() => {
@@ -425,7 +600,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       return;
     }
 
-    const classification = classifyVideoUrl(src, storagePath);
+    const targetUrl = desiredSourceUrl || src;
+    const classification = classifyVideoUrl(targetUrl, storagePath);
     const hasRecoverableStoragePath = Boolean(
       storagePath && (storagePath.startsWith('vybe-uploads/') || storagePath.startsWith('vybe-chat/'))
     );
@@ -443,15 +619,36 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       return;
     }
 
-    setVideoError(null);
-    setHasFirstFrame(false);
-    setIsBuffering(Boolean(isActiveRef.current && !isPausedRef.current));
+    // Preserve exact playback position, pause state, and audio controls when switching quality tiers on the same video
+    const el = videoRef.current;
+    const isQualitySwap = Boolean(
+      lastAppliedMediaUrlRef.current &&
+        lastAppliedMediaUrlRef.current !== targetUrl &&
+        retryNonce === 0 &&
+        el &&
+        el.readyState >= 1
+    );
+    if (isQualitySwap && el) {
+      qualitySwitchSnapshotRef.current = {
+        currentTime: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+        wasPlaying: !el.paused && isActiveRef.current && !isPausedRef.current,
+        muted: el.muted,
+        volume: Number.isFinite(el.volume) ? el.volume : 1,
+      };
+      setVideoError(null);
+      setIsBuffering(true);
+    } else {
+      setVideoError(null);
+      setHasFirstFrame(false);
+      setIsBuffering(Boolean(isActiveRef.current && !isPausedRef.current));
+    }
 
-    if (!src || src.startsWith('blob:')) {
+    if (!targetUrl || targetUrl.startsWith('blob:')) {
       if (hasRecoverableStoragePath && storagePath) {
         void resolveFirebaseStorageDownloadUrl(storagePath).then((recoveredUrl) => {
           if (cancelled) return;
           if (recoveredUrl) {
+            lastAppliedMediaUrlRef.current = recoveredUrl;
             setResolvedSrc(recoveredUrl);
             onMarkUnavailableRef.current(postId, false);
             onRecoveredMediaUrlRef.current?.(postId, {
@@ -480,9 +677,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       onMarkUnavailableRef.current(postId, true);
       return;
     }
-    if (src.startsWith('/api/media/private/')) {
+    if (targetUrl.startsWith('/api/media/private/')) {
       setResolvedSrc(null);
-      void requestPrivateMediaStreamUrl(src, getAuthTokenRef.current).then((signedUrl) => {
+      void requestPrivateMediaStreamUrl(targetUrl, getAuthTokenRef.current).then((signedUrl) => {
         if (cancelled) return;
         if (!signedUrl) {
           setIsBuffering(false);
@@ -490,6 +687,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           return;
         }
         const finalUrl = retryNonce > 0 ? `${signedUrl}&_r=${retryNonce}` : signedUrl;
+        lastAppliedMediaUrlRef.current = targetUrl;
         setResolvedSrc(finalUrl);
       });
       return () => {
@@ -497,17 +695,18 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       };
     }
 
-    if (retryNonce > 0 && src.startsWith('/uploads/')) {
-      const sep = src.includes('?') ? '&' : '?';
-      setResolvedSrc(`${src}${sep}_r=${Date.now()}_${retryNonce}`);
+    lastAppliedMediaUrlRef.current = targetUrl;
+    if (retryNonce > 0 && targetUrl.startsWith('/uploads/')) {
+      const sep = targetUrl.includes('?') ? '&' : '?';
+      setResolvedSrc(`${targetUrl}${sep}_r=${Date.now()}_${retryNonce}`);
     } else {
-      setResolvedSrc(src);
+      setResolvedSrc(targetUrl);
     }
 
     return () => {
       cancelled = true;
     };
-  }, [src, postId, retryNonce, storagePath, videoStatus, isMarkedUnavailable]);
+  }, [src, desiredSourceUrl, postId, retryNonce, storagePath, videoStatus, isMarkedUnavailable]);
 
   // Resolve poster URL when private
   useEffect(() => {
@@ -759,6 +958,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           onWaiting={() => {
             if (isActive && !isPaused) {
               setIsBuffering(true);
+              if (qualityPreference === 'auto' && qualityOptions.length > 1) {
+                const now = Date.now();
+                if (now - lastStallCountedAtRef.current > 4500) {
+                  lastStallCountedAtRef.current = now;
+                  setStallCount((prev) => Math.min(5, prev + 1));
+                }
+              }
               armWatchdog(
                 STALL_BUFFER_TIMEOUT_MS,
                 'Playback stalled due to a slow or interrupted stream. Tap Retry.'
@@ -767,6 +973,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           }}
           onStalled={() => {
             if (isActive && !isPaused && !hasFirstFrame) {
+              if (qualityPreference === 'auto' && qualityOptions.length > 1) {
+                const now = Date.now();
+                if (now - lastStallCountedAtRef.current > 4500) {
+                  lastStallCountedAtRef.current = now;
+                  setStallCount((prev) => Math.min(5, prev + 1));
+                }
+              }
               armWatchdog(
                 STALL_BUFFER_TIMEOUT_MS,
                 'Video stream stalled before playback could start. Tap Retry.'
@@ -990,6 +1203,96 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           <span>Tap for sound</span>
         </button>
       )}
+      {isActive && !videoError && resolvedSrc && qualityOptions.length > 0 && onQualityPreferenceChange && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className={`absolute right-3 z-25 flex flex-col items-end ${
+            autoplayMuted && !isPaused
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
+        >
+          <button
+            type="button"
+            data-testid="video-quality-toggle"
+            aria-label={`Video quality: ${qualityPreference === 'auto' ? `Auto (${getQualityLabel(selectedRendition?.quality ?? qualityOptions[qualityOptions.length - 1].quality)})` : getQualityLabel(selectedRendition?.quality ?? qualityPreference)}`}
+            aria-expanded={qualityMenuOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              setQualityMenuOpen((prev) => !prev);
+            }}
+            className="px-2.5 py-1 rounded-full bg-black/65 border border-white/20 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-md"
+          >
+            <SlidersHorizontal className="w-3 h-3 text-vybeCyan" />
+            <span>
+              {qualityPreference === 'auto'
+                ? selectedRendition
+                  ? `Auto · ${getQualityShortLabel(selectedRendition.quality)}`
+                  : 'Auto'
+                : getQualityShortLabel(selectedRendition?.quality ?? qualityPreference)}
+            </span>
+          </button>
+          {qualityMenuOpen && (
+            <div
+              role="menu"
+              data-testid="video-quality-menu"
+              className="mt-1.5 min-w-[148px] rounded-xl bg-black/90 border border-white/15 backdrop-blur-md shadow-xl p-1 flex flex-col gap-0.5"
+            >
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={qualityPreference === 'auto'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setStallCount(0);
+                  onQualityPreferenceChange('auto');
+                  setQualityMenuOpen(false);
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold flex items-center justify-between gap-2 cursor-pointer transition ${
+                  qualityPreference === 'auto'
+                    ? 'bg-vybeCyan/20 text-vybeCyan'
+                    : 'text-zinc-100 hover:bg-white/10'
+                }`}
+              >
+                <span>
+                  Auto
+                  {selectedRendition && qualityPreference === 'auto'
+                    ? ` (${getQualityShortLabel(selectedRendition.quality)})`
+                    : ''}
+                </span>
+                {qualityPreference === 'auto' && <Check className="w-3 h-3 shrink-0" />}
+              </button>
+              {[...qualityOptions].reverse().map((opt) => {
+                const isSelected = qualityPreference === opt.quality;
+                return (
+                  <button
+                    key={opt.quality}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setStallCount(0);
+                      onQualityPreferenceChange(opt.quality);
+                      setQualityMenuOpen(false);
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] font-semibold flex items-center justify-between gap-2 cursor-pointer transition ${
+                      isSelected
+                        ? 'bg-vybeCyan/20 text-vybeCyan'
+                        : 'text-zinc-100 hover:bg-white/10'
+                    }`}
+                  >
+                    <span>{getQualityLabel(opt.quality)}</span>
+                    {isSelected && <Check className="w-3 h-3 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </>
   );
 });
@@ -1006,6 +1309,8 @@ interface FeedPostSlideProps {
   avatarFailed: boolean;
   currentUserAvatarUrl?: string;
   dataSaverEnabled?: boolean;
+  qualityPreference?: VideoQualityPreference;
+  onQualityPreferenceChange?: (quality: VideoQualityPreference) => void;
   onSingleClick: (e: React.MouseEvent<HTMLElement>, postId: string) => void;
   onDoubleClick: (e: React.MouseEvent<HTMLElement>, postId: string) => void;
   onMediaError: (postId: string) => void;
@@ -1051,6 +1356,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   avatarFailed,
   currentUserAvatarUrl,
   dataSaverEnabled = false,
+  qualityPreference = 'auto',
+  onQualityPreferenceChange,
   onSingleClick,
   onDoubleClick,
   onMediaError,
@@ -1110,6 +1417,14 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               hasAttachedAudio={Boolean(post.soundUrl || post.soundId)}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
+              width={post.width}
+              height={post.height}
+              sourceWidth={post.sourceWidth}
+              sourceHeight={post.sourceHeight}
+              maxQuality={post.maxQuality}
+              renditions={post.renditions}
+              qualityPreference={qualityPreference}
+              onQualityPreferenceChange={onQualityPreferenceChange}
               onToggleSound={onToggleSound}
               getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
@@ -1597,6 +1912,18 @@ export function FeedView({
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const [unavailableVideos, setUnavailableVideos] = useState<Record<string, boolean>>({});
   const [pullDistance, setPullDistance] = useState(0);
+  const [qualityPrefsByScope, setQualityPrefsByScope] = useState<Record<string, VideoQualityPreference>>({});
+
+  const activeQualityPreference: VideoQualityPreference =
+    qualityPrefsByScope[resolvedScope] ?? getSectionQualityPreference(resolvedScope);
+
+  const handleQualityPreferenceChange = useCallback(
+    (nextQuality: VideoQualityPreference) => {
+      setSectionQualityPreference(resolvedScope, nextQuality);
+      setQualityPrefsByScope((prev) => ({ ...prev, [resolvedScope]: nextQuality }));
+    },
+    [resolvedScope]
+  );
 
   const isPostPausedInScope = useCallback(
     (postId: string) => {
@@ -2374,6 +2701,8 @@ export function FeedView({
                   avatarFailed={Boolean(failedAvatars[post.id])}
                   currentUserAvatarUrl={currentUserAvatarUrl}
                   dataSaverEnabled={dataSaverEnabled}
+                  qualityPreference={activeQualityPreference}
+                  onQualityPreferenceChange={handleQualityPreferenceChange}
                   getAuthToken={getAuthToken}
                   onSingleClick={handleStageSingleClick}
                   onDoubleClick={handleStageDoubleClick}

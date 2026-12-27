@@ -718,6 +718,23 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
       ...(typeof post.durationSec === 'number' && Number.isFinite(post.durationSec)
         ? { durationSec: Math.max(0, post.durationSec) }
         : {}),
+      ...(typeof post.width === 'number' && Number.isFinite(post.width) && post.width > 0
+        ? { width: Math.round(post.width) }
+        : {}),
+      ...(typeof post.height === 'number' && Number.isFinite(post.height) && post.height > 0
+        ? { height: Math.round(post.height) }
+        : {}),
+      ...(typeof post.sourceWidth === 'number' &&
+      Number.isFinite(post.sourceWidth) &&
+      post.sourceWidth > 0
+        ? { sourceWidth: Math.round(post.sourceWidth) }
+        : {}),
+      ...(typeof post.sourceHeight === 'number' &&
+      Number.isFinite(post.sourceHeight) &&
+      post.sourceHeight > 0
+        ? { sourceHeight: Math.round(post.sourceHeight) }
+        : {}),
+      ...(post.maxQuality ? { maxQuality: post.maxQuality } : {}),
       ...(typeof post.fileSizeBytes === 'number' && Number.isFinite(post.fileSizeBytes)
         ? { fileSizeBytes: Math.max(0, Math.round(post.fileSizeBytes)) }
         : {}),

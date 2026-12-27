@@ -49,6 +49,7 @@ import {
   uploadMediaWithFallback,
 } from '../lib/mediaUpload';
 import { GiftTier, LiveChatMessage, LivePoll, StoredPlatformSound } from '../types/vybe';
+import { ConcreteVideoQualityTier, VideoRendition } from '../utils/videoQuality';
 import { resolveThemeIndexForSound, vybeSoundEngine } from '../utils/synthAudio';
 import { HashtagSelector } from './HashtagSelector';
 import { MotionCanvas } from './MotionCanvas';
@@ -117,6 +118,12 @@ interface CameraCreateStudioProps {
     mimeType?: string;
     videoCodec?: string;
     audioCodec?: string;
+    width?: number;
+    height?: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+    maxQuality?: ConcreteVideoQualityTier;
+    renditions?: VideoRendition[];
     durationSec?: number;
     fileSizeBytes?: number;
     videoStatus?: 'processing' | 'ready' | 'failed';
@@ -613,15 +620,26 @@ export function CameraCreateStudio({
         let stream: MediaStream;
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode },
+            video: {
+              facingMode,
+              width: { ideal: 3840 },
+              height: { ideal: 2160 },
+            },
             audio: !micMuted,
           });
         } catch {
-          // If combined audio+video is blocked, automatically activate video-only camera
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode },
-            audio: false,
-          });
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode },
+              audio: !micMuted,
+            });
+          } catch {
+            // If combined audio+video is blocked, automatically activate video-only camera
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode },
+              audio: false,
+            });
+          }
         }
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
@@ -774,6 +792,12 @@ export function CameraCreateStudio({
       mimeType: uploaded?.mimeType,
       videoCodec: uploaded?.videoCodec,
       audioCodec: uploaded?.audioCodec,
+      width: uploaded?.width,
+      height: uploaded?.height,
+      sourceWidth: uploaded?.sourceWidth ?? uploaded?.width,
+      sourceHeight: uploaded?.sourceHeight ?? uploaded?.height,
+      maxQuality: uploaded?.maxQuality,
+      renditions: uploaded?.renditions,
       durationSec: uploaded?.durationSec ?? (videoDurationSec > 0 ? videoDurationSec : undefined),
       fileSizeBytes: uploaded?.fileSize,
       videoStatus: uploaded?.videoStatus ?? 'ready',

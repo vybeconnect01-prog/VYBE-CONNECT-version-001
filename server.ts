@@ -45,12 +45,20 @@ import {
   verifyChallengeAnswer,
 } from './server/antiBot';
 import {
+  enqueueVideoRenditionLadder,
   processPrivateVideo,
   processUploadedVideo,
   resolveInsideDirectory,
   sendBufferWithByteRange,
   sendFileWithByteRange,
 } from './server/videoProcessor';
+import {
+  VIDEO_QUALITY_SPECS,
+  detectQualityTierFromDimensions,
+  sanitizeVideoRenditions,
+  type ConcreteVideoQualityTier,
+  type VideoRendition,
+} from './src/utils/videoQuality';
 import {
   PROMOTE_TIERS,
   acceptCallSession,
@@ -199,6 +207,7 @@ import {
   sendAuthoritativeGift,
   sendFriendRequest,
   setCoinPackages,
+  updateMediaRenditions,
   upsertMediaAsset,
   setUserAccountStatus,
   setUserAgeVerified,
@@ -988,9 +997,18 @@ export async function startServer(options?: StartServerOptions) {
       return null;
     }
     const segments = cleanRel.split('/').filter(Boolean);
-    if (segments.length === 0 || segments.length > 2) return null;
+    if (segments.length === 0 || segments.length > 3) return null;
     if (segments.length === 2 && segments[0] !== 'thumbs' && segments[0] !== 'originals') {
       return null;
+    }
+    if (segments.length === 3) {
+      if (
+        segments[0] !== 'renditions' ||
+        !/^[a-zA-Z0-9_-]{1,80}$/.test(segments[1]) ||
+        !/^(360p|480p|720p|1080p|1440p|2160p)\.mp4$/.test(segments[2])
+      ) {
+        return null;
+      }
     }
     const fullPath = resolveInsideDirectory(uploadsDir, ...segments);
     if (!fullPath) return null;
@@ -1240,6 +1258,10 @@ export async function startServer(options?: StartServerOptions) {
               durationSec: existingAsset.durationSec,
               width: existingAsset.width,
               height: existingAsset.height,
+              sourceWidth: existingAsset.sourceWidth ?? existingAsset.width,
+              sourceHeight: existingAsset.sourceHeight ?? existingAsset.height,
+              maxQuality: existingAsset.maxQuality,
+              renditions: existingAsset.renditions,
               videoCodec: existingAsset.videoCodec,
               audioCodec: existingAsset.audioCodec,
               transcoded: existingAsset.transcoded,
@@ -1357,6 +1379,9 @@ export async function startServer(options?: StartServerOptions) {
               audioCodec: processed.audioCodec,
               width: processed.width,
               height: processed.height,
+              sourceWidth: processed.sourceWidth ?? processed.width,
+              sourceHeight: processed.sourceHeight ?? processed.height,
+              maxQuality: processed.maxQuality,
               durationSec: processed.durationSec,
               transcoded: Boolean(processed.transcoded),
               status: 'ready',
@@ -1376,6 +1401,9 @@ export async function startServer(options?: StartServerOptions) {
               durationSec: processed.durationSec,
               width: processed.width,
               height: processed.height,
+              sourceWidth: asset.sourceWidth ?? asset.width,
+              sourceHeight: asset.sourceHeight ?? asset.height,
+              maxQuality: asset.maxQuality,
               videoCodec: processed.videoCodec,
               audioCodec: processed.audioCodec,
               transcoded: Boolean(processed.transcoded),
@@ -1439,6 +1467,27 @@ export async function startServer(options?: StartServerOptions) {
             : undefined;
           const mp4DisplayName = displayFileName.replace(/\.[^.]+$/, '') + outputExt;
 
+          const initialMaxQuality =
+            processed.maxQuality ??
+            detectQualityTierFromDimensions(
+              processed.width ?? processed.sourceWidth,
+              processed.height ?? processed.sourceHeight
+            );
+          const initialRenditions: VideoRendition[] = initialMaxQuality
+            ? [
+                {
+                  quality: initialMaxQuality,
+                  label: VIDEO_QUALITY_SPECS[initialMaxQuality].label,
+                  url: playbackUrl,
+                  width: processed.width,
+                  height: processed.height,
+                  sizeBytes: processed.sizeBytes ?? undefined,
+                  bitrateKbps: VIDEO_QUALITY_SPECS[initialMaxQuality].approxBitrateKbps,
+                  mimeType: outputMime,
+                },
+              ]
+            : [];
+
           const asset = upsertMediaAsset({
             id: `med_${crypto.randomBytes(8).toString('hex')}`,
             ownerUid: uid,
@@ -1457,6 +1506,10 @@ export async function startServer(options?: StartServerOptions) {
             audioCodec: processed.audioCodec,
             width: processed.width,
             height: processed.height,
+            sourceWidth: processed.sourceWidth ?? processed.width,
+            sourceHeight: processed.sourceHeight ?? processed.height,
+            maxQuality: initialMaxQuality,
+            renditions: initialRenditions.length > 0 ? initialRenditions : undefined,
             durationSec: processed.durationSec,
             transcoded: Boolean(processed.transcoded),
             status: 'ready',
@@ -1472,6 +1525,33 @@ export async function startServer(options?: StartServerOptions) {
             bytes: asset.sizeBytes,
           });
 
+          // Queue downscaled progressive MP4 renditions in background (never upscales, never blocks upload response)
+          if (processed.width && processed.height && outputMime === 'video/mp4') {
+            enqueueVideoRenditionLadder({
+              baseId,
+              sourcePath: processed.outputFullPath,
+              renditionsRootDir: path.join(uploadsDir, 'renditions'),
+              sourceWidth: processed.width,
+              sourceHeight: processed.height,
+              hasAudio: Boolean(processed.audioCodec),
+              primaryUrl: playbackUrl,
+              primarySizeBytes: asset.sizeBytes,
+              onUpdate: (builtRenditions) => {
+                try {
+                  updateMediaRenditions(
+                    asset.id,
+                    asset.storagePath,
+                    builtRenditions,
+                    processed.width,
+                    processed.height
+                  );
+                } catch {
+                  // Non-fatal background update failure
+                }
+              },
+            });
+          }
+
           res.status(201).json({
             mediaId: asset.id,
             url: playbackUrl,
@@ -1486,6 +1566,10 @@ export async function startServer(options?: StartServerOptions) {
             durationSec: asset.durationSec,
             width: asset.width,
             height: asset.height,
+            sourceWidth: asset.sourceWidth ?? asset.width,
+            sourceHeight: asset.sourceHeight ?? asset.height,
+            maxQuality: asset.maxQuality,
+            renditions: asset.renditions,
             videoCodec: asset.videoCodec,
             audioCodec: asset.audioCodec,
             transcoded: asset.transcoded,
@@ -1866,6 +1950,9 @@ export async function startServer(options?: StartServerOptions) {
         durationSec?: number;
         width?: number;
         height?: number;
+        sourceWidth?: number;
+        sourceHeight?: number;
+        maxQuality?: ConcreteVideoQualityTier;
       };
       const cleanUrl = typeof body.url === 'string' ? body.url.trim() : '';
       const cleanPath = typeof body.storagePath === 'string' ? body.storagePath.trim() : '';
@@ -1877,6 +1964,47 @@ export async function startServer(options?: StartServerOptions) {
         body.kind === 'video' || body.kind === 'image' || body.kind === 'audio' ? body.kind : 'file';
       const visibility: 'public' | 'private' = body.visibility === 'private' ? 'private' : 'public';
       const sizeBytes = Math.max(0, Math.round(Number(body.sizeBytes ?? 0)));
+      const width =
+        typeof body.width === 'number' && Number.isFinite(body.width) && body.width > 0
+          ? Math.round(body.width)
+          : undefined;
+      const height =
+        typeof body.height === 'number' && Number.isFinite(body.height) && body.height > 0
+          ? Math.round(body.height)
+          : undefined;
+      const sourceWidth =
+        typeof body.sourceWidth === 'number' && Number.isFinite(body.sourceWidth) && body.sourceWidth > 0
+          ? Math.round(body.sourceWidth)
+          : width;
+      const sourceHeight =
+        typeof body.sourceHeight === 'number' && Number.isFinite(body.sourceHeight) && body.sourceHeight > 0
+          ? Math.round(body.sourceHeight)
+          : height;
+      const maxQuality =
+        kind === 'video'
+          ? detectQualityTierFromDimensions(sourceWidth, sourceHeight)
+          : undefined;
+      const cloudRenditions: VideoRendition[] | undefined =
+        kind === 'video' && maxQuality
+          ? sanitizeVideoRenditions(
+              [
+                {
+                  quality: maxQuality,
+                  label: VIDEO_QUALITY_SPECS[maxQuality].label,
+                  url: cleanUrl.slice(0, 1800),
+                  width: sourceWidth,
+                  height: sourceHeight,
+                  sizeBytes: sizeBytes > 0 ? sizeBytes : undefined,
+                  mimeType:
+                    typeof body.mimeType === 'string' && body.mimeType.trim().startsWith('video/')
+                      ? body.mimeType.trim().slice(0, 120)
+                      : 'video/mp4',
+                },
+              ],
+              sourceWidth,
+              sourceHeight
+            )
+          : undefined;
       const asset = upsertMediaAsset({
         id: `med_cloud_${crypto.randomBytes(8).toString('hex')}`,
         ownerUid: uid,
@@ -1907,10 +2035,12 @@ export async function startServer(options?: StartServerOptions) {
           typeof body.durationSec === 'number' && Number.isFinite(body.durationSec)
             ? body.durationSec
             : undefined,
-        width:
-          typeof body.width === 'number' && Number.isFinite(body.width) ? body.width : undefined,
-        height:
-          typeof body.height === 'number' && Number.isFinite(body.height) ? body.height : undefined,
+        width,
+        height,
+        sourceWidth,
+        sourceHeight,
+        maxQuality,
+        renditions: cloudRenditions && cloudRenditions.length > 0 ? cloudRenditions : undefined,
         transcoded: false,
         status: 'ready',
         storageProvider: 'firebase_storage',
@@ -1931,9 +2061,46 @@ export async function startServer(options?: StartServerOptions) {
         mediaId: asset.id,
         url: asset.playbackUrl,
         storageProvider: 'firebase_storage',
+        width: asset.width,
+        height: asset.height,
+        sourceWidth: asset.sourceWidth,
+        sourceHeight: asset.sourceHeight,
+        maxQuality: asset.maxQuality,
+        renditions: asset.renditions,
       });
     }
   );
+
+  // Lookup verified quality tiers and background-generated renditions for a media asset
+  app.get('/api/media/renditions/:mediaId', async (req: Request, res: Response) => {
+    const mediaId = String(req.params.mediaId || '').trim().slice(0, 80);
+    if (!mediaId) {
+      res.status(400).json({ error: 'mediaId is required.' });
+      return;
+    }
+    const asset = getMediaAssetById(mediaId);
+    if (!asset) {
+      res.status(404).json({ error: 'Media asset not found.' });
+      return;
+    }
+    if (asset.visibility === 'private') {
+      const viewerUid = await resolveOptionalViewerUid(req);
+      if (!viewerUid || viewerUid !== asset.ownerUid) {
+        res.status(403).json({ error: 'Access denied to private media renditions.' });
+        return;
+      }
+    }
+    res.setHeader('Cache-Control', asset.visibility === 'private' ? 'private, no-store' : 'public, max-age=30');
+    res.json({
+      mediaId: asset.id,
+      width: asset.width,
+      height: asset.height,
+      sourceWidth: asset.sourceWidth ?? asset.width,
+      sourceHeight: asset.sourceHeight ?? asset.height,
+      maxQuality: asset.maxQuality,
+      renditions: asset.renditions ?? [],
+    });
+  });
 
   // Health & provider configuration status
   app.get('/api/health', (_req, res) => {
@@ -2674,6 +2841,12 @@ export async function startServer(options?: StartServerOptions) {
         mimeType?: string;
         videoCodec?: string;
         audioCodec?: string;
+        width?: number;
+        height?: number;
+        sourceWidth?: number;
+        sourceHeight?: number;
+        maxQuality?: ConcreteVideoQualityTier;
+        renditions?: VideoRendition[];
         durationSec?: number;
         fileSizeBytes?: number;
         videoStatus?: 'processing' | 'ready' | 'failed';
@@ -2824,6 +2997,49 @@ export async function startServer(options?: StartServerOptions) {
           audioCodec:
             safeLinkedAsset?.audioCodec ??
             (typeof body.audioCodec === 'string' ? body.audioCodec.slice(0, 40) : undefined),
+          width:
+            safeLinkedAsset?.width ??
+            (typeof body.width === 'number' && Number.isFinite(body.width) && body.width > 0
+              ? Math.round(body.width)
+              : undefined),
+          height:
+            safeLinkedAsset?.height ??
+            (typeof body.height === 'number' && Number.isFinite(body.height) && body.height > 0
+              ? Math.round(body.height)
+              : undefined),
+          sourceWidth:
+            safeLinkedAsset?.sourceWidth ??
+            safeLinkedAsset?.width ??
+            (typeof body.sourceWidth === 'number' && Number.isFinite(body.sourceWidth) && body.sourceWidth > 0
+              ? Math.round(body.sourceWidth)
+              : undefined),
+          sourceHeight:
+            safeLinkedAsset?.sourceHeight ??
+            safeLinkedAsset?.height ??
+            (typeof body.sourceHeight === 'number' && Number.isFinite(body.sourceHeight) && body.sourceHeight > 0
+              ? Math.round(body.sourceHeight)
+              : undefined),
+          maxQuality:
+            safeLinkedAsset?.maxQuality ??
+            detectQualityTierFromDimensions(
+              safeLinkedAsset?.sourceWidth ??
+                safeLinkedAsset?.width ??
+                (typeof body.sourceWidth === 'number' ? body.sourceWidth : body.width),
+              safeLinkedAsset?.sourceHeight ??
+                safeLinkedAsset?.height ??
+                (typeof body.sourceHeight === 'number' ? body.sourceHeight : body.height)
+            ),
+          renditions:
+            safeLinkedAsset?.renditions ??
+            sanitizeVideoRenditions(
+              body.renditions,
+              safeLinkedAsset?.sourceWidth ??
+                safeLinkedAsset?.width ??
+                (typeof body.sourceWidth === 'number' ? body.sourceWidth : body.width),
+              safeLinkedAsset?.sourceHeight ??
+                safeLinkedAsset?.height ??
+                (typeof body.sourceHeight === 'number' ? body.sourceHeight : body.height)
+            ),
           durationSec:
             safeLinkedAsset?.durationSec ??
             (typeof body.durationSec === 'number' ? body.durationSec : undefined),
