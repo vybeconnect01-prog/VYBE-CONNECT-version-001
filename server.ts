@@ -2059,7 +2059,12 @@ export async function startServer(options?: StartServerOptions) {
         // ignore telemetry failure
       }
     }
-    sendFileWithByteRange(req, res, info.resolvedPath, info.mimeType, {
+    const safeAudioMime =
+      info.mimeType && info.mimeType.startsWith('audio/')
+        ? info.mimeType
+        : 'audio/mpeg';
+    sendFileWithByteRange(req, res, info.resolvedPath, safeAudioMime, {
+      'Content-Disposition': 'inline',
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'same-origin',
       'Cache-Control': 'public, max-age=604800',

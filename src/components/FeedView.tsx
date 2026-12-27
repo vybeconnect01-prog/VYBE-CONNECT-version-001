@@ -18,6 +18,8 @@ import {
   Share2,
   Sparkles,
   UserPlus,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   recoverPostMediaUrl,
@@ -165,8 +167,10 @@ interface ManagedFeedVideoProps {
   isPaused: boolean;
   soundEnabled: boolean;
   videoVolume?: number;
+  hasAttachedAudio?: boolean;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
+  onToggleSound?: () => void;
   getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
   onCompleteWatch?: (postId: string) => void;
@@ -245,8 +249,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isPaused,
   soundEnabled,
   videoVolume = 1,
+  hasAttachedAudio = false,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
+  onToggleSound,
   getAuthToken,
   onTrackWatchSeconds,
   onCompleteWatch,
@@ -287,6 +293,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const [retryNonce, setRetryNonce] = useState(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(() => {
     if (videoStatus === 'failed' || isMarkedUnavailable) {
       return 'Video file is unavailable or was removed from storage.';
@@ -530,6 +537,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
     el.volume = shouldMute ? 0 : clampedVol;
     el.muted = shouldMute;
+    if (shouldMute || !el.muted) {
+      setAutoplayMuted(false);
+    }
   }, [soundEnabled, isActive, videoVolume]);
 
   // Register this <video> element with the centralized playback controller using a section-scoped ID
@@ -588,12 +598,19 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
 
     if (isActive && !isPaused && resolvedSrc && !videoError) {
       setActiveFeedVideoId(postId, playbackScope);
-      claimAudioFocus(focusId, stopThisVideo);
+      claimAudioFocus(
+        focusId,
+        stopThisVideo,
+        hasAttachedAudio ? { preserveIds: ['home-bg-audio'] } : undefined
+      );
       const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
       const clampedVol = Math.max(0, Math.min(1, baseVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
       el.muted = shouldMute;
       el.volume = shouldMute ? 0 : clampedVol;
+      if (shouldMute) {
+        setAutoplayMuted(false);
+      }
       if (el.readyState >= 1) {
         applyInitialPlaybackTimestamp(el);
       }
@@ -609,20 +626,27 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         );
       }
       const playPromise = el.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => {
-          // If unmuted autoplay was blocked before user gesture, retry muted so video never freezes
-          if (!el.muted) {
-            el.muted = true;
-            void el.play().catch(() => {
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (!el.muted) {
+              setAutoplayMuted(false);
+            }
+          })
+          .catch(() => {
+            // If unmuted autoplay was blocked before user gesture, retry muted and offer one-tap unmute
+            if (!el.muted) {
+              el.muted = true;
+              setAutoplayMuted(true);
+              void el.play().catch(() => {
+                clearWatchdog();
+                setIsBuffering(false);
+              });
+            } else {
               clearWatchdog();
               setIsBuffering(false);
-            });
-          } else {
-            clearWatchdog();
-            setIsBuffering(false);
-          }
-        });
+            }
+          });
       }
     } else {
       clearWatchdog();
@@ -642,7 +666,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       clearWatchdog();
       releaseAudioFocus(focusId);
     };
-  }, [postId, playbackScope, scopedMediaId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError, armWatchdog, clearWatchdog, applyInitialPlaybackTimestamp]);
+  }, [postId, playbackScope, scopedMediaId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, hasAttachedAudio, videoError, armWatchdog, clearWatchdog, applyInitialPlaybackTimestamp]);
 
   // Pause playback immediately if browser tab or mobile app moves to the background
   useEffect(() => {
@@ -942,6 +966,30 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           </button>
         </div>
       )}
+      {isActive && !videoError && !isPaused && autoplayMuted && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            const el = videoRef.current;
+            if (el) {
+              const targetVol = Math.max(0.1, Math.min(1, Number.isFinite(videoVolume) && videoVolume > 0 ? videoVolume : 0.9));
+              el.muted = false;
+              el.volume = targetVol;
+              void el.play().catch(() => {});
+            }
+            setAutoplayMuted(false);
+            if (!soundEnabled) {
+              onToggleSound?.();
+            }
+          }}
+          aria-label="Tap to unmute video"
+          className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] right-3 z-25 px-3 py-1.5 rounded-full bg-black/70 border border-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-lg"
+        >
+          <VolumeX className="w-3.5 h-3.5 text-vybeCyan" />
+          <span>Tap for sound</span>
+        </button>
+      )}
     </>
   );
 });
@@ -972,6 +1020,7 @@ interface FeedPostSlideProps {
   onToggleRepost?: (postId: string) => void;
   onToggleSave: (postId: string) => void;
   onOpenMusic: (soundName?: string) => void;
+  onToggleSound: () => void;
   onReportVideo: (postId: string) => void;
   onNotInterestedPost?: (post: VybePost) => void;
   onHideCreator?: (post: VybePost) => void;
@@ -1016,6 +1065,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onToggleRepost,
   onToggleSave,
   onOpenMusic,
+  onToggleSound,
   onReportVideo,
   onHashtagClick,
   onPromoteVideo,
@@ -1057,8 +1107,10 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               isPaused={isPaused}
               soundEnabled={soundEnabled}
               videoVolume={post.videoVolume}
+              hasAttachedAudio={Boolean(post.soundUrl || post.soundId)}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
+              onToggleSound={onToggleSound}
               getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
               onCompleteWatch={onCompleteWatch}
@@ -1307,6 +1359,49 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           </div>
           <span className="text-[10px] font-bold text-white drop-shadow">
             {post.saved ? 'Saved' : 'Save'}
+          </span>
+        </button>
+
+        {/* Sound On / Mute Toggle */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!soundEnabled && isActive) {
+              const videoNode = document.querySelector<HTMLVideoElement>(
+                `video[data-feed-video="true"][data-playback-scope="${playbackScope}"][data-post-id="${post.id}"]`
+              );
+              if (videoNode) {
+                const targetVol = Math.max(
+                  0.1,
+                  Math.min(1, typeof post.videoVolume === 'number' && post.videoVolume > 0 ? post.videoVolume : 0.9)
+                );
+                videoNode.muted = false;
+                videoNode.volume = targetVol;
+                if (!isPaused) {
+                  void videoNode.play().catch(() => {});
+                }
+              }
+            }
+            onToggleSound();
+          }}
+          aria-label={soundEnabled ? 'Mute sound' : 'Turn sound on'}
+          title={soundEnabled ? 'Mute sound' : 'Turn sound on'}
+          className="flex flex-col items-center gap-0.5 cursor-pointer group"
+        >
+          <div
+            className={`w-9 h-9 rounded-full bg-black/45 flex items-center justify-center transition active:scale-90 ${
+              soundEnabled ? 'text-vybeCyan' : 'text-white hover:text-vybeCyan'
+            }`}
+          >
+            {soundEnabled ? (
+              <Volume2 className="w-4.5 h-4.5 drop-shadow" />
+            ) : (
+              <VolumeX className="w-4.5 h-4.5 drop-shadow" />
+            )}
+          </div>
+          <span className="text-[10px] font-bold text-white drop-shadow">
+            {soundEnabled ? 'Sound' : 'Muted'}
           </span>
         </button>
 
@@ -2294,6 +2389,7 @@ export function FeedView({
                   onToggleRepost={onToggleRepost}
                   onToggleSave={onToggleSave}
                   onOpenMusic={handleOpenMusic}
+                  onToggleSound={onToggleSound}
                   onReportVideo={handleReportVideo}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}

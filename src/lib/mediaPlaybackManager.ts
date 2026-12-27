@@ -291,15 +291,20 @@ export function getActiveFeedVideoId(): string | null {
 export function claimAudioFocus(
   id: string,
   stopCallback: StopCallback,
-  options?: { pauseOnHidden?: boolean; preserveFeedVideo?: boolean }
+  options?: { pauseOnHidden?: boolean; preserveFeedVideo?: boolean; preserveIds?: string[] }
 ): void {
   ensureLifecycleListeners();
+  const preserveSet =
+    options?.preserveIds && options.preserveIds.length > 0
+      ? new Set(options.preserveIds)
+      : null;
   if (activeEntry && activeEntry.id !== id) {
     const prev = activeEntry;
     const prevEntry = registeredMedia.get(prev.id);
     const shouldPreservePrev = Boolean(
-      options?.preserveFeedVideo &&
-        (prevEntry?.kind === 'feed_video' || prev.id === activeFeedVideoId)
+      preserveSet?.has(prev.id) ||
+        (options?.preserveFeedVideo &&
+          (prevEntry?.kind === 'feed_video' || prev.id === activeFeedVideoId))
     );
     activeEntry = null;
     if (!shouldPreservePrev) {
@@ -315,6 +320,7 @@ export function claimAudioFocus(
   const keepEl = registeredMedia.get(id)?.element ?? null;
   registeredMedia.forEach((entry, entryId) => {
     if (entryId === id) return;
+    if (preserveSet?.has(entryId)) return;
     if (options?.preserveFeedVideo && entry.kind === 'feed_video') return;
     if (entry.kind === 'feed_video' || entry.kind === 'feed_audio' || entryId !== id) {
       try {

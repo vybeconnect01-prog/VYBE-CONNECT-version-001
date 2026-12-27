@@ -94,6 +94,7 @@ import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
 import {
   claimAudioFocus,
+  getPersistedVolume,
   getSectionActivePostId,
   getSectionScrollTop,
   normalizePlaybackScope,
@@ -101,6 +102,7 @@ import {
   registerMediaElement,
   releaseAudioFocus,
   resetSectionPlayback,
+  setPersistedVolume,
   setSectionActivePostId,
   setSectionScrollTop,
   stopAllPlayback,
@@ -2892,8 +2894,11 @@ export default function App() {
       uploadedObjectUrlsRef.current.push(objectUrl);
 
       setCustomSounds((prev) => [trackLabel, ...prev.filter((s) => s !== trackLabel)]);
-      if (attachToActiveFeedPost) {
+      if (attachToActiveFeedPost && activePostId) {
         setActivePhoneAudioUrl(objectUrl);
+        if (getPersistedVolume() === 0) {
+          setPersistedVolume(0.9);
+        }
         setSoundEnabled(true);
         setPosts((prev) =>
           prev.map((p) =>
@@ -2954,7 +2959,7 @@ export default function App() {
               audioUrl: savedSound.audioUrl,
               durationSec: savedSound.durationSec,
             });
-            if (attachToActiveFeedPost) {
+            if (attachToActiveFeedPost && activePostId) {
               setActivePhoneAudioUrl(savedSound.audioUrl);
               setPosts((prev) =>
                 prev.map((p) =>
@@ -6277,6 +6282,7 @@ export default function App() {
   useEffect(() => {
     if (activeSection !== 'home') {
       stopAllPlayback();
+      setActivePhoneAudioUrl(null);
       if (phoneAudioRef.current) {
         pauseAndReleaseMediaElement(phoneAudioRef.current, { releaseSource: true });
       }
@@ -9161,7 +9167,10 @@ export default function App() {
     setPosts((prev) => [newPost, ...prev.filter((p) => p.id !== newPost.id)]);
     setFeedActivePostPaused(false);
     setActivePostId(newPost.id);
-    if (sound || soundId || soundUrl) {
+    if (mediaType === 'video' || sound || soundId || soundUrl) {
+      if (getPersistedVolume() === 0) {
+        setPersistedVolume(0.9);
+      }
       setSoundEnabled(true);
     }
     setCreateModalOpen(false);
@@ -11695,9 +11704,16 @@ export default function App() {
 
       {/* Hidden HTML5 Audio Player for Direct Phone Music Uploads */}
       <audio
-        ref={phoneAudioRef}
+        ref={(node) => {
+          if (node) {
+            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+          }
+          phoneAudioRef.current = node;
+        }}
         loop
-        preload="metadata"
+        preload="auto"
+        playsInline
+        controlsList="nodownload noplaybackrate noremoteplayback"
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
           const startSec = activePost?.soundStartSec ?? 0;
@@ -11929,7 +11945,15 @@ export default function App() {
                   }}
                   onActivePostPausedChange={setFeedActivePostPaused}
                   externalPaused={activeSection !== 'home' || createModalOpen || globalSearchOpen || topUpOpen || mobileHubOpen}
-                  onToggleSound={() => setSoundEnabled((s) => !s)}
+                  onToggleSound={() =>
+                    setSoundEnabled((prev) => {
+                      const next = !prev;
+                      if (next && getPersistedVolume() === 0) {
+                        setPersistedVolume(0.9);
+                      }
+                      return next;
+                    })
+                  }
                   onToggleLike={handleToggleLike}
                   onDoubleTapLike={handleDoubleTapLike}
                   onToggleSave={handleToggleSave}

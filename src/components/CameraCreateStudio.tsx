@@ -1218,9 +1218,16 @@ export function CameraCreateStudio({
         />
         {/* Hidden Synced Studio Audio Player */}
         <audio
-          ref={studioAudioRef}
+          ref={(node) => {
+            if (node) {
+              (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+            }
+            studioAudioRef.current = node;
+          }}
           loop
           preload="auto"
+          playsInline
+          controlsList="nodownload noplaybackrate noremoteplayback"
           onTimeUpdate={(e) => {
             if (!selectedSoundMeta?.audioUrl) return;
             const el = e.currentTarget;

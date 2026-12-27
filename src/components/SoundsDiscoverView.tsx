@@ -34,7 +34,6 @@ import {
   clearMediaSession,
   getPersistedVolume,
   releaseAudioFocus,
-  setMediaSessionMetadata,
   setPersistedVolume,
   subscribeVolumeChange,
 } from '../lib/mediaPlaybackManager';
@@ -589,36 +588,23 @@ export function SoundsDiscoverView({
         vybeSoundEngine.stop();
         usingSynthRef.current = false;
         releaseAudioFocus('sounds-discover-player');
+        clearMediaSession();
         setIsPlaying(false);
-        setMediaSessionMetadata({
-          title: track.title,
-          artist: track.artist,
-          album: track.album,
-          artworkUrl: track.coverUrl,
-          playbackState: 'paused',
-        });
       };
 
       const startTrackFocus = () => {
+        clearMediaSession();
         claimAudioFocus(
           'sounds-discover-player',
           () => {
             el?.pause();
             vybeSoundEngine.stop();
             usingSynthRef.current = false;
+            clearMediaSession();
             setIsPlaying(false);
           },
-          { pauseOnHidden: false }
+          { pauseOnHidden: true }
         );
-        setMediaSessionMetadata({
-          title: track.title,
-          artist: track.artist,
-          album: track.album,
-          artworkUrl: track.coverUrl,
-          playbackState: 'playing',
-          onPlay: () => handleTogglePlayTrack(track),
-          onPause: pauseTrack,
-        });
       };
 
       if (sameTrack) {
@@ -973,6 +959,33 @@ export function SoundsDiscoverView({
       }
 
       onSoundUploaded?.(data.sound);
+      const uploadedSound = data.sound;
+      const uploadedTrack: UnifiedMusicTrack = {
+        id: uploadedSound.id,
+        title: uploadedSound.title,
+        label: uploadedSound.label,
+        artist: uploadedSound.artist || uploadedSound.uploaderHandle.replace(/^@/, ''),
+        album: uploadedSound.album,
+        coverUrl: uploadedSound.coverUrl,
+        description: uploadedSound.description,
+        genre: uploadedSound.genre || 'Music',
+        tags: uploadedSound.tags ?? [],
+        durationSec: uploadedSound.durationSec ?? uploadDurationSec ?? 0,
+        allowReuse: uploadedSound.allowReuse !== false && uploadedSound.moderationStatus !== 'restricted',
+        playsCount: uploadedSound.playsCount ?? 0,
+        uniqueListenersCount: uploadedSound.uniqueListenersCount ?? 0,
+        savesCount: uploadedSound.savesCount ?? 0,
+        isSavedByMe: Boolean(uploadedSound.isSavedByMe),
+        usesCount: uploadedSound.usesCount ?? 0,
+        usesDisplay: `${formatNumber(uploadedSound.usesCount ?? 0)} video${(uploadedSound.usesCount ?? 0) === 1 ? '' : 's'}`,
+        uploaderUid: uploadedSound.uploaderUid,
+        uploaderHandle: uploadedSound.uploaderHandle,
+        audioUrl: uploadedSound.audioUrl,
+        themeIndex: 0,
+        isServerTrack: true,
+        moderationStatus: uploadedSound.moderationStatus || 'active',
+        createdAt: uploadedSound.createdAt,
+      };
       setUploadOpen(false);
       setUploadAudioFile(null);
       setUploadCoverFile(null);
@@ -983,7 +996,44 @@ export function SoundsDiscoverView({
       setUploadTagsInput('');
       setUploadDurationSec(0);
       setUploadRightsChecked(false);
-      onShowToast?.(`"${data.sound.title}" published to Music Library`, '🎵');
+      // Immediately load and play the uploaded track inside Vybe Connect's in-app player
+      setActiveTrack(uploadedTrack);
+      setCurrentTimeSec(0);
+      setAudioDurationSec(uploadedTrack.durationSec || 0);
+      if (audioRef.current && uploadedTrack.audioUrl) {
+        const el = audioRef.current;
+        vybeSoundEngine.stop();
+        usingSynthRef.current = false;
+        clearMediaSession();
+        claimAudioFocus(
+          'sounds-discover-player',
+          () => {
+            el.pause();
+            vybeSoundEngine.stop();
+            usingSynthRef.current = false;
+            clearMediaSession();
+            setIsPlaying(false);
+          },
+          { pauseOnHidden: true }
+        );
+        el.pause();
+        el.src = uploadedTrack.audioUrl;
+        el.currentTime = 0;
+        const targetVol = volume > 0 ? volume : 0.9;
+        if (volume === 0) setPersistedVolume(targetVol);
+        el.volume = targetVol;
+        el.muted = false;
+        void el
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+          })
+          .catch(() => {
+            setIsPlaying(false);
+            onShowToast?.('Track ready in the in-app player. Tap Play to listen.', '🎵');
+          });
+      }
+      onShowToast?.(`"${uploadedSound.title}" ready inside Vybe Music Player`, '🎵');
     } catch {
       setUploadError('Network error while uploading music.');
     } finally {
@@ -1189,8 +1239,15 @@ export function SoundsDiscoverView({
     <section className="w-full h-full flex flex-col bg-obsidian overflow-hidden">
       {/* Strictly Scoped Embedded HTML5 Audio Element */}
       <audio
-        ref={audioRef}
-        preload="metadata"
+        ref={(node) => {
+          if (node) {
+            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+          }
+          audioRef.current = node;
+        }}
+        preload="auto"
+        playsInline
+        controlsList="nodownload noplaybackrate noremoteplayback"
         onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => {
           if (Number.isFinite(e.currentTarget.duration)) {
