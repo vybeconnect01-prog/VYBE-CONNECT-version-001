@@ -9763,9 +9763,10 @@ export async function startServer(options?: StartServerOptions) {
           const language = String(prefs.language || 'All').slice(0, 40);
           const vibe = String(prefs.vibe || 'Any Vibe').slice(0, 50);
 
-          // Remove stale closed sockets from queue
+          // Remove stale closed sockets or suspended accounts from queue
           for (const [qUid, entry] of discoverMatchQueue.entries()) {
-            if (entry.ws.readyState !== WebSocket.OPEN) {
+            const qAcct = getUserAccountByUid(qUid);
+            if (entry.ws.readyState !== WebSocket.OPEN || qAcct?.accountStatus === 'suspended') {
               discoverMatchQueue.delete(qUid);
             }
           }
@@ -9995,6 +9996,54 @@ export async function startServer(options?: StartServerOptions) {
           }
 
           if (msg.type === 'call:reject' || msg.type === 'call:cancel' || msg.type === 'call:hangup') {
+            if (msg.type === 'call:reject') {
+              if (!isRecipient) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:error',
+                    code: 'FORBIDDEN',
+                    callId,
+                    error: 'Only the intended recipient can reject this call.',
+                  })
+                );
+                return;
+              }
+              if (session.status !== 'ringing') {
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:error',
+                    code: 'INVALID_STATE',
+                    callId,
+                    error: 'Only a ringing call can be rejected.',
+                  })
+                );
+                return;
+              }
+            }
+            if (msg.type === 'call:cancel') {
+              if (!isCaller) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:error',
+                    code: 'FORBIDDEN',
+                    callId,
+                    error: 'Only the caller can cancel an outgoing call.',
+                  })
+                );
+                return;
+              }
+              if (session.status !== 'ringing') {
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:error',
+                    code: 'INVALID_STATE',
+                    callId,
+                    error: 'Only a ringing call can be cancelled.',
+                  })
+                );
+                return;
+              }
+            }
             const endStatus: 'rejected' | 'unanswered' | 'ended' =
               msg.type === 'call:reject'
                 ? 'rejected'
@@ -10056,8 +10105,12 @@ export async function startServer(options?: StartServerOptions) {
             const sdpObj = rawPayload.sdp as { type?: unknown; sdp?: unknown } | undefined;
             const sdpType = typeof sdpObj?.type === 'string' ? sdpObj.type : '';
             const sdpText = typeof sdpObj?.sdp === 'string' ? sdpObj.sdp : '';
+            const allowedSdpTypes =
+              msg.type === 'call:offer' ? ['offer', 'rollback'] : ['answer', 'pranswer'];
+            const requiresBody = sdpType !== 'rollback';
             if (
-              !['offer', 'answer', 'pranswer', 'rollback'].includes(sdpType) ||
+              !allowedSdpTypes.includes(sdpType) ||
+              (requiresBody && sdpText.trim().length === 0) ||
               sdpText.length > 65_536
             ) {
               ws.send(

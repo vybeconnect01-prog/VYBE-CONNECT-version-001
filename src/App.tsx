@@ -12103,9 +12103,6 @@ export default function App() {
               userPhoneNumber={fbUser?.phoneNumber ?? undefined}
               followedHandles={followedHandles}
               premiumState={premiumState}
-              ws={wsSocket}
-              incomingInboxCall={acceptedInboxCall}
-              onClearIncomingInboxCall={() => setAcceptedInboxCall(null)}
               getAuthToken={getAuthToken}
               onUpdatePremiumPreferences={(patch) =>
                 handleUpdatePremiumPreferences(patch).then((r) => r.ok)
@@ -12231,6 +12228,9 @@ export default function App() {
               wallet={wallet}
               economyConfig={economyConfig}
               premiumState={premiumState}
+              ws={wsSocket}
+              incomingInboxCall={acceptedInboxCall}
+              onClearIncomingInboxCall={() => setAcceptedInboxCall(null)}
               getAuthToken={getAuthToken}
               onWalletSync={(w, opts) => {
                 if (fbUser?.uid) {

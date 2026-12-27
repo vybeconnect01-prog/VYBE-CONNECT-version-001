@@ -954,22 +954,24 @@ export function InboxView({
   useEffect(() => {
     if (!incomingInboxCall) return;
     const { callId, mode, callType, caller, autoAccept } = incomingInboxCall;
-    const matchedThread =
+    const fallbackThread: DirectMessageThread = {
+      id: `dm-call-${caller.uid || caller.handle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
+      peerUid: caller.uid,
+      name: caller.name || caller.handle,
+      handle: caller.handle,
+      initials: getInitials(caller.name || caller.handle),
+      avatarUrl: caller.avatarUrl,
+      preview: '',
+      time: 'Now',
+      unread: false,
+      messages: [],
+    };
+    const matchedThread: DirectMessageThread =
       threads.find(
         (t) =>
           (caller.uid && t.peerUid === caller.uid) ||
           t.handle.toLowerCase() === caller.handle.toLowerCase()
-      ) ?? {
-        id: `dm-call-${caller.uid || caller.handle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
-        peerUid: caller.uid,
-        name: caller.name || caller.handle,
-        handle: caller.handle,
-        avatarUrl: caller.avatarUrl,
-        time: 'Now',
-        unread: false,
-        messages: [],
-        lastMessage: '',
-      } as DirectMessageThread;
+      ) ?? fallbackThread;
 
     const resolvedCallType: Exclude<CallMode, 'discover_video'> =
       callType ?? (mode === 'video' ? 'video_standard' : 'voice');
@@ -1979,6 +1981,409 @@ export function InboxView({
       setUploadingState({ active: false, progress: 0, label: '' });
     }
   };
+
+  const callOverlays = (
+    <>
+      {/* Pre-Call Rate & Explicit Consent Modal */}
+      {pendingCallConsent && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Paid Call Rate"
+        >
+          <div className="max-w-sm w-full rounded-2xl bg-surface border border-white/15 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Coins className="w-5 h-5 text-vybeCyan shrink-0" />
+                <h3 className="font-display font-extrabold text-base text-white">
+                  {pendingCallConsent.label}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingCallConsent(null)}
+                className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-obsidian border border-white/10 p-3.5 space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Calling:</span>
+                <strong className="text-white">{pendingCallConsent.thread.handle}</strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Caller Rate:</span>
+                <strong className="text-vybeCyan font-mono">
+                  {pendingCallConsent.rateVcPerMin} VC/min ($
+                  {vcToUsd(pendingCallConsent.rateVcPerMin, economyConfig).toFixed(3)}/min)
+                </strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Creator Revenue Share:</span>
+                <strong className="text-emerald-300">70% Creator / 30% Vybe</strong>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Your Coin Balance:</span>
+                <strong className="text-white font-mono">
+                  {formatVc(availableBalanceVc)} VC
+                </strong>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-zinc-300 leading-relaxed">
+              Billing starts only after {pendingCallConsent.thread.name} answers. Unanswered,
+              rejected, or failed calls cost 0 VC, and the recipient pays nothing. Call
+              auto-stops cleanly if your balance hits 0 VC.
+            </p>
+
+            {wallet && availableBalanceVc <= 0 ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingCallConsent(null);
+                    if (onOpenWallet) onOpenWallet();
+                    else onNavigateSection?.('wallet');
+                  }}
+                  className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs cursor-pointer"
+                >
+                  Deposit Coins in Wallet →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingCallConsent(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={callStarting}
+                  onClick={() =>
+                    void startCall(
+                      pendingCallConsent.callType,
+                      pendingCallConsent.thread
+                    )
+                  }
+                  className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-vybePurple text-white font-extrabold text-xs hover:brightness-110 disabled:opacity-60 cursor-pointer"
+                >
+                  {callStarting
+                    ? 'Connecting...'
+                    : `Agree & Call (${pendingCallConsent.rateVcPerMin} VC/min)`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingCallConsent(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Active Audio / Video Call Overlay (Genuine 1-to-1 WebRTC — independent of activeThread) */}
+      {activeCall && (
+        <div
+          className="fixed inset-0 z-50 bg-obsidian/95 backdrop-blur-xl flex flex-col justify-between p-5 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${activeCall.label} with ${activeCall.thread.name}`}
+        >
+          {/* Remote Audio Stream (unlocked with playsInline for mobile/Android browsers) */}
+          <audio ref={remoteCallAudioRef} autoPlay playsInline className="hidden" />
+
+          <div className="relative z-20 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-card/90 border border-white/10 text-[11px] font-bold text-vybeCyan">
+              {activeCall.mode === 'video' ? (
+                <Video className="w-3.5 h-3.5" />
+              ) : (
+                <Phone className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {activeCall.label} · {activeCall.rateVcPerMin} VC/min
+              </span>
+            </span>
+            <span className="text-xs font-mono tabular-nums text-zinc-200 px-2.5 py-1 rounded-full bg-black/50">
+              {activeCall.status === 'ringing_in'
+                ? 'Incoming (0 VC)...'
+                : activeCall.status === 'ringing_out'
+                ? 'Ringing (0 VC)...'
+                : activeCall.status === 'connecting' || peerCall.callPhase === 'connecting'
+                ? 'Connecting...'
+                : peerCall.callPhase === 'reconnecting'
+                ? 'Reconnecting...'
+                : peerCall.callPhase === 'failed'
+                ? 'Failed'
+                : `${Math.floor(activeCall.durationSec / 60)}:${String(
+                    activeCall.durationSec % 60
+                  ).padStart(2, '0')}${
+                    activeCall.role === 'caller' ? ` · -${formatVc(activeCall.vcCharged)} VC` : ''
+                  }${peerCall.iceCandidateType === 'relay' ? ' · TURN' : ''}`}
+            </span>
+          </div>
+
+          <div className="relative flex-1 my-5 rounded-3xl overflow-hidden bg-gradient-to-b from-card via-surface to-obsidian border border-white/10 flex flex-col items-center justify-center p-6 text-center">
+            {/* Genuine Remote Video Stream */}
+            {activeCall.mode === 'video' &&
+              peerCall.remoteStream &&
+              peerCall.hasRemoteVideo &&
+              peerCall.remoteCameraOn && (
+                <video
+                  ref={remoteCallVideoRef}
+                  autoPlay
+                  playsInline
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              )}
+
+            {/* Subtle scrim when remote video is active */}
+            {activeCall.mode === 'video' &&
+              peerCall.remoteStream &&
+              peerCall.hasRemoteVideo &&
+              peerCall.remoteCameraOn && (
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/65 pointer-events-none"
+                />
+              )}
+
+            {/* Avatar fallback ONLY when audio call, ringing, connecting, or remote camera off */}
+            {!(
+              activeCall.mode === 'video' &&
+              peerCall.remoteStream &&
+              peerCall.hasRemoteVideo &&
+              peerCall.remoteCameraOn
+            ) && (
+              <div className="relative z-10 flex flex-col items-center">
+                <div className="relative mb-4">
+                  <div
+                    className={`w-28 h-28 rounded-full p-1 vybe-gradient-bg ${
+                      activeCall.status === 'ringing_out' ||
+                      activeCall.status === 'ringing_in' ||
+                      activeCall.status === 'connecting'
+                        ? 'animate-pulse'
+                        : ''
+                    }`}
+                  >
+                    <UserAvatar
+                      uid={activeCall.thread.peerUid}
+                      handle={activeCall.thread.handle}
+                      name={activeCall.thread.name}
+                      src={activeCall.thread.avatarUrl}
+                      sizeClass="w-full h-full"
+                      iconClassName="w-12 h-12"
+                    />
+                  </div>
+                </div>
+                <h2 className="font-display font-extrabold text-xl text-white">
+                  {activeCall.thread.name}
+                </h2>
+                <p className="text-xs text-zinc-300 mt-1 max-w-xs">
+                  {activeCall.status === 'ringing_in'
+                    ? `Incoming ${activeCall.mode === 'video' ? 'video' : 'voice'} call from ${activeCall.thread.handle}`
+                    : activeCall.status === 'ringing_out'
+                    ? `Ringing ${activeCall.thread.handle} · Billing starts only if answered`
+                    : peerCall.callPhase === 'failed'
+                    ? 'Could not establish WebRTC connection.'
+                    : peerCall.callPhase === 'reconnecting'
+                    ? 'Reconnecting peer media...'
+                    : activeCall.status === 'connecting'
+                    ? 'Establishing secure WebRTC connection...'
+                    : activeCall.mode === 'video' && !peerCall.remoteCameraOn
+                    ? `${activeCall.thread.name} turned their camera off`
+                    : `${activeCall.thread.handle} · ${activeCall.rateVcPerMin} VC/min${
+                        activeCall.role === 'caller' ? ` · ${formatVc(availableBalanceVc)} VC left` : ''
+                      }`}
+                </p>
+              </div>
+            )}
+
+            {/* Remote name & status overlay when remote video fills frame */}
+            {activeCall.mode === 'video' &&
+              peerCall.remoteStream &&
+              peerCall.hasRemoteVideo &&
+              peerCall.remoteCameraOn && (
+                <div className="absolute bottom-4 left-4 z-10 text-left bg-black/55 backdrop-blur-md px-3 py-1.5 rounded-xl border border-white/10">
+                  <div className="font-display font-bold text-sm text-white">
+                    {activeCall.thread.name}
+                  </div>
+                  <div className="text-[11px] text-vybeCyan flex items-center gap-1.5">
+                    <span>{activeCall.thread.handle}</span>
+                    {peerCall.remoteMuted && (
+                      <span className="inline-flex items-center gap-1 text-amber-200">
+                        <MicOff className="w-3 h-3" /> Muted
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+            {peerCall.remoteMuted &&
+              !(activeCall.mode === 'video' && peerCall.hasRemoteVideo && peerCall.remoteCameraOn) && (
+                <div className="relative z-10 mt-3 px-3 py-1 rounded-full bg-black/60 border border-amber-400/35 text-[11px] text-amber-200 inline-flex items-center gap-1.5">
+                  <MicOff className="w-3.5 h-3.5" />
+                  <span>{activeCall.thread.name} is muted</span>
+                </div>
+              )}
+
+            {peerCall.mediaError && (
+              <div className="relative z-10 mt-3 px-3 py-1.5 rounded-xl bg-black/75 border border-amber-400/40 text-[11px] text-amber-200 max-w-xs">
+                {peerCall.mediaError}
+              </div>
+            )}
+
+            {peerCall.callPhase === 'failed' && (
+              <div className="relative z-10 mt-3 flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-xs text-rose-300">
+                  <WifiOff className="w-4 h-4" />
+                  Connection lost
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void peerCall.sendIceRestart()}
+                  className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold cursor-pointer"
+                >
+                  Reconnect
+                </button>
+              </div>
+            )}
+
+            {/* Local Self-View PIP during Video Call */}
+            {activeCall.mode === 'video' && peerCall.isCameraOn && (
+              <div className="absolute bottom-4 right-4 z-20 w-24 h-36 sm:w-28 sm:h-40 rounded-2xl overflow-hidden bg-black/80 border border-white/25 shadow-2xl flex items-center justify-center">
+                {peerCall.hasLocalVideo && peerCall.localStream ? (
+                  <video
+                    ref={localCallVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className={`w-full h-full object-cover ${
+                      peerCall.facingMode === 'user' ? 'scale-x-[-1]' : ''
+                    }`}
+                  />
+                ) : (
+                  <div className="text-[11px] font-bold text-zinc-400 px-2">
+                    Camera off
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {activeCall.status === 'ringing_in' ? (
+            <div className="flex items-center justify-center gap-6 pb-2">
+              <button
+                type="button"
+                onClick={declineIncomingCall}
+                aria-label="Decline call"
+                className="w-15 h-15 rounded-full bg-rose-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(244,63,94,0.4)] cursor-pointer transition"
+              >
+                <PhoneOff className="w-6 h-6" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void acceptIncomingCall()}
+                aria-label="Accept call"
+                className="w-15 h-15 rounded-full bg-emerald-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(16,185,129,0.45)] cursor-pointer transition"
+              >
+                {activeCall.mode === 'video' ? (
+                  <Video className="w-6 h-6" />
+                ) : (
+                  <Phone className="w-6 h-6" />
+                )}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center gap-3 sm:gap-4 pb-2">
+              <button
+                type="button"
+                onClick={toggleCallMute}
+                aria-label={peerCall.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  peerCall.isMuted
+                    ? 'bg-white text-obsidian'
+                    : 'bg-white/12 text-white hover:bg-white/20'
+                }`}
+              >
+                {peerCall.isMuted ? (
+                  <MicOff className="w-5 h-5" />
+                ) : (
+                  <Mic className="w-5 h-5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void toggleCallCamera()}
+                aria-label={
+                  activeCall.mode === 'video' && peerCall.isCameraOn
+                    ? 'Turn camera off'
+                    : 'Turn camera on'
+                }
+                className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  activeCall.mode === 'video' && peerCall.isCameraOn
+                    ? 'bg-white/12 text-white hover:bg-white/20'
+                    : 'bg-white text-obsidian'
+                }`}
+              >
+                {activeCall.mode === 'video' && peerCall.isCameraOn ? (
+                  <Video className="w-5 h-5" />
+                ) : (
+                  <VideoOff className="w-5 h-5" />
+                )}
+              </button>
+
+              {activeCall.mode === 'video' && peerCall.canSwitchCamera && (
+                <button
+                  type="button"
+                  onClick={() => void peerCall.switchCamera()}
+                  aria-label="Switch camera"
+                  className="w-13 h-13 rounded-full bg-white/12 text-white hover:bg-white/20 flex items-center justify-center transition cursor-pointer"
+                >
+                  <SwitchCamera className="w-5 h-5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setCallSpeakerOn((s) => !s)}
+                aria-label={callSpeakerOn ? 'Mute speaker' : 'Enable speaker'}
+                className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  callSpeakerOn
+                    ? 'bg-vybeCyan/20 text-vybeCyan border border-vybeCyan/40'
+                    : 'bg-white/12 text-zinc-300'
+                }`}
+              >
+                {callSpeakerOn ? (
+                  <Volume2 className="w-5 h-5" />
+                ) : (
+                  <VolumeX className="w-5 h-5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={endCall}
+                aria-label="End call"
+                className="w-15 h-13 rounded-full bg-rose-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(244,63,94,0.4)] cursor-pointer transition"
+              >
+                <PhoneOff className="w-5 h-5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
 
   /* 1. ACTIVE CHAT ROOM VIEW */
   if (activeThread) {
@@ -3002,404 +3407,7 @@ export function InboxView({
           </div>
         )}
 
-        {/* Pre-Call Rate & Explicit Consent Modal */}
-        {pendingCallConsent && (
-          <div
-            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Confirm Paid Call Rate"
-          >
-            <div className="max-w-sm w-full rounded-2xl bg-surface border border-white/15 p-5 space-y-4 shadow-2xl">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Coins className="w-5 h-5 text-vybeCyan shrink-0" />
-                  <h3 className="font-display font-extrabold text-base text-white">
-                    {pendingCallConsent.label}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPendingCallConsent(null)}
-                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="rounded-xl bg-obsidian border border-white/10 p-3.5 space-y-1.5 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Calling:</span>
-                  <strong className="text-white">{pendingCallConsent.thread.handle}</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Caller Rate:</span>
-                  <strong className="text-vybeCyan font-mono">
-                    {pendingCallConsent.rateVcPerMin} VC/min ($
-                    {vcToUsd(pendingCallConsent.rateVcPerMin, economyConfig).toFixed(3)}/min)
-                  </strong>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Creator Revenue Share:</span>
-                  <strong className="text-emerald-300">70% Creator / 30% Vybe</strong>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Your Coin Balance:</span>
-                  <strong className="text-white font-mono">
-                    {formatVc(availableBalanceVc)} VC
-                  </strong>
-                </div>
-              </div>
-
-              <p className="text-[11px] text-zinc-300 leading-relaxed">
-                Billing starts only after {pendingCallConsent.thread.name} answers. Unanswered,
-                rejected, or failed calls cost 0 VC, and the recipient pays nothing. Call
-                auto-stops cleanly if your balance hits 0 VC.
-              </p>
-
-              {wallet && availableBalanceVc <= 0 ? (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPendingCallConsent(null);
-                      if (onOpenWallet) onOpenWallet();
-                      else onNavigateSection?.('wallet');
-                    }}
-                    className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs cursor-pointer"
-                  >
-                    Deposit Coins in Wallet →
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPendingCallConsent(null)}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={callStarting}
-                    onClick={() =>
-                      void startCall(
-                        pendingCallConsent.callType,
-                        pendingCallConsent.thread
-                      )
-                    }
-                    className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-vybePurple text-white font-extrabold text-xs hover:brightness-110 disabled:opacity-60 cursor-pointer"
-                  >
-                    {callStarting
-                      ? 'Connecting...'
-                      : `Agree & Call (${pendingCallConsent.rateVcPerMin} VC/min)`}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPendingCallConsent(null)}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Active Audio / Video Call Overlay (Genuine 1-to-1 WebRTC) */}
-        {activeCall && (
-          <div
-            className="fixed inset-0 z-50 bg-obsidian/95 backdrop-blur-xl flex flex-col justify-between p-5 sm:p-6"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${activeCall.label} with ${activeCall.thread.name}`}
-          >
-            {/* Remote Audio Stream (unlocked with playsInline for mobile/Android browsers) */}
-            <audio ref={remoteCallAudioRef} autoPlay playsInline className="hidden" />
-
-            <div className="relative z-20 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-card/90 border border-white/10 text-[11px] font-bold text-vybeCyan">
-                {activeCall.mode === 'video' ? (
-                  <Video className="w-3.5 h-3.5" />
-                ) : (
-                  <Phone className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {activeCall.label} · {activeCall.rateVcPerMin} VC/min
-                </span>
-              </span>
-              <span className="text-xs font-mono tabular-nums text-zinc-200 px-2.5 py-1 rounded-full bg-black/50">
-                {activeCall.status === 'ringing_in'
-                  ? 'Incoming (0 VC)...'
-                  : activeCall.status === 'ringing_out'
-                  ? 'Ringing (0 VC)...'
-                  : activeCall.status === 'connecting' || peerCall.callPhase === 'connecting'
-                  ? 'Connecting...'
-                  : peerCall.callPhase === 'reconnecting'
-                  ? 'Reconnecting...'
-                  : peerCall.callPhase === 'failed'
-                  ? 'Failed'
-                  : `${Math.floor(activeCall.durationSec / 60)}:${String(
-                      activeCall.durationSec % 60
-                    ).padStart(2, '0')}${
-                      activeCall.role === 'caller' ? ` · -${formatVc(activeCall.vcCharged)} VC` : ''
-                    }${peerCall.iceCandidateType === 'relay' ? ' · TURN' : ''}`}
-              </span>
-            </div>
-
-            <div className="relative flex-1 my-5 rounded-3xl overflow-hidden bg-gradient-to-b from-card via-surface to-obsidian border border-white/10 flex flex-col items-center justify-center p-6 text-center">
-              {/* Genuine Remote Video Stream */}
-              {activeCall.mode === 'video' &&
-                peerCall.remoteStream &&
-                peerCall.hasRemoteVideo &&
-                peerCall.remoteCameraOn && (
-                  <video
-                    ref={remoteCallVideoRef}
-                    autoPlay
-                    playsInline
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                )}
-
-              {/* Subtle scrim when remote video is active */}
-              {activeCall.mode === 'video' &&
-                peerCall.remoteStream &&
-                peerCall.hasRemoteVideo &&
-                peerCall.remoteCameraOn && (
-                  <div
-                    aria-hidden="true"
-                    className="absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/65 pointer-events-none"
-                  />
-                )}
-
-              {/* Avatar fallback ONLY when audio call, ringing, connecting, or remote camera off */}
-              {!(
-                activeCall.mode === 'video' &&
-                peerCall.remoteStream &&
-                peerCall.hasRemoteVideo &&
-                peerCall.remoteCameraOn
-              ) && (
-                <div className="relative z-10 flex flex-col items-center">
-                  <div className="relative mb-4">
-                    <div
-                      className={`w-28 h-28 rounded-full p-1 vybe-gradient-bg ${
-                        activeCall.status === 'ringing_out' ||
-                        activeCall.status === 'ringing_in' ||
-                        activeCall.status === 'connecting'
-                          ? 'animate-pulse'
-                          : ''
-                      }`}
-                    >
-                      <UserAvatar
-                        uid={activeCall.thread.peerUid}
-                        handle={activeCall.thread.handle}
-                        name={activeCall.thread.name}
-                        src={activeCall.thread.avatarUrl}
-                        sizeClass="w-full h-full"
-                        iconClassName="w-12 h-12"
-                      />
-                    </div>
-                  </div>
-                  <h2 className="font-display font-extrabold text-xl text-white">
-                    {activeCall.thread.name}
-                  </h2>
-                  <p className="text-xs text-zinc-300 mt-1 max-w-xs">
-                    {activeCall.status === 'ringing_in'
-                      ? `Incoming ${activeCall.mode === 'video' ? 'video' : 'voice'} call from ${activeCall.thread.handle}`
-                      : activeCall.status === 'ringing_out'
-                      ? `Ringing ${activeCall.thread.handle} · Billing starts only if answered`
-                      : peerCall.callPhase === 'failed'
-                      ? 'Could not establish WebRTC connection.'
-                      : peerCall.callPhase === 'reconnecting'
-                      ? 'Reconnecting peer media...'
-                      : activeCall.status === 'connecting'
-                      ? 'Establishing secure WebRTC connection...'
-                      : activeCall.mode === 'video' && !peerCall.remoteCameraOn
-                      ? `${activeCall.thread.name} turned their camera off`
-                      : `${activeCall.thread.handle} · ${activeCall.rateVcPerMin} VC/min${
-                          activeCall.role === 'caller' ? ` · ${formatVc(availableBalanceVc)} VC left` : ''
-                        }`}
-                  </p>
-                </div>
-              )}
-
-              {/* Remote name & status overlay when remote video fills frame */}
-              {activeCall.mode === 'video' &&
-                peerCall.remoteStream &&
-                peerCall.hasRemoteVideo &&
-                peerCall.remoteCameraOn && (
-                  <div className="absolute bottom-4 left-4 z-10 text-left bg-black/55 backdrop-blur-md px-3 py-1.5 rounded-xl border border-white/10">
-                    <div className="font-display font-bold text-sm text-white">
-                      {activeCall.thread.name}
-                    </div>
-                    <div className="text-[11px] text-vybeCyan flex items-center gap-1.5">
-                      <span>{activeCall.thread.handle}</span>
-                      {peerCall.remoteMuted && (
-                        <span className="inline-flex items-center gap-1 text-amber-200">
-                          <MicOff className="w-3 h-3" /> Muted
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-              {peerCall.remoteMuted &&
-                !(activeCall.mode === 'video' && peerCall.hasRemoteVideo && peerCall.remoteCameraOn) && (
-                  <div className="relative z-10 mt-3 px-3 py-1 rounded-full bg-black/60 border border-amber-400/35 text-[11px] text-amber-200 inline-flex items-center gap-1.5">
-                    <MicOff className="w-3.5 h-3.5" />
-                    <span>{activeCall.thread.name} is muted</span>
-                  </div>
-                )}
-
-              {peerCall.mediaError && (
-                <div className="relative z-10 mt-3 px-3 py-1.5 rounded-xl bg-black/75 border border-amber-400/40 text-[11px] text-amber-200 max-w-xs">
-                  {peerCall.mediaError}
-                </div>
-              )}
-
-              {peerCall.callPhase === 'failed' && (
-                <div className="relative z-10 mt-3 flex items-center gap-2">
-                  <span className="inline-flex items-center gap-1 text-xs text-rose-300">
-                    <WifiOff className="w-4 h-4" />
-                    Connection lost
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void peerCall.sendIceRestart()}
-                    className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold cursor-pointer"
-                  >
-                    Reconnect
-                  </button>
-                </div>
-              )}
-
-              {/* Local Self-View PIP during Video Call */}
-              {activeCall.mode === 'video' && peerCall.isCameraOn && (
-                <div className="absolute bottom-4 right-4 z-20 w-24 h-36 sm:w-28 sm:h-40 rounded-2xl overflow-hidden bg-black/80 border border-white/25 shadow-2xl flex items-center justify-center">
-                  {peerCall.hasLocalVideo && peerCall.localStream ? (
-                    <video
-                      ref={localCallVideoRef}
-                      autoPlay
-                      muted
-                      playsInline
-                      className={`w-full h-full object-cover ${
-                        peerCall.facingMode === 'user' ? 'scale-x-[-1]' : ''
-                      }`}
-                    />
-                  ) : (
-                    <div className="text-[11px] font-bold text-zinc-400 px-2">
-                      Camera off
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {activeCall.status === 'ringing_in' ? (
-              <div className="flex items-center justify-center gap-6 pb-2">
-                <button
-                  type="button"
-                  onClick={declineIncomingCall}
-                  aria-label="Decline call"
-                  className="w-15 h-15 rounded-full bg-rose-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(244,63,94,0.4)] cursor-pointer transition"
-                >
-                  <PhoneOff className="w-6 h-6" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void acceptIncomingCall()}
-                  aria-label="Accept call"
-                  className="w-15 h-15 rounded-full bg-emerald-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(16,185,129,0.45)] cursor-pointer transition"
-                >
-                  {activeCall.mode === 'video' ? (
-                    <Video className="w-6 h-6" />
-                  ) : (
-                    <Phone className="w-6 h-6" />
-                  )}
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center justify-center gap-3 sm:gap-4 pb-2">
-                <button
-                  type="button"
-                  onClick={toggleCallMute}
-                  aria-label={peerCall.isMuted ? 'Unmute microphone' : 'Mute microphone'}
-                  className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
-                    peerCall.isMuted
-                      ? 'bg-white text-obsidian'
-                      : 'bg-white/12 text-white hover:bg-white/20'
-                  }`}
-                >
-                  {peerCall.isMuted ? (
-                    <MicOff className="w-5 h-5" />
-                  ) : (
-                    <Mic className="w-5 h-5" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void toggleCallCamera()}
-                  aria-label={
-                    activeCall.mode === 'video' && peerCall.isCameraOn
-                      ? 'Turn camera off'
-                      : 'Turn camera on'
-                  }
-                  className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
-                    activeCall.mode === 'video' && peerCall.isCameraOn
-                      ? 'bg-white/12 text-white hover:bg-white/20'
-                      : 'bg-white text-obsidian'
-                  }`}
-                >
-                  {activeCall.mode === 'video' && peerCall.isCameraOn ? (
-                    <Video className="w-5 h-5" />
-                  ) : (
-                    <VideoOff className="w-5 h-5" />
-                  )}
-                </button>
-
-                {activeCall.mode === 'video' && peerCall.canSwitchCamera && (
-                  <button
-                    type="button"
-                    onClick={() => void peerCall.switchCamera()}
-                    aria-label="Switch camera"
-                    className="w-13 h-13 rounded-full bg-white/12 text-white hover:bg-white/20 flex items-center justify-center transition cursor-pointer"
-                  >
-                    <SwitchCamera className="w-5 h-5" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setCallSpeakerOn((s) => !s)}
-                  aria-label={callSpeakerOn ? 'Mute speaker' : 'Enable speaker'}
-                  className={`w-13 h-13 rounded-full flex items-center justify-center transition cursor-pointer ${
-                    callSpeakerOn
-                      ? 'bg-vybeCyan/20 text-vybeCyan border border-vybeCyan/40'
-                      : 'bg-white/12 text-zinc-300'
-                  }`}
-                >
-                  {callSpeakerOn ? (
-                    <Volume2 className="w-5 h-5" />
-                  ) : (
-                    <VolumeX className="w-5 h-5" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={endCall}
-                  aria-label="End call"
-                  className="w-15 h-13 rounded-full bg-rose-500 hover:brightness-110 text-white flex items-center justify-center shadow-[0_0_25px_rgba(244,63,94,0.4)] cursor-pointer transition"
-                >
-                  <PhoneOff className="w-5 h-5" />
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+        {callOverlays}
       </section>
     );
   }
@@ -3700,6 +3708,7 @@ export function InboxView({
             </div>
           )}
         </div>
+        {callOverlays}
       </section>
     );
   }
@@ -4262,6 +4271,7 @@ export function InboxView({
           </div>
         </div>
       )}
+      {callOverlays}
     </section>
   );
 }

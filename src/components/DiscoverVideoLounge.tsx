@@ -48,6 +48,7 @@ import {
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
+import { getInitials } from '../utils/formatters';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 
 export const CALL_RATE_VC_PER_MIN = 2;
@@ -531,21 +532,22 @@ export function DiscoverVideoLounge({
         };
         const matchedRole: 'caller' | 'callee' =
           msg.payload.role === 'callee' ? 'callee' : 'caller';
+        const peerName = String(rawPeer.name || rawPeer.handle || 'Vybe Creator');
+        const peerHandle = String(rawPeer.handle || '@creator');
         const peerCandidate: MatchCandidate = {
           id: String(rawPeer.uid || msg.callId),
           uid: String(rawPeer.uid || ''),
-          name: String(rawPeer.name || rawPeer.handle || 'Vybe Creator'),
-          handle: String(rawPeer.handle || '@creator'),
+          name: peerName,
+          handle: peerHandle,
+          initials: getInitials(peerName || peerHandle),
           avatarUrl: rawPeer.avatarUrl ? String(rawPeer.avatarUrl) : undefined,
           city: String(rawPeer.city || 'Live'),
           country: String(rawPeer.country || 'Global'),
-          gender: 'All',
           language: 'English',
           interests: [],
           bio: 'Live Discover video match.',
           status: 'none',
-          isOnline: true,
-        } as MatchCandidate;
+        };
 
         // Release standalone preview camera before WebRTC opens audio+video
         stopCameraStream();
@@ -594,21 +596,21 @@ export function DiscoverVideoLounge({
     setCameraActive(false);
     leaveMatchQueue();
     const { callId, caller } = incomingDiscoverCall;
+    const callerName = caller.name || caller.handle;
     const callerCandidate: MatchCandidate = {
       id: caller.uid,
       uid: caller.uid,
-      name: caller.name || caller.handle,
+      name: callerName,
       handle: caller.handle,
+      initials: getInitials(callerName),
       avatarUrl: caller.avatarUrl,
       city: 'Live',
       country: 'Global',
-      gender: 'All',
       language: 'English',
       interests: [],
       bio: 'Incoming Discover video call.',
       status: 'none',
-      isOnline: true,
-    } as MatchCandidate;
+    };
     setLoungeTab('video');
     callSessionIdRef.current = callId;
     setActiveCallId(callId);

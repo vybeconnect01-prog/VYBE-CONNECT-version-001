@@ -3609,6 +3609,13 @@ export function startCallSession(params: {
       (params.recipientUid && params.recipientUid.trim()) ||
       recipientWalletByHandle?.uid ||
       `creator_${normRecipient.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase()}`;
+    if (recipientUid === params.callerUid) {
+      return { ok: false, statusCode: 400, error: 'Cannot initiate a paid call to your own account.' };
+    }
+    const recipientAcct = getUserAccountByUid(recipientUid);
+    if (recipientAcct?.accountStatus === 'suspended') {
+      return { ok: false, statusCode: 403, error: 'Recipient account cannot receive calls.' };
+    }
     ensureServerWallet(recipientUid, normRecipient);
 
     const rateVcPerMin = getRateForCallMode(params.callType, cfg);

@@ -25,6 +25,10 @@ interface CachedIceConfig extends RtcIceConfigResult {
 let cachedIceConfig: CachedIceConfig | null = null;
 let inFlightIceFetch: Promise<RtcIceConfigResult> | null = null;
 
+function isPeerConnectionClosed(pc: RTCPeerConnection): boolean {
+  return pc.signalingState === 'closed';
+}
+
 /**
  * Fetches ICE (STUN/TURN) server configuration from the authenticated backend.
  * TURN credentials are never hardcoded in frontend source code.
@@ -480,6 +484,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
   const ownsLocalStreamRef = useRef<boolean>(false);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingSignalsRef = useRef<Array<{ type?: string; callId?: string; payload?: Record<string, unknown> }>>([]);
   const makingOfferRef = useRef<boolean>(false);
   const ignoreOfferRef = useRef<boolean>(false);
   const isSettingRemoteAnswerPendingRef = useRef<boolean>(false);
@@ -564,6 +569,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
       }
     }
     pendingIceRef.current = [];
+    pendingSignalsRef.current = [];
     makingOfferRef.current = false;
     ignoreOfferRef.current = false;
     isSettingRemoteAnswerPendingRef.current = false;
@@ -793,13 +799,13 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
   const createAndSendOffer = useCallback(
     async (pc: RTCPeerConnection, options?: { iceRestart?: boolean }) => {
       const cid = callIdRef.current;
-      if (!cid || pc.signalingState === 'closed') return;
+      if (!cid || isPeerConnectionClosed(pc)) return;
       try {
         makingOfferRef.current = true;
         const offer = await pc.createOffer(
           options?.iceRestart ? { iceRestart: true } : undefined
         );
-        if (pc.signalingState === 'closed') return;
+        if (isPeerConnectionClosed(pc)) return;
         await pc.setLocalDescription(offer);
         if (pc.localDescription) {
           sendWsSafe(wsRef.current, {
@@ -820,7 +826,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
   const sendIceRestart = useCallback(async () => {
     const pc = pcRef.current;
     const cid = callIdRef.current;
-    if (!pc || !cid || pc.signalingState === 'closed') return;
+    if (!pc || !cid || isPeerConnectionClosed(pc)) return;
     if (iceRestartAttemptsRef.current >= 4) {
       setCallPhase('failed');
       return;
@@ -1006,20 +1012,25 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
     let cancelled = false;
     setCallPhase('connecting');
 
-    const handleSignalMessage = async (ev: MessageEvent) => {
-      let msg: {
-        type?: string;
-        callId?: string;
-        payload?: Record<string, unknown>;
-      };
-      try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        return;
-      }
+    const processSignalMessage = async (msg: {
+      type?: string;
+      callId?: string;
+      payload?: Record<string, unknown>;
+    }) => {
       if (msg.callId !== callId) return;
       const pc = pcRef.current;
-      if (!pc || pc.signalingState === 'closed') return;
+      if (!pc) {
+        if (
+          msg.type === 'call:offer' ||
+          msg.type === 'call:answer' ||
+          msg.type === 'call:ice-candidate' ||
+          msg.type === 'call:renegotiate'
+        ) {
+          pendingSignalsRef.current.push(msg);
+        }
+        return;
+      }
+      if (isPeerConnectionClosed(pc)) return;
 
       if ((msg.type === 'call:offer' || msg.type === 'call:answer') && msg.payload?.sdp) {
         const description = msg.payload.sdp as RTCSessionDescriptionInit;
@@ -1043,10 +1054,10 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
             if (!localStreamRef.current) {
               await acquireLocalMedia(modeRef.current);
             }
-            if (localStreamRef.current && pc.signalingState !== 'closed') {
+            if (localStreamRef.current && !isPeerConnectionClosed(pc)) {
               attachLocalTracksToPc(pc, localStreamRef.current);
             }
-            if (pc.signalingState !== 'closed') {
+            if (!isPeerConnectionClosed(pc)) {
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
               if (pc.localDescription) {
@@ -1077,6 +1088,20 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
       } else if (msg.type === 'call:renegotiate' && roleRef.current === 'caller') {
         await createAndSendOffer(pc, { iceRestart: true });
       }
+    };
+
+    const handleSignalMessage = (ev: MessageEvent) => {
+      let msg: {
+        type?: string;
+        callId?: string;
+        payload?: Record<string, unknown>;
+      };
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      void processSignalMessage(msg);
     };
 
     ws.addEventListener('message', handleSignalMessage);
@@ -1190,6 +1215,12 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
 
       emitCallState(isMutedRef.current, isCameraOnRef.current);
 
+      const earlySignals = pendingSignalsRef.current.splice(0, pendingSignalsRef.current.length);
+      for (const queuedMsg of earlySignals) {
+        if (cancelled || pcRef.current !== pc) return;
+        await processSignalMessage(queuedMsg);
+      }
+
       if (roleRef.current === 'caller' && !initialOfferSentRef.current) {
         initialOfferSentRef.current = true;
         await createAndSendOffer(pc);
@@ -1203,7 +1234,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
       const pc = pcRef.current;
       if (
         pc &&
-        pc.signalingState !== 'closed' &&
+        !isPeerConnectionClosed(pc) &&
         (pc.connectionState === 'disconnected' ||
           pc.connectionState === 'failed' ||
           pc.iceConnectionState === 'disconnected' ||
@@ -1218,7 +1249,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
       const pc = pcRef.current;
       if (
         pc &&
-        pc.signalingState !== 'closed' &&
+        !isPeerConnectionClosed(pc) &&
         (pc.connectionState === 'disconnected' ||
           pc.connectionState === 'failed' ||
           pc.iceConnectionState === 'disconnected' ||

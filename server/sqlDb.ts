@@ -19,9 +19,23 @@ export function resolveAppEnvironment(): VybeAppEnvironment {
   return 'development';
 }
 
+let warnedMalformedDbPath = false;
+
 export function getSqlDbPath(): string {
   const override = process.env.VYBE_DB_PATH?.trim();
-  if (override) return path.resolve(override);
+  if (override) {
+    const looksMalformedAssignment =
+      /\s/.test(override) && (override.includes('=') || override.includes('://'));
+    if (!looksMalformedAssignment) {
+      return path.resolve(override);
+    }
+    if (!warnedMalformedDbPath) {
+      warnedMalformedDbPath = true;
+      console.warn(
+        '[Vybe DB] Ignoring malformed VYBE_DB_PATH value; falling back to default environment database path.'
+      );
+    }
+  }
   const env = resolveAppEnvironment();
   if (env === 'staging') return path.resolve(DATA_DIR, 'vybe.staging.sqlite');
   return DEFAULT_DB_FILE;
