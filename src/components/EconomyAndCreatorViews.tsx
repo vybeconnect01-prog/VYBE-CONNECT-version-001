@@ -3303,7 +3303,7 @@ export function CreatorCentreView({
                             <span className="text-amber-300 font-mono">{tier.vc.toLocaleString()} VC</span>
                           </div>
                           <div className="text-[11px] text-emerald-400 font-mono mt-1">
-                            Target up to {tier.estViews.toLocaleString()} views · ${tier.usd}.00 USD budget
+                            Est. reach target: up to {tier.estViews.toLocaleString()} impressions · ${tier.usd}.00 USD budget
                           </div>
                         </button>
                       );
@@ -3353,7 +3353,7 @@ export function CreatorCentreView({
                           <div className="text-right font-mono text-[11px] shrink-0">
                             <div className="text-amber-300 font-bold">{promo.coinsVc.toLocaleString()} VC</div>
                             <div className="text-zinc-400">
-                              {promo.impressionsAdded.toLocaleString()} / {promo.estViews.toLocaleString()} real views
+                              {promo.impressionsAdded.toLocaleString()} / {promo.estViews.toLocaleString()} promoted impressions (est. reach)
                             </div>
                           </div>
                         </div>

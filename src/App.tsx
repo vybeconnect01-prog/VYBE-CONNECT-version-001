@@ -10213,12 +10213,20 @@ export default function App() {
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
-            ? { ...p, isPromoted: true, promotedViewsBoost: (p.promotedViewsBoost ?? 0) + boostViews }
+            ? {
+                ...p,
+                isPromoted: true,
+                // Estimated reach target only — never added to genuine p.views counts.
+                promotedViewsBoost: (p.promotedViewsBoost ?? 0) + boostViews,
+              }
             : p
         )
       );
       if (json.overview) setMonetizationOverview(json.overview);
-      showToast(`Video Boost active! +${boostViews.toLocaleString()} estimated For You views.`, '🚀');
+      showToast(
+        `Promotion active! Est. reach target: up to ${boostViews.toLocaleString()} For You impressions (not counted as genuine views).`,
+        '🚀'
+      );
       return true;
     } catch {
       showToast('Unable to promote video right now.', '⚠️');

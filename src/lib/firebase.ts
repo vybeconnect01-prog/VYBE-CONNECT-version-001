@@ -90,35 +90,15 @@ export async function ensureAuthPersistence(): Promise<void> {
   await persistenceInitPromise;
 }
 
+// Scopes used solely by the opt-in Google Workspace integration (never requested by standard sign-in).
 export const GOOGLE_WORKSPACE_SCOPES: string[] = [
-  'https://www.googleapis.com/auth/calendar',
-  'https://www.googleapis.com/auth/calendar.acls',
-  'https://www.googleapis.com/auth/calendar.acls.readonly',
-  'https://www.googleapis.com/auth/calendar.app.created',
-  'https://www.googleapis.com/auth/calendar.calendarlist',
-  'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
-  'https://www.googleapis.com/auth/calendar.calendars',
-  'https://www.googleapis.com/auth/calendar.calendars.readonly',
-  'https://www.googleapis.com/auth/calendar.events',
-  'https://www.googleapis.com/auth/calendar.events.freebusy',
-  'https://www.googleapis.com/auth/calendar.events.owned',
-  'https://www.googleapis.com/auth/calendar.events.owned.readonly',
-  'https://www.googleapis.com/auth/calendar.events.public.readonly',
-  'https://www.googleapis.com/auth/calendar.events.readonly',
-  'https://www.googleapis.com/auth/calendar.freebusy',
   'https://www.googleapis.com/auth/calendar.readonly',
-  'https://www.googleapis.com/auth/calendar.settings.readonly',
+  'https://www.googleapis.com/auth/calendar.events',
   'https://www.googleapis.com/auth/meetings.space.created',
   'https://www.googleapis.com/auth/meetings.space.readonly',
   'https://www.googleapis.com/auth/meetings.space.settings',
   'https://www.googleapis.com/auth/contacts',
-  'https://www.googleapis.com/auth/contacts.other.readonly',
-  'https://www.googleapis.com/auth/contacts.readonly',
-  'https://www.googleapis.com/auth/directory.readonly',
   'https://www.googleapis.com/auth/user.addresses.read',
-  'https://www.googleapis.com/auth/user.birthday.read',
-  'https://www.googleapis.com/auth/user.emails.read',
-  'https://www.googleapis.com/auth/user.gender.read',
   'https://www.googleapis.com/auth/user.organization.read',
   'https://www.googleapis.com/auth/user.phonenumbers.read',
 ];

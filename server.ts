@@ -604,6 +604,24 @@ export async function startServer(options?: StartServerOptions) {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    res.setHeader(
+      'Content-Security-Policy-Report-Only',
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com https://js.paystack.co https://www.paypal.com https://www.sandbox.paypal.com",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob: https://*.firebasestorage.app https://firebasestorage.googleapis.com https://*.googleusercontent.com https://lh3.googleusercontent.com https://www.paypalobjects.com https://*.gstatic.com",
+        "media-src 'self' blob: data: https://*.firebasestorage.app https://firebasestorage.googleapis.com",
+        "connect-src 'self' wss: ws: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://*.firebasestorage.app https://firebasestorage.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://api.paystack.co https://api-m.paypal.com https://api-m.sandbox.paypal.com https://www.paypal.com https://www.sandbox.paypal.com https://gen-lang-client-0003053036.firebaseapp.com",
+        "frame-src 'self' https://gen-lang-client-0003053036.firebaseapp.com https://accounts.google.com https://checkout.paystack.com https://www.paypal.com https://www.sandbox.paypal.com",
+        "worker-src 'self' blob:",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self' https://checkout.paystack.com https://www.paypal.com https://www.sandbox.paypal.com",
+        "frame-ancestors 'self'",
+      ].join('; ')
+    );
     next();
   });
   const server = http.createServer(app);
