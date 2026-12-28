@@ -382,7 +382,7 @@ export function WhatsAppStatusRow({
               </div>
               <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
                 <span className="truncate">{creator.name}</span>
-                {isOfficialVybeAccount({ handle: creator.handle }) && (
+                {isOfficialVybeAccount({ uid: creator.id, handle: creator.handle }) && (
                   <VerifiedBadge size="xs" isOfficial />
                 )}
               </span>
@@ -426,10 +426,11 @@ export function WhatsAppStatusRow({
             <div className="flex items-center justify-between text-white">
               <span className="inline-flex items-center gap-1 font-semibold text-sm min-w-0">
                 <span className="truncate">{currentViewerGroup.name}</span>
-                {'handle' in currentViewerGroup &&
-                  isOfficialVybeAccount({ handle: currentViewerGroup.handle }) && (
-                    <VerifiedBadge size="xs" isOfficial />
-                  )}
+                {'id' in currentViewerGroup &&
+                  isOfficialVybeAccount({
+                    uid: currentViewerGroup.id,
+                    handle: 'handle' in currentViewerGroup ? currentViewerGroup.handle : undefined,
+                  }) && <VerifiedBadge size="xs" isOfficial />}
               </span>
               <button
                 type="button"

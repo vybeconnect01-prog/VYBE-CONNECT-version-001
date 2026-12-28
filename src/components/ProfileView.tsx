@@ -28,12 +28,11 @@ import {
   X,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
-import { UserAvatar } from './UserAvatar';
+import { ProfileWaveHeader } from './ProfileWaveHeader';
 import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
-import { PREMIUM_PROFILE_THEMES } from '../data/premiumConfig';
 import {
   ProfileTab,
   UserProfile,
@@ -99,6 +98,7 @@ interface ProfileViewProps {
   onDeletePost: (postId: string) => void;
   onUploadAvatar?: (file: File) => void;
   onUploadCover?: (file: File) => void;
+  onRemoveCover?: () => void;
   onOpenCreatorProfileByHandle?: (
     handle: string,
     meta?: { uid?: string; name?: string; avatarUrl?: string }
@@ -133,6 +133,7 @@ export function ProfileView({
   onDeletePost,
   onUploadAvatar,
   onUploadCover,
+  onRemoveCover,
   onOpenCreatorProfileByHandle,
 }: ProfileViewProps) {
   const [deleteTargetPost, setDeleteTargetPost] = useState<VybePost | null>(null);
@@ -140,8 +141,6 @@ export function ProfileView({
   const [serverProfileVisitors, setServerProfileVisitors] = useState<ProfileViewerEntry[]>([]);
   const [statsModal, setStatsModal] = useState<'following' | 'followers' | 'likes' | null>(null);
   const [postSort, setPostSort] = useState<'latest' | 'popular'>('latest');
-  const avatarInputRef = useRef<HTMLInputElement | null>(null);
-  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
 
@@ -196,24 +195,9 @@ export function ProfileView({
   const initials = getInitials(user.name);
   const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
   const showPremiumBadge = isPremiumActive && premiumState?.preferences?.showBadge !== false;
-  const activeProfileTheme =
-    (isPremiumActive
-      ? PREMIUM_PROFILE_THEMES.find((t) => t.id === premiumState?.preferences?.profileTheme)
-      : null) ?? PREMIUM_PROFILE_THEMES[0];
-  const profileEffect = isPremiumActive
-    ? premiumState?.preferences?.profileEffect || 'none'
-    : 'none';
   const customTagline = isPremiumActive
     ? premiumState?.preferences?.customTagline?.trim() || ''
     : '';
-  const avatarRingClass =
-    profileEffect === 'amethyst_shimmer'
-      ? 'bg-gradient-to-br from-[#A020F0] via-white to-[#7C3AED] shadow-[0_0_28px_rgba(160,32,240,0.55)]'
-      : profileEffect === 'obsidian_aura'
-      ? 'bg-gradient-to-br from-white via-zinc-500 to-black shadow-[0_0_24px_rgba(255,255,255,0.22)]'
-      : profileEffect === 'pulse_ring'
-      ? 'bg-gradient-to-br from-[#A020F0] to-[#C084FC] ring-2 ring-[#A020F0]/50 shadow-[0_0_26px_rgba(160,32,240,0.45)]'
-      : 'vybe-gradient-bg shadow-[0_0_24px_rgba(160,32,240,0.3)]';
 
   const followingMap = new Map<string, string>();
   followedHandles.forEach((h) => {
@@ -298,9 +282,9 @@ export function ProfileView({
   ];
 
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pb-24 lg:pb-8">
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[#0B0B0D] pb-24 lg:pb-8">
       {/* Top Profile Utility Bar */}
-      <header className="sticky top-0 z-20 bg-[#10101B]/95 backdrop-blur-md border-b border-white/8 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
+      <header className="sticky top-0 z-30 bg-[#0B0B0D]/95 backdrop-blur-md border-b border-white/8 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-display font-extrabold text-base text-white truncate">
             {user.name}
@@ -404,91 +388,22 @@ export function ProfileView({
       </header>
 
       <div className="max-w-4xl mx-auto">
-        {/* Cover Photo Banner */}
-        <div
-          className={`relative h-36 sm:h-48 w-full overflow-hidden border-b border-white/10 ${
-            user.coverUrl ? 'bg-[#10101B]' : activeProfileTheme.bannerClass
-          }`}
-        >
-          {user.coverUrl ? (
-            <img
-              src={user.coverUrl}
-              alt={`${user.name} cover`}
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="w-full h-full bg-[radial-gradient(circle_at_18%_22%,rgba(160,32,240,0.45),transparent_52%),radial-gradient(circle_at_84%_72%,rgba(0,240,255,0.28),transparent_52%),linear-gradient(145deg,#18122B_0%,#10101B_100%)]" />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#10101B] via-[#10101B]/25 to-black/20" />
+        <ProfileWaveHeader
+          uid={user.uid}
+          handle={user.handle}
+          name={user.name}
+          avatarUrl={user.avatarUrl}
+          coverUrl={user.coverUrl}
+          isVerified={isOfficialVybeAccount({ uid: user.uid, handle: user.handle })}
+          editable
+          onUploadAvatar={onUploadAvatar}
+          onUploadCover={onUploadCover}
+          onRemoveCover={onRemoveCover}
+        />
 
-          {onUploadCover ? (
-            <label
-              htmlFor="vybe-profile-cover-input"
-              aria-label="Upload cover photo from phone gallery"
-              className="absolute top-3 right-3 sm:right-5 px-3 py-1.5 rounded-xl bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/15 text-[11px] font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
-            >
-              <Camera className="w-3.5 h-3.5 text-vybeCyan" />
-              <span>{user.coverUrl ? 'Edit cover' : 'Add cover'}</span>
-              <input
-                id="vybe-profile-cover-input"
-                ref={coverInputRef}
-                type="file"
-                accept="image/*"
-                aria-label="Choose cover photo from phone gallery"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    onUploadCover(file);
-                  }
-                  e.target.value = '';
-                }}
-                className="sr-only"
-              />
-            </label>
-          ) : null}
-        </div>
-
-        {/* Overlapping Profile Identity Section */}
-        <div className="px-4 lg:px-8">
-          <div className="relative -mt-12 sm:-mt-14 flex items-end justify-between gap-3">
-            <label
-              htmlFor="vybe-profile-avatar-input"
-              aria-label="Upload profile photo from phone gallery"
-              title="Tap to open phone gallery and upload profile photo"
-              className={`group relative block w-24 h-24 sm:w-28 sm:h-28 rounded-full p-1 ring-4 ring-[#10101B] hover:brightness-110 active:scale-95 transition cursor-pointer shrink-0 ${avatarRingClass}`}
-            >
-              <UserAvatar
-                uid={user.uid}
-                handle={user.handle}
-                name={user.name}
-                src={user.avatarUrl}
-                alt={`${user.name} profile`}
-                sizeClass="w-full h-full"
-                imgClassName="text-2xl sm:text-3xl font-display font-extrabold"
-              />
-              <span className="pointer-events-none absolute bottom-0.5 right-0.5 z-10 w-7 h-7 rounded-full bg-vybePurple border-2 border-[#10101B] flex items-center justify-center text-white shadow-md group-hover:scale-105 transition">
-                <Camera className="w-3.5 h-3.5" />
-              </span>
-              <input
-                id="vybe-profile-avatar-input"
-                ref={avatarInputRef}
-                type="file"
-                accept="image/*"
-                aria-label="Choose profile photo from phone gallery"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    onUploadAvatar?.(file);
-                  }
-                  e.target.value = '';
-                }}
-                className="sr-only"
-              />
-            </label>
-
-            {/* Primary Owner Buttons (Desktop & Tablet aligned right; Mobile compact & clean) */}
-            <div className="flex flex-wrap items-center justify-end gap-2 pb-1">
+        {/* Existing Profile Identity Section Below Header */}
+        <div className="px-4 lg:px-8 pt-3">
+          <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={onOpenEditProfile}
@@ -526,7 +441,6 @@ export function ProfileView({
                 </button>
               )}
             </div>
-          </div>
 
           {/* Display Name, Username, Badge, Bio, Location & Links */}
           <div className="mt-3 space-y-2">

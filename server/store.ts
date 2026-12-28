@@ -23,11 +23,19 @@ import {
 } from '../src/data/giftCatalogue';
 import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/premiumConfig';
 import {
+  STORAGE_TARGET_FUTURE_PB,
+  STORAGE_TARGET_INITIAL_TB,
+  type StorageCapacityPlan,
+  buildStorageCapacityPlan,
+} from '../src/lib/storageCapacity';
+import {
   OFFICIAL_VYBE_EMAIL,
   OFFICIAL_VYBE_HANDLE,
   OFFICIAL_VYBE_NAME,
   OFFICIAL_VYBE_UID,
   RESERVED_OFFICIAL_HANDLES,
+  type ImpersonationRiskLevel,
+  detectImpersonationRisk,
   isOfficialVybeAccount,
 } from '../src/utils/verification';
 import {
@@ -3042,7 +3050,9 @@ export function upsertServerUserAccount(input: {
         ? input.avatarUrl.trim().slice(0, 350_000)
         : undefined;
     const cleanCoverUrl =
-      typeof input.coverUrl === 'string' && input.coverUrl.trim().length > 0
+      input.coverUrl === null
+        ? ''
+        : typeof input.coverUrl === 'string'
         ? input.coverUrl.trim().slice(0, 350_000)
         : undefined;
     const cleanBio =
@@ -3117,7 +3127,7 @@ export function upsertServerUserAccount(input: {
         avatarUrl:
           cleanAvatarUrl !== undefined ? (cleanAvatarUrl || undefined) : existing.avatarUrl,
         coverUrl:
-          cleanCoverUrl !== undefined ? cleanCoverUrl : existing.coverUrl,
+          cleanCoverUrl !== undefined ? (cleanCoverUrl || undefined) : existing.coverUrl,
         bio: cleanBio !== undefined ? cleanBio : existing.bio,
         location: cleanLocation !== undefined ? cleanLocation : existing.location,
         websiteUrl: cleanWebsiteUrl !== undefined ? cleanWebsiteUrl : existing.websiteUrl,
@@ -8649,6 +8659,7 @@ export interface AdminStorageSummary {
   orphanBytes: number;
   estimatedMonthlyStorageCostUsd: number;
   estimatedMonthlyBandwidthCostUsd: number;
+  capacityPlan?: StorageCapacityPlan;
   recentEvents: Array<{
     id: string;
     eventType: string;
@@ -8798,6 +8809,17 @@ export function getAdminStorageSummary(): AdminStorageSummary {
   const alertThresholdPercent = 80;
   const usagePercent = Math.min(100, Math.round((totalBytesUsed / storageBudgetBytes) * 10000) / 100);
 
+  const sevenDayUploadedBytes = days.reduce((sum, d) => sum + d.bytes, 0);
+  const observedDailyUploadBytes = Math.round(sevenDayUploadedBytes / days.length);
+  const initialTargetTb = Number(process.env.STORAGE_TARGET_INITIAL_TB) || STORAGE_TARGET_INITIAL_TB;
+  const futureTargetPb = Number(process.env.STORAGE_TARGET_FUTURE_PB) || STORAGE_TARGET_FUTURE_PB;
+  const capacityPlan = buildStorageCapacityPlan({
+    currentBytes: totalBytesUsed,
+    observedDailyUploadBytes,
+    initialTargetTb,
+    futureTargetPb,
+  });
+
   return {
     totalBytesUsed,
     totalFilesCount: assetRows.length + soundCount,
@@ -8823,6 +8845,7 @@ export function getAdminStorageSummary(): AdminStorageSummary {
     orphanBytes,
     estimatedMonthlyStorageCostUsd: Math.round(gbStored * 0.026 * 10000) / 10000,
     estimatedMonthlyBandwidthCostUsd: Math.round(gbServed * 0.12 * 10000) / 10000,
+    capacityPlan,
     recentEvents: eventRows.slice(0, 15).map((ev) => ({
       id: asStr(ev.id),
       eventType: asStr(ev.event_type),
@@ -16439,6 +16462,331 @@ export function getAdminDiagnosticsOverview(runtimeMetrics: {
     },
   };
 }
+
+export interface ImpersonationFlaggedAccount {
+  uid: string;
+  handle: string;
+  displayName: string;
+  accountStatus: string;
+  verified: boolean;
+  riskLevel: ImpersonationRiskLevel;
+  reasons: string[];
+  reviewStatus: string;
+  reportCount: number;
+  updatedAt: string;
+}
+
+export interface AdminImpersonationOverview {
+  officialAccount: {
+    uid: string;
+    handle: string;
+    displayName: string;
+    verified: boolean;
+  };
+  flaggedAccounts: ImpersonationFlaggedAccount[];
+  impersonationReports: ServerModerationReport[];
+  policy: {
+    autoDeleteDisabled: boolean;
+    preservesLegitimateData: boolean;
+    singleOfficialVerifiedAccount: string;
+  };
+}
+
+const IMPERSONATION_REASON_RE = /impersonat|fake\s+account|official\s+vybe|admin\s+impersonation/i;
+
+export function submitImpersonationReport(params: {
+  reporterUid: string;
+  reporterHandle: string;
+  targetUid?: string;
+  targetHandle: string;
+  reason: string;
+  notes?: string;
+}): {
+  report: ServerModerationReport;
+  assessment: ReturnType<typeof detectImpersonationRisk>;
+} {
+  const db = getSqlDb();
+  const cleanTargetUid = String(params.targetUid || '').trim();
+  const rawHandle = String(params.targetHandle || '').trim();
+  const cleanTargetHandle = rawHandle
+    ? rawHandle.startsWith('@')
+      ? rawHandle
+      : `@${rawHandle}`
+    : '';
+  const targetRow = cleanTargetUid
+    ? (db
+        .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+        .get(cleanTargetUid) as SqlRow | undefined)
+    : cleanTargetHandle
+    ? (db
+        .prepare('SELECT * FROM user_accounts WHERE LOWER(handle) = LOWER(?) LIMIT 1')
+        .get(cleanTargetHandle) as SqlRow | undefined)
+    : undefined;
+
+  const targetAcct = targetRow ? rowToUserAccount(targetRow) : null;
+  const assessment = detectImpersonationRisk({
+    uid: targetAcct?.uid || cleanTargetUid || undefined,
+    handle: targetAcct?.handle || cleanTargetHandle || undefined,
+    displayName: targetAcct?.displayName,
+    email: targetAcct?.email,
+    emailVerified: targetAcct ? isUidOfficialVybeAccount(targetAcct.uid) : false,
+    bio: targetAcct?.bio,
+    officialUid: getOfficialVybeAccountUid(),
+  });
+
+  const cleanReasonBase = String(params.reason || 'Impersonation of Vybe Connect, admin, or support')
+    .trim()
+    .slice(0, 180);
+  const cleanNotes = typeof params.notes === 'string' ? params.notes.trim().slice(0, 240) : '';
+  const reasonWithTag = IMPERSONATION_REASON_RE.test(cleanReasonBase)
+    ? cleanNotes
+      ? `${cleanReasonBase} — ${cleanNotes}`
+      : cleanReasonBase
+    : cleanNotes
+    ? `Impersonation report: ${cleanReasonBase} — ${cleanNotes}`
+    : `Impersonation report: ${cleanReasonBase}`;
+
+  const report = addModerationReport({
+    id: `imp_${crypto.randomBytes(8).toString('hex')}`,
+    reporterUid: String(params.reporterUid || '').trim(),
+    reporterHandle: String(params.reporterHandle || '@member').trim().slice(0, 60),
+    targetType: 'user',
+    targetId: targetAcct?.uid || cleanTargetUid || cleanTargetHandle || 'unknown',
+    reason: reasonWithTag.slice(0, 420),
+    status: 'open',
+    source: 'user',
+    createdAt: new Date().toISOString(),
+  });
+
+  return { report, assessment };
+}
+
+export function getAdminImpersonationOverview(): AdminImpersonationOverview {
+  const db = getSqlDb();
+  const officialUid = getOfficialVybeAccountUid();
+  const allReports = listModerationReports();
+  const impersonationReports = allReports.filter((r) => IMPERSONATION_REASON_RE.test(r.reason));
+
+  const reportCountsByTarget = new Map<string, number>();
+  for (const rep of impersonationReports) {
+    const key = rep.targetId.trim().toLowerCase();
+    if (!key) continue;
+    reportCountsByTarget.set(key, (reportCountsByTarget.get(key) || 0) + 1);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT u.*, s.review_status AS sec_review_status
+       FROM user_accounts u
+       LEFT JOIN account_security_state s ON s.uid = u.uid
+       WHERE u.account_status != 'archived'
+       ORDER BY u.updated_at DESC
+       LIMIT 500`
+    )
+    .all() as SqlRow[];
+
+  const flaggedAccounts: ImpersonationFlaggedAccount[] = [];
+  const riskOrder: Record<ImpersonationRiskLevel, number> = {
+    high: 3,
+    medium: 2,
+    low: 1,
+    none: 0,
+  };
+
+  for (const row of rows) {
+    const acct = rowToUserAccount(row);
+    const isOfficial = isUidOfficialVybeAccount(acct.uid);
+    if (isOfficial) continue;
+
+    const assessment = detectImpersonationRisk({
+      uid: acct.uid,
+      handle: acct.handle,
+      displayName: acct.displayName,
+      email: acct.email,
+      bio: acct.bio,
+      officialUid,
+    });
+    const reportCount =
+      (reportCountsByTarget.get(acct.uid.toLowerCase()) || 0) +
+      (reportCountsByTarget.get(acct.handle.toLowerCase()) || 0);
+    const secReviewStatus = asStr(row.sec_review_status, 'clear');
+
+    if (
+      assessment.suspicious ||
+      reportCount > 0 ||
+      secReviewStatus === 'impersonation_flagged' ||
+      acct.verified
+    ) {
+      const reasons = [...assessment.reasons];
+      if (reportCount > 0) {
+        reasons.push(`${reportCount} impersonation report${reportCount === 1 ? '' : 's'} submitted`);
+      }
+      if (acct.verified) {
+        reasons.push('Non-official account unexpectedly flagged verified — requires review');
+      }
+      const riskLevel: ImpersonationRiskLevel = acct.verified
+        ? 'high'
+        : assessment.riskLevel !== 'none'
+        ? assessment.riskLevel
+        : reportCount > 0
+        ? 'medium'
+        : 'low';
+
+      flaggedAccounts.push({
+        uid: acct.uid,
+        handle: acct.handle,
+        displayName: acct.displayName,
+        accountStatus: acct.accountStatus,
+        verified: false,
+        riskLevel,
+        reasons,
+        reviewStatus: secReviewStatus,
+        reportCount,
+        updatedAt: acct.updatedAt,
+      });
+    }
+  }
+
+  flaggedAccounts.sort((a, b) => {
+    const riskDiff = riskOrder[b.riskLevel] - riskOrder[a.riskLevel];
+    if (riskDiff !== 0) return riskDiff;
+    return b.reportCount - a.reportCount;
+  });
+
+  const officialRow = db
+    .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(officialUid) as SqlRow | undefined;
+  const officialAcct = officialRow ? rowToUserAccount(officialRow) : null;
+
+  return {
+    officialAccount: {
+      uid: officialAcct?.uid || officialUid,
+      handle: OFFICIAL_VYBE_HANDLE,
+      displayName: OFFICIAL_VYBE_NAME,
+      verified: true,
+    },
+    flaggedAccounts,
+    impersonationReports,
+    policy: {
+      autoDeleteDisabled: true,
+      preservesLegitimateData: true,
+      singleOfficialVerifiedAccount: OFFICIAL_VYBE_HANDLE,
+    },
+  };
+}
+
+export function reviewImpersonationAccount(params: {
+  targetUid: string;
+  action: 'dismiss' | 'flag' | 'suspend' | 'restore';
+  actorUid: string;
+  actorHandle: string;
+  notes?: string;
+}):
+  | { ok: true; account: ServerUserAccount; overview: AdminImpersonationOverview }
+  | { ok: false; status: number; error: string } {
+  const db = getSqlDb();
+  const cleanTargetUid = String(params.targetUid || '').trim();
+  if (!cleanTargetUid) {
+    return { ok: false, status: 400, error: 'A valid targetUid is required.' };
+  }
+  const existingRow = db
+    .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(cleanTargetUid) as SqlRow | undefined;
+  if (!existingRow) {
+    return { ok: false, status: 404, error: 'Target account not found.' };
+  }
+  const isOfficial = isUidOfficialVybeAccount(cleanTargetUid);
+  if (isOfficial && (params.action === 'suspend' || params.action === 'flag')) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'The official Vybe Connect (@vybeconnect01) account cannot be flagged or suspended as an impersonator.',
+    };
+  }
+
+  const existing = rowToUserAccount(existingRow);
+  const now = new Date().toISOString();
+  const cleanNotes = typeof params.notes === 'string' ? params.notes.trim().slice(0, 220) : '';
+  const nextReviewStatus =
+    params.action === 'flag'
+      ? 'impersonation_flagged'
+      : params.action === 'suspend'
+      ? 'impersonation_suspended'
+      : 'clear';
+
+  // Ensure non-official account can never carry the verified bit and preserve all data (no deletes).
+  if (params.action === 'suspend') {
+    setUserAccountStatus(cleanTargetUid, 'suspended');
+    db.prepare('UPDATE user_accounts SET verified = 0, updated_at = ? WHERE uid = ?').run(
+      now,
+      cleanTargetUid
+    );
+  } else if (params.action === 'restore') {
+    setUserAccountStatus(cleanTargetUid, 'active');
+  }
+
+  const reasonsJson = JSON.stringify(
+    params.action === 'flag'
+      ? [cleanNotes || 'Flagged for impersonation review']
+      : params.action === 'suspend'
+      ? [cleanNotes || 'Suspended for confirmed impersonation (data preserved)']
+      : []
+  );
+
+  db.prepare(
+    `INSERT INTO account_security_state (
+       uid, risk_score, review_status, challenge_required, flagged_reasons_json, last_reviewed_by, last_reviewed_at, updated_at
+     ) VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+     ON CONFLICT(uid) DO UPDATE SET
+       review_status = excluded.review_status,
+       flagged_reasons_json = excluded.flagged_reasons_json,
+       last_reviewed_by = excluded.last_reviewed_by,
+       last_reviewed_at = excluded.last_reviewed_at,
+       updated_at = excluded.updated_at`
+  ).run(
+    cleanTargetUid,
+    params.action === 'suspend' ? 90 : params.action === 'flag' ? 60 : 0,
+    nextReviewStatus,
+    reasonsJson,
+    params.actorUid,
+    now,
+    now
+  );
+
+  if (params.action === 'suspend' || params.action === 'dismiss') {
+    const nextReportStatus = params.action === 'suspend' ? 'resolved' : 'reviewed';
+    db.prepare(
+      `UPDATE moderation_reports
+       SET status = ?
+       WHERE status = 'open'
+         AND (LOWER(target_id) = LOWER(?) OR LOWER(target_id) = LOWER(?))`
+    ).run(nextReportStatus, cleanTargetUid, existing.handle);
+  }
+
+  appendAdminAuditLog({
+    actorUid: params.actorUid,
+    actorHandle: params.actorHandle,
+    action: `impersonation_${params.action}`,
+    targetType: 'user_account',
+    targetId: cleanTargetUid,
+    details: {
+      handle: existing.handle,
+      notes: cleanNotes,
+      preservesUserData: true,
+    },
+  });
+
+  const updatedRow = db
+    .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(cleanTargetUid) as SqlRow;
+
+  return {
+    ok: true,
+    account: rowToUserAccount(updatedRow),
+    overview: getAdminImpersonationOverview(),
+  };
+}
+
 
 
 

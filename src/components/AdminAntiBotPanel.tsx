@@ -45,12 +45,51 @@ interface AntiBotOverviewPayload {
   recentEvents: BotRiskEventRow[];
 }
 
+interface ImpersonationFlaggedRow {
+  uid: string;
+  handle: string;
+  displayName: string;
+  accountStatus: string;
+  verified: boolean;
+  riskLevel: 'none' | 'low' | 'medium' | 'high';
+  reasons: string[];
+  reviewStatus: string;
+  reportCount: number;
+  updatedAt: string;
+}
+
+interface ImpersonationReportRow {
+  id: string;
+  reporterHandle: string;
+  targetId: string;
+  reason: string;
+  status: string;
+  createdAt: string;
+}
+
+interface ImpersonationOverviewPayload {
+  officialAccount: {
+    uid: string;
+    handle: string;
+    displayName: string;
+    verified: boolean;
+  };
+  flaggedAccounts: ImpersonationFlaggedRow[];
+  impersonationReports: ImpersonationReportRow[];
+  policy: {
+    autoDeleteDisabled: boolean;
+    preservesLegitimateData: boolean;
+    singleOfficialVerifiedAccount: string;
+  };
+}
+
 export function AdminAntiBotPanel({
   getAuthToken,
 }: {
   getAuthToken?: () => Promise<string | null>;
 }) {
   const [data, setData] = useState<AntiBotOverviewPayload | null>(null);
+  const [impersonation, setImpersonation] = useState<ImpersonationOverviewPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -63,17 +102,26 @@ export function AdminAntiBotPanel({
     try {
       const token = await getAuthToken();
       if (!token) return;
-      const res = await fetch('/api/admin/anti-bot/overview', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) {
+      const [antiBotRes, impRes] = await Promise.all([
+        fetch('/api/admin/anti-bot/overview', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/admin/impersonation/overview', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      if (!antiBotRes.ok) {
         setError('Could not load anti-bot integrity overview.');
-        return;
+      } else {
+        const payload = (await antiBotRes.json()) as AntiBotOverviewPayload;
+        setData(payload);
       }
-      const payload = (await res.json()) as AntiBotOverviewPayload;
-      setData(payload);
+      if (impRes.ok) {
+        const impPayload = (await impRes.json()) as ImpersonationOverviewPayload;
+        setImpersonation(impPayload);
+      }
     } catch {
-      setError('Network error loading anti-bot overview.');
+      setError('Network error loading integrity overview.');
     } finally {
       setLoading(false);
     }
@@ -82,6 +130,47 @@ export function AdminAntiBotPanel({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  const handleImpersonationReview = async (
+    targetUid: string,
+    action: 'dismiss' | 'flag' | 'suspend' | 'restore'
+  ) => {
+    if (!getAuthToken) return;
+    setBusyKey(`imp:${targetUid}:${action}`);
+    setNotice(null);
+    setError(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch('/api/admin/impersonation/review', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ targetUid, action }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        overview?: ImpersonationOverviewPayload;
+      };
+      if (!res.ok || !payload.ok) {
+        setError(payload.error || 'Impersonation review action failed.');
+        return;
+      }
+      if (payload.overview) {
+        setImpersonation(payload.overview);
+      } else {
+        await loadOverview();
+      }
+      setNotice(`Applied impersonation review "${action}". Account data was preserved.`);
+    } catch {
+      setError('Network error applying impersonation review.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleReview = async (
     targetUid: string,
@@ -269,6 +358,118 @@ export function AdminAntiBotPanel({
             )}
           </div>
         </>
+      )}
+
+      {impersonation && (
+        <div className="rounded-2xl border border-white/10 bg-card p-4 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-sky-400" />
+                <span>Official Verification &amp; Impersonation Review</span>
+              </h3>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Only <strong className="text-white">{impersonation.officialAccount.handle}</strong> ({impersonation.officialAccount.displayName}) holds the official blue verification badge. Legitimate users, videos, messages, wallets, and earnings are never auto-deleted.
+              </p>
+            </div>
+            <span className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-bold text-sky-300">
+              1 Verified Account
+            </span>
+          </div>
+
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+              Potential Impersonators ({impersonation.flaggedAccounts.length})
+            </h4>
+            {impersonation.flaggedAccounts.length === 0 ? (
+              <p className="text-xs text-zinc-400 py-2">
+                No accounts currently match impersonation patterns or reports.
+              </p>
+            ) : (
+              impersonation.flaggedAccounts.map((acc) => (
+                <div
+                  key={acc.uid}
+                  className="rounded-xl border border-white/10 bg-surface p-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-white">
+                      {acc.displayName}{' '}
+                      <span className="text-zinc-400 font-normal">{acc.handle}</span>
+                    </p>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      Risk:{' '}
+                      <strong
+                        className={
+                          acc.riskLevel === 'high'
+                            ? 'text-rose-300 uppercase'
+                            : acc.riskLevel === 'medium'
+                            ? 'text-amber-300 uppercase'
+                            : 'text-zinc-200 uppercase'
+                        }
+                      >
+                        {acc.riskLevel}
+                      </strong>{' '}
+                      · Status: <strong className="text-zinc-200">{acc.accountStatus}</strong> · Reports: {acc.reportCount}
+                    </p>
+                    {acc.reasons.length > 0 && (
+                      <p className="text-[11px] text-amber-300 mt-0.5">
+                        {acc.reasons.join(' · ')}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(['dismiss', 'flag', 'suspend', 'restore'] as const).map((action) => (
+                      <button
+                        key={action}
+                        type="button"
+                        disabled={busyKey === `imp:${acc.uid}:${action}`}
+                        onClick={() => void handleImpersonationReview(acc.uid, action)}
+                        className={`rounded-lg px-2.5 py-1.5 text-[11px] font-bold capitalize cursor-pointer disabled:opacity-50 ${
+                          action === 'suspend'
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35 hover:bg-rose-500/30'
+                            : action === 'dismiss' || action === 'restore'
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/30'
+                            : 'bg-amber-500/20 text-amber-200 border border-amber-500/35 hover:bg-amber-500/30'
+                        }`}
+                      >
+                        {action}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+              Impersonation Reports ({impersonation.impersonationReports.length})
+            </h4>
+            {impersonation.impersonationReports.length === 0 ? (
+              <p className="text-xs text-zinc-400 py-1">
+                No impersonation reports filed yet.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {impersonation.impersonationReports.map((rep) => (
+                  <div
+                    key={rep.id}
+                    className="rounded-xl border border-white/10 bg-surface px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-bold text-white">{rep.targetId}</span>
+                      <span className="text-zinc-400 ml-1.5">reported by {rep.reporterHandle}</span>
+                      <p className="text-[11px] text-zinc-400 mt-0.5 truncate">{rep.reason}</p>
+                    </div>
+                    <span className="uppercase text-[10px] font-bold text-zinc-300">
+                      {rep.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

@@ -3259,6 +3259,46 @@ export default function App() {
     [fbUser, showToast, user.handle, user.name]
   );
 
+  const handleRemoveProfileCover = useCallback(async (): Promise<void> => {
+    if (!fbUser) {
+      showToast('Please sign in to remove your cover photo.', '🔐');
+      return;
+    }
+    try {
+      const authToken = await fbUser.getIdToken();
+      const [fsResult, syncResult] = await Promise.all([
+        updatePublicProfileInFirestore(fbUser.uid, { coverUrl: '' }),
+        fetch('/api/economy/profile-sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            handle: user.handle,
+            displayName: user.name,
+            coverUrl: null,
+          }),
+        })
+          .then((r) => ({ ok: r.ok }))
+          .catch(() => ({ ok: false })),
+      ]);
+
+      if (!fsResult.ok && !syncResult.ok) {
+        showToast(
+          fsResult.error || 'Could not remove cover photo. Please try again.',
+          '⚠️'
+        );
+        return;
+      }
+
+      setUser((prev) => ({ ...prev, coverUrl: undefined }));
+      showToast('Cover photo removed', '🗑️');
+    } catch {
+      showToast('Unable to remove cover photo right now. Please retry.', '⚠️');
+    }
+  }, [fbUser, showToast, user.handle, user.name]);
+
   // 1. Mark app shell mounted & defer non-critical config/catalog fetches so Home Feed + first video load first
   useEffect(() => {
     markAppShellMounted();
@@ -13153,6 +13193,7 @@ export default function App() {
               onDeletePost={(postId) => void handleDeletePost(postId)}
               onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
               onUploadCover={(file) => void handleUploadProfileCover(file)}
+              onRemoveCover={() => void handleRemoveProfileCover()}
               onOpenCreatorProfileByHandle={(handle, meta) => {
                 creatorReturnSectionRef.current = 'profile';
                 openCreatorProfileByHandle(handle, meta);

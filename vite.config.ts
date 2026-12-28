@@ -136,11 +136,21 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*\.(?:png|jpg|jpeg|webp|gif|avif)(?:\?.*)?$/i,
-              handler: 'StaleWhileRevalidate',
+              urlPattern:
+                /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/[^/]+\/o\/.*(?:\.(?:png|jpg|jpeg|webp|gif|avif)|%2F(?:thumbnails|avatars|covers|images)%2F)(?:\?.*)?$/i,
+              handler: 'CacheFirst',
               options: {
                 cacheName: 'vybe-poster-cache',
-                expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 7 },
+                expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              urlPattern: /^\/uploads\/thumbs\/.*\.(?:png|jpg|jpeg|webp|avif)(?:\?.*)?$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'vybe-local-thumbs-cache',
+                expiration: { maxEntries: 150, maxAgeSeconds: 60 * 60 * 24 * 30 },
                 cacheableResponse: { statuses: [0, 200] },
               },
             },

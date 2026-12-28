@@ -1724,6 +1724,26 @@ export function AdminDashboardView({
     orphanBytes: number;
     estimatedMonthlyStorageCostUsd: number;
     estimatedMonthlyBandwidthCostUsd: number;
+    capacityPlan?: {
+      initialTargetTb: number;
+      futureTargetPb: number;
+      initialTargetUsagePercent: number;
+      futureTargetUsagePercent: number;
+      estimatedDaysToInitialTarget: number | null;
+      estimatedDaysToFutureTarget: number | null;
+      recommendedPhase: string;
+      lifecyclePolicyEnabled: boolean;
+      initialTargetCost: {
+        firebaseDefaultMonthlyUsd: number;
+        tieredMonthlyUsd: number;
+        monthlySavingsPercent: number;
+      };
+      futureTargetCost: {
+        firebaseDefaultMonthlyUsd: number;
+        tieredMonthlyUsd: number;
+        monthlySavingsPercent: number;
+      };
+    };
     recentEvents: Array<{
       id: string;
       eventType: string;
@@ -6243,6 +6263,65 @@ export function AdminDashboardView({
                     />
                   </div>
                 </div>
+
+                {storageSummary.capacityPlan && (
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-xs text-white flex items-center gap-2">
+                        <HardDrive className="w-4 h-4 text-emerald-400" />
+                        <span>
+                          Long-Term Expansion Target ({storageSummary.capacityPlan.initialTargetTb} TB →{' '}
+                          {storageSummary.capacityPlan.futureTargetPb} PB)
+                        </span>
+                      </span>
+                      <span className="text-[11px] font-mono text-zinc-400">
+                        Lifecycle rules: {storageSummary.capacityPlan.lifecyclePolicyEnabled ? 'active' : 'opt-in (not enabled)'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                      <div className="rounded-xl bg-white/[0.03] border border-white/5 p-3">
+                        <div className="text-[11px] text-zinc-400">Initial Target (200 TB)</div>
+                        <div className="font-mono font-bold text-white mt-0.5">
+                          {storageSummary.capacityPlan.initialTargetUsagePercent}% used
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          {storageSummary.capacityPlan.estimatedDaysToInitialTarget !== null
+                            ? `~${storageSummary.capacityPlan.estimatedDaysToInitialTarget.toLocaleString()}d runway`
+                            : 'Awaiting upload trend'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.03] border border-white/5 p-3">
+                        <div className="text-[11px] text-zinc-400">Future Target (1 PB)</div>
+                        <div className="font-mono font-bold text-white mt-0.5">
+                          {storageSummary.capacityPlan.futureTargetUsagePercent}% used
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          {storageSummary.capacityPlan.estimatedDaysToFutureTarget !== null
+                            ? `~${storageSummary.capacityPlan.estimatedDaysToFutureTarget.toLocaleString()}d runway`
+                            : 'Awaiting upload trend'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.03] border border-white/5 p-3">
+                        <div className="text-[11px] text-zinc-400">200 TB Est. Storage / mo</div>
+                        <div className="font-mono font-bold text-emerald-300 mt-0.5">
+                          ${storageSummary.capacityPlan.initialTargetCost.tieredMonthlyUsd.toLocaleString()} tiered
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          vs ${storageSummary.capacityPlan.initialTargetCost.firebaseDefaultMonthlyUsd.toLocaleString()} standard (-{storageSummary.capacityPlan.initialTargetCost.monthlySavingsPercent}%)
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.03] border border-white/5 p-3">
+                        <div className="text-[11px] text-zinc-400">1 PB Est. Storage / mo</div>
+                        <div className="font-mono font-bold text-vybeCyan mt-0.5">
+                          ${storageSummary.capacityPlan.futureTargetCost.tieredMonthlyUsd.toLocaleString()} tiered
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          vs ${storageSummary.capacityPlan.futureTargetCost.firebaseDefaultMonthlyUsd.toLocaleString()} standard (-{storageSummary.capacityPlan.futureTargetCost.monthlySavingsPercent}%)
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* KPI Grid */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">

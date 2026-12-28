@@ -2665,6 +2665,7 @@ export function ReportModal({ target, onClose, onSubmit }: ReportModalProps) {
   if (!target) return null;
 
   const reasons = [
+    'Impersonation of Vybe Connect, admin, or support',
     'Harassment or abusive behaviour',
     'Fraud, scam, or payment manipulation',
     'Copyright or intellectual property infringement',

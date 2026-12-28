@@ -616,10 +616,22 @@ export async function compressImageToDataUrl(
   });
 }
 
+export function resolveCacheControlForFolder(
+  folder?: MediaUploadFolder,
+  visibility: 'public' | 'private' = 'public'
+): string {
+  if (visibility === 'private' || folder === 'documents') {
+    return 'private, max-age=0, no-store';
+  }
+  return 'public, max-age=31536000, immutable';
+}
+
 async function uploadFileResumableToFirebase(params: {
   file: File | Blob;
   objectPath: string;
   contentType: string;
+  folder?: MediaUploadFolder;
+  visibility?: 'public' | 'private';
   onProgress?: (pct: number) => void;
   progressBase?: number;
   progressSpan?: number;
@@ -628,6 +640,8 @@ async function uploadFileResumableToFirebase(params: {
     file,
     objectPath,
     contentType,
+    folder,
+    visibility = 'public',
     onProgress,
     progressBase = 16,
     progressSpan = 72,
@@ -638,7 +652,7 @@ async function uploadFileResumableToFirebase(params: {
   const url = await new Promise<string>((resolve, reject) => {
     const task = uploadBytesResumable(storageRef, file, {
       contentType: cleanContentType || 'application/octet-stream',
-      cacheControl: 'public, max-age=31536000',
+      cacheControl: resolveCacheControlForFolder(folder, visibility),
     });
 
     let lastBytes = -1;
@@ -1078,6 +1092,8 @@ export async function uploadMediaWithFallback(params: {
           file: workingFile,
           objectPath,
           contentType: resolvedMime,
+          folder,
+          visibility,
           onProgress,
           progressBase: 16,
           progressSpan: isVideo ? 72 : 80,
@@ -1092,6 +1108,8 @@ export async function uploadMediaWithFallback(params: {
               file: clientPosterBlob,
               objectPath: thumbPath,
               contentType: 'image/jpeg',
+              folder: 'thumbnails',
+              visibility: 'public',
             });
             permanentPosterUrl = uploadedThumb.url;
             posterStoragePath = uploadedThumb.storagePath;
@@ -1313,8 +1331,19 @@ export async function uploadMediaWithFallback(params: {
   };
 }
 
+const DOWNLOAD_URL_CACHE_TTL_MS = 30 * 60 * 1000;
+const DOWNLOAD_URL_CACHE_MAX = 300;
+const downloadUrlCache = new Map<string, { url: string; expiresAt: number }>();
+const downloadUrlInFlight = new Map<string, Promise<string | null>>();
+
+export function clearFirebaseDownloadUrlCache(): void {
+  downloadUrlCache.clear();
+  downloadUrlInFlight.clear();
+}
+
 /**
  * Safely refresh a Firebase Storage download URL from an existing storage object path.
+ * Deduplicates concurrent lookups and caches valid URLs (bounded TTL) to minimize Class B reads.
  * Never creates or deletes objects; returns null if the object is genuinely missing or unauthorized.
  */
 export async function resolveFirebaseStorageDownloadUrl(
@@ -1323,12 +1352,42 @@ export async function resolveFirebaseStorageDownloadUrl(
   const clean = typeof storagePath === 'string' ? storagePath.trim().replace(/^\/+/, '') : '';
   if (!clean || clean.includes('..')) return null;
   if (!clean.startsWith('vybe-uploads/') && !clean.startsWith('vybe-chat/')) return null;
-  try {
-    const dl = await getDownloadURL(ref(storage, clean));
-    return typeof dl === 'string' && dl.startsWith('https://') ? dl : null;
-  } catch {
-    return null;
+
+  const cached = downloadUrlCache.get(clean);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.url;
   }
+  if (cached) {
+    downloadUrlCache.delete(clean);
+  }
+
+  const existingPromise = downloadUrlInFlight.get(clean);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const pending = getDownloadURL(ref(storage, clean))
+    .then((dl) => {
+      const validUrl = typeof dl === 'string' && dl.startsWith('https://') ? dl : null;
+      if (validUrl) {
+        if (downloadUrlCache.size >= DOWNLOAD_URL_CACHE_MAX) {
+          const oldest = downloadUrlCache.keys().next().value;
+          if (oldest !== undefined) downloadUrlCache.delete(oldest);
+        }
+        downloadUrlCache.set(clean, {
+          url: validUrl,
+          expiresAt: Date.now() + DOWNLOAD_URL_CACHE_TTL_MS,
+        });
+      }
+      return validUrl;
+    })
+    .catch(() => null)
+    .finally(() => {
+      downloadUrlInFlight.delete(clean);
+    });
+
+  downloadUrlInFlight.set(clean, pending);
+  return pending;
 }
 
 /**

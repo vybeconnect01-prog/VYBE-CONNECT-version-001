@@ -22,7 +22,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
-import { UserAvatar } from './UserAvatar';
+import { ProfileWaveHeader } from './ProfileWaveHeader';
 import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -184,10 +184,10 @@ export function CreatorProfileView({
     <section
       data-testid="creator-profile-view"
       data-creator-uid={creator.uid}
-      className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pb-24 lg:pb-8"
+      className="w-full h-full overflow-y-auto no-scrollbar bg-[#0B0B0D] pb-24 lg:pb-8"
     >
       {/* Top Back Navigation Header */}
-      <header className="sticky top-0 z-20 bg-[#10101B]/95 backdrop-blur-md border-b border-white/10 px-4 lg:px-8 h-13 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 bg-[#0B0B0D]/95 backdrop-blur-md border-b border-white/10 px-4 lg:px-8 h-13 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -244,36 +244,18 @@ export function CreatorProfileView({
       </header>
 
       <div className="max-w-4xl mx-auto">
-        {/* Cover Banner */}
-        <div className="relative h-36 sm:h-48 w-full overflow-hidden border-b border-white/10 bg-[#151524]">
-          {creator.coverUrl ? (
-            <img
-              src={creator.coverUrl}
-              alt={`${creator.name} cover`}
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="w-full h-full bg-[radial-gradient(circle_at_22%_25%,rgba(160,32,240,0.45),transparent_52%),radial-gradient(circle_at_82%_70%,rgba(0,240,255,0.28),transparent_52%),linear-gradient(145deg,#18122B_0%,#10101B_100%)]" />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#10101B] via-[#10101B]/25 to-black/20" />
-        </div>
+        <ProfileWaveHeader
+          uid={creator.uid}
+          handle={creator.handle}
+          name={creator.name}
+          avatarUrl={showAvatarImg ? creator.avatarUrl : undefined}
+          coverUrl={creator.coverUrl}
+          isVerified={isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle })}
+        />
 
-        <div className="px-4 lg:px-8">
-          {/* Overlapping Circular Avatar & Action Row */}
-          <div className="relative -mt-12 sm:-mt-14 flex flex-wrap items-end justify-between gap-3">
-            <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full vybe-gradient-bg p-1 ring-4 ring-[#10101B] shadow-[0_0_24px_rgba(160,32,240,0.3)] shrink-0">
-              <UserAvatar
-                uid={creator.uid}
-                handle={creator.handle}
-                name={creator.name}
-                src={showAvatarImg ? creator.avatarUrl : undefined}
-                sizeClass="w-full h-full"
-                imgClassName="font-display font-extrabold text-2xl sm:text-3xl"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 pb-1">
+        <div className="px-4 lg:px-8 pt-3">
+          {/* Creator Action Row Below Header */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={() => onToggleFollowHandle(creator.handle)}
@@ -356,7 +338,6 @@ export function CreatorProfileView({
                 </button>
               )}
             </div>
-          </div>
 
           {/* Creator Details */}
           <div className="mt-3 space-y-2">

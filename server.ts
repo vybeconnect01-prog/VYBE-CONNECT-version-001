@@ -125,6 +125,9 @@ import {
   getPublicBiometricStatus,
   getPublicPremiumPlanConfig,
   getPublicVerificationRegistry,
+  getAdminImpersonationOverview,
+  reviewImpersonationAccount,
+  submitImpersonationReport,
   getResolvedGiftCatalogue,
   getServerCreatorProfile,
   getServerFollowStats,
@@ -2242,7 +2245,7 @@ export async function startServer(options?: StartServerOptions) {
       'Content-Disposition': 'inline',
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': 'same-origin',
-      'Cache-Control': 'public, max-age=604800',
+      'Cache-Control': 'public, max-age=604800, immutable',
     });
   };
   app.get('/api/sounds/file/:id', handleServeSoundFile);
@@ -4570,11 +4573,7 @@ export async function startServer(options?: StartServerOptions) {
       }
 
       const safeAvatarUrl = sanitizeMediaField(req.body?.avatarUrl);
-      const rawSafeCoverUrl = sanitizeMediaField(req.body?.coverUrl);
-      const safeCoverUrl =
-        typeof rawSafeCoverUrl === 'string' && rawSafeCoverUrl.trim().length > 0
-          ? rawSafeCoverUrl.trim()
-          : undefined;
+      const safeCoverUrl = sanitizeMediaField(req.body?.coverUrl);
       const rawAllowMessages = req.body?.allowMessagesFrom;
       const allowMessagesFrom =
         rawAllowMessages === 'everyone' ||
@@ -11322,6 +11321,98 @@ export async function startServer(options?: StartServerOptions) {
       }
       const result = runSafeDiagnosticMaintenance(req.authUser?.uid || ADMIN_EMAIL);
       res.json({ ok: true, ...result });
+    }
+  );
+
+  app.post(
+    '/api/reports/impersonation',
+    requireFirebaseAuth,
+    createRateLimiter(10, 60_000),
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const targetUid =
+        typeof req.body?.targetUid === 'string' ? req.body.targetUid.trim().slice(0, 128) : undefined;
+      const targetHandle = String(req.body?.targetHandle || req.body?.targetId || '')
+        .trim()
+        .slice(0, 80);
+      if (!targetUid && !targetHandle) {
+        res.status(400).json({ error: 'A target handle or account UID is required.' });
+        return;
+      }
+      const reporterAcct = getUserAccountByUid(uid);
+      const reason = String(
+        req.body?.reason || 'Impersonation of Vybe Connect, admin, or support'
+      )
+        .trim()
+        .slice(0, 180);
+      const notes =
+        typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : undefined;
+      const result = submitImpersonationReport({
+        reporterUid: uid,
+        reporterHandle:
+          reporterAcct?.handle ||
+          (req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`),
+        targetUid,
+        targetHandle,
+        reason,
+        notes,
+      });
+      res.status(201).json({
+        ok: true,
+        report: result.report,
+        assessment: result.assessment,
+      });
+    }
+  );
+
+  app.get(
+    '/api/admin/impersonation/overview',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json(getAdminImpersonationOverview());
+    }
+  );
+
+  app.post(
+    '/api/admin/impersonation/review',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const targetUid = String(req.body?.targetUid || '').trim();
+      const action = String(req.body?.action || '').trim();
+      if (!targetUid || !['dismiss', 'flag', 'suspend', 'restore'].includes(action)) {
+        res.status(400).json({ error: 'Valid targetUid and action (dismiss, flag, suspend, restore) required.' });
+        return;
+      }
+      const result = reviewImpersonationAccount({
+        targetUid,
+        action: action as 'dismiss' | 'flag' | 'suspend' | 'restore',
+        actorUid: req.authUser?.uid || ADMIN_EMAIL,
+        actorHandle: req.authUser?.email
+          ? `@${req.authUser.email.split('@')[0]}`
+          : '@vybeconnect01',
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        account: result.account,
+        overview: result.overview,
+      });
     }
   );
 
