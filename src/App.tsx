@@ -37,6 +37,7 @@ import {
 } from './components/EconomyAndCreatorViews';
 import { VybePremiumView } from './components/VybePremiumView';
 import { FeedView } from './components/FeedView';
+import { AppRefreshShell } from './components/AppRefreshShell';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
 
@@ -467,6 +468,9 @@ export default function App() {
   const [feedRefreshing, setFeedRefreshing] = useState(false);
   const [feedRefreshError, setFeedRefreshError] = useState<string | null>(null);
   const feedRefreshingRef = useRef(false);
+  const [sectionRefreshing, setSectionRefreshing] = useState(false);
+  const [sectionRefreshError, setSectionRefreshError] = useState<string | null>(null);
+  const sectionRefreshingRef = useRef(false);
   const prevActiveSectionRef = useRef<AppSection>(activeSection);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
@@ -3485,10 +3489,12 @@ export default function App() {
         const controller = new AbortController();
         const timeoutId = window.setTimeout(() => controller.abort(), 12000);
         let postsRes: Response;
-        let firestoreVideosPromise: Promise<VybePost[]> = Promise.resolve([]);
-        if (isManual && activeUid) {
-          firestoreVideosPromise = loadLatestPublishedVideosFromFirestore(activeUid, 100);
-        }
+        const firestoreVideosPromise: Promise<VybePost[]> = Promise.race([
+          loadLatestPublishedVideosFromFirestore(activeUid, 100),
+          new Promise<VybePost[]>((resolve) => {
+            window.setTimeout(() => resolve([]), 6000);
+          }),
+        ]);
         try {
           postsRes = await fetch('/api/social/posts', {
             headers,
@@ -3527,7 +3533,7 @@ export default function App() {
           .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
           .map((sp) => mapServerSocialPost(sp, activeUid));
 
-        const firestoreVideos = isManual ? await firestoreVideosPromise : [];
+        const firestoreVideos = await firestoreVideosPromise;
         if (seq !== feedHydrationSeqRef.current) {
           return { ok: true, addedCount: 0 };
         }
@@ -3733,6 +3739,181 @@ export default function App() {
     }
     return false;
   }, [fbUser, hydrateServerFeed]);
+
+  const getSectionRefreshLabel = useCallback((section: AppSection): string => {
+    switch (section) {
+      case 'home':
+        return 'feed';
+      case 'discover':
+        return 'discover';
+      case 'recommendations':
+        return 'picks';
+      case 'friends':
+        return 'friends';
+      case 'sounds':
+        return 'music';
+      case 'match':
+        return 'matches';
+      case 'communities':
+        return 'communities';
+      case 'inbox':
+        return 'inbox';
+      case 'profile':
+        return 'profile';
+      case 'creator_profile':
+        return 'creator profile';
+      case 'wallet':
+        return 'wallet';
+      case 'giftstore':
+        return 'gift store';
+      case 'creator':
+        return 'studio';
+      case 'insights':
+        return 'insights';
+      case 'leaderboard':
+        return 'leaderboard';
+      case 'premium':
+        return 'premium';
+      case 'settings':
+        return 'settings';
+      case 'help':
+        return 'help';
+      case 'legal':
+        return 'legal';
+      case 'admin':
+        return 'admin';
+      default:
+        return 'page';
+    }
+  }, []);
+
+  const handleRefreshAppSection = useCallback(
+    async (section: AppSection = activeSection): Promise<boolean> => {
+      if (section === 'home') {
+        return handleRefreshFeed();
+      }
+      if (sectionRefreshingRef.current) {
+        return false;
+      }
+      sectionRefreshingRef.current = true;
+      setSectionRefreshing(true);
+      setSectionRefreshError(null);
+      const activeUser = auth.currentUser || fbUser;
+      const tasks: Promise<unknown>[] = [];
+
+      try {
+        if (section === 'discover' || section === 'recommendations') {
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: true }));
+          if (activeUser) {
+            tasks.push(refreshPendingFriendRequests(activeUser));
+          }
+        } else if (section === 'sounds') {
+          tasks.push(
+            fetch('/api/sounds', { cache: 'no-store' })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data: { sounds?: StoredPlatformSound[] } | null) => {
+                if (data && Array.isArray(data.sounds)) {
+                  setStoredSounds(data.sounds);
+                  const labels = data.sounds.map((s) => s.label).filter(Boolean);
+                  if (labels.length > 0) {
+                    setCustomSounds((prev) => Array.from(new Set([...labels, ...prev])));
+                  }
+                }
+              })
+          );
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+        } else if (section === 'friends') {
+          if (activeUser) {
+            tasks.push(refreshPendingFriendRequests(activeUser));
+          }
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+        } else if (section === 'inbox') {
+          if (activeUser) {
+            tasks.push(syncMessagesFromServer(activeUser));
+            tasks.push(hydrateUserNotifications(activeUser));
+            tasks.push(hydrateThreadsPresence(activeUser));
+          }
+        } else if (section === 'profile' || section === 'creator_profile') {
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+          if (activeUser) {
+            tasks.push(refreshPendingFriendRequests(activeUser));
+          }
+        } else if (section === 'wallet' || section === 'giftstore') {
+          if (activeUser) {
+            tasks.push(refreshServerWallet(activeUser));
+            tasks.push(refreshEarningsDashboard(activeUser));
+            tasks.push(refreshCreatorGiftDashboard(activeUser));
+          }
+          tasks.push(refreshMonetizationOverview(activeUser));
+        } else if (section === 'creator' || section === 'insights') {
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+          if (activeUser) {
+            tasks.push(refreshServerWallet(activeUser));
+            tasks.push(refreshEarningsDashboard(activeUser));
+            tasks.push(refreshCreatorGiftDashboard(activeUser));
+          }
+          tasks.push(refreshMonetizationOverview(activeUser));
+        } else if (section === 'premium') {
+          if (activeUser) {
+            tasks.push(refreshPremiumStatus(activeUser));
+          }
+        } else if (section === 'match' || section === 'communities' || section === 'leaderboard') {
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+        } else {
+          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
+          if (activeUser) {
+            tasks.push(refreshPremiumStatus(activeUser));
+            tasks.push(hydrateUserNotifications(activeUser));
+          }
+        }
+
+        if (tasks.length === 0) {
+          await new Promise((r) => window.setTimeout(r, 250));
+        } else {
+          const results = await Promise.allSettled(tasks);
+          const allFailed =
+            results.length > 0 && results.every((res) => res.status === 'rejected');
+          if (allFailed) {
+            const label = getSectionRefreshLabel(section);
+            const msg = `Could not refresh ${label}. Check your connection and try again.`;
+            setSectionRefreshError(msg);
+            showToast(msg, '⚠️');
+            return false;
+          }
+        }
+        return true;
+      } catch {
+        const label = getSectionRefreshLabel(section);
+        const msg = `Could not refresh ${label}. Check your connection and try again.`;
+        setSectionRefreshError(msg);
+        showToast(msg, '⚠️');
+        return false;
+      } finally {
+        sectionRefreshingRef.current = false;
+        setSectionRefreshing(false);
+      }
+    },
+    [
+      activeSection,
+      fbUser,
+      getSectionRefreshLabel,
+      handleRefreshFeed,
+      hydrateServerFeed,
+      hydrateThreadsPresence,
+      hydrateUserNotifications,
+      refreshCreatorGiftDashboard,
+      refreshEarningsDashboard,
+      refreshMonetizationOverview,
+      refreshPendingFriendRequests,
+      refreshPremiumStatus,
+      refreshServerWallet,
+      syncMessagesFromServer,
+    ]
+  );
+
+  useEffect(() => {
+    setSectionRefreshError(null);
+  }, [activeSection]);
 
   useEffect(() => {
     void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
@@ -9204,6 +9385,8 @@ export default function App() {
     // Mirror public posts only to Firestore (never leak private videos into public Firestore docs)
     if (fbUser.emailVerified && !newPost.isPrivate) {
       void publishVideoToFirestore(fbUser.uid, newPost).catch(() => {});
+    } else if (!fbUser.emailVerified && !newPost.isPrivate) {
+      showToast('Verify your email to back up posts to cloud across updates', '☁️');
     }
 
     setPosts((prev) => [newPost, ...prev.filter((p) => p.id !== newPost.id)]);
@@ -12104,6 +12287,14 @@ export default function App() {
             </div>
           )}
 
+          {activeSection !== 'home' && (
+            <AppRefreshShell
+              sectionLabel={getSectionRefreshLabel(activeSection)}
+              isRefreshing={sectionRefreshing}
+              refreshError={sectionRefreshError}
+              onRefresh={() => handleRefreshAppSection(activeSection)}
+              onDismissError={() => setSectionRefreshError(null)}
+            >
           {(activeSection === 'discover' || activeSection === 'recommendations') && (
             <DiscoverView
               initialTab={activeSection === 'recommendations' ? 'recommendations' : 'lounge'}
@@ -12894,6 +13085,8 @@ export default function App() {
                 void handleAdminReconcileTransaction(txId, status)
               }
             />
+          )}
+            </AppRefreshShell>
           )}
         </main>
 

@@ -51,6 +51,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -3762,27 +3763,30 @@ export function InboxView({
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (searchOpen) {
-                setSearchOpen(false);
-                setSearchQuery('');
-                setSearchFeedback(null);
-              } else {
-                setSearchOpen(true);
-                window.setTimeout(() => searchInputRef.current?.focus(), 40);
-              }
-            }}
-            aria-label={searchOpen ? 'Close search' : 'Open search'}
-            className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
-          >
-            {searchOpen ? (
-              <X className="w-5 h-5 text-zinc-300" />
-            ) : (
-              <Search className="w-5 h-5" />
-            )}
-          </button>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <FeedStyleRefreshButton size="sm" label="inbox" />
+            <button
+              type="button"
+              onClick={() => {
+                if (searchOpen) {
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                  setSearchFeedback(null);
+                } else {
+                  setSearchOpen(true);
+                  window.setTimeout(() => searchInputRef.current?.focus(), 40);
+                }
+              }}
+              aria-label={searchOpen ? 'Close search' : 'Open search'}
+              className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
+            >
+              {searchOpen ? (
+                <X className="w-5 h-5 text-zinc-300" />
+              ) : (
+                <Search className="w-5 h-5" />
+              )}
+            </button>
+          </div>
         </header>
 
         {/* Expandable Search & Thread Filter Bar */}

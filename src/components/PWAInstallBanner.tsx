@@ -33,7 +33,7 @@ export function OfflineIndicator() {
       {isOffline && (
         <div
           role="status"
-          className="glass px-3.5 py-2 rounded-xl border border-amber-400/40 bg-[#18120B]/95 text-xs font-semibold text-amber-200 flex items-center gap-2 shadow-xl"
+          className="px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-amber-400/35 backdrop-blur-md text-[11px] font-bold text-amber-200 flex items-center gap-2 shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
         >
           <WifiOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
           <span>You&apos;re offline — cached Vybes remain available</span>
@@ -44,9 +44,9 @@ export function OfflineIndicator() {
         <button
           type="button"
           onClick={applyUpdate}
-          className="px-3.5 py-2 rounded-xl bg-vybePurple text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-xl cursor-pointer hover:brightness-110 transition"
+          className="px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-white/15 backdrop-blur-md text-white text-[11px] font-bold inline-flex items-center gap-2 shadow-[0_6px_20px_rgba(0,0,0,0.45)] cursor-pointer hover:bg-obsidian transition active:scale-95"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
+          <RefreshCw className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
           <span>Update Ready — Reload</span>
         </button>
       )}

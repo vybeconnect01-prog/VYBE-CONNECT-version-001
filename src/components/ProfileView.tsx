@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
@@ -364,6 +365,7 @@ export function ProfileView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <FeedStyleRefreshButton size="sm" label="profile" />
           <button
             type="button"
             onClick={onOpenSearch}

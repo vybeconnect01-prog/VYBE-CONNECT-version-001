@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
@@ -207,6 +208,7 @@ export function CreatorProfileView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <FeedStyleRefreshButton size="sm" label="creator profile" />
           {onHideCreator && (
             <button
               type="button"
