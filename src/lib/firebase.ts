@@ -9,7 +9,6 @@ import {
   indexedDBLocalPersistence,
   initializeAuth,
   onAuthStateChanged,
-  setPersistence,
   signInWithPopup,
   User,
 } from 'firebase/auth';
@@ -68,26 +67,18 @@ export const storage = storageBucket
   ? getStorage(app, storageBucket.startsWith('gs://') ? storageBucket : `gs://${storageBucket}`)
   : getStorage(app);
 
-let persistenceInitPromise: Promise<void> | null = null;
-
+/**
+ * Waits for the SDK to restore the session. Do not call setPersistence() here:
+ * initializeAuth() already falls back from IndexedDB to localStorage when IndexedDB
+ * stalls, and forcing IndexedDB afterwards makes every sign-in fail with DB_TIMEOUT.
+ */
 export async function ensureAuthPersistence(): Promise<void> {
   if (typeof window === 'undefined') return;
-  if (!persistenceInitPromise) {
-    persistenceInitPromise = (async () => {
-      try {
-        await setPersistence(auth, indexedDBLocalPersistence);
-        return;
-      } catch {
-        // Fallback to localStorage persistence if IndexedDB is blocked
-      }
-      try {
-        await setPersistence(auth, browserLocalPersistence);
-      } catch {
-        // Keep initialized persistence fallback
-      }
-    })();
+  try {
+    await auth.authStateReady();
+  } catch {
+    // The sign-in call that follows reports its own error
   }
-  await persistenceInitPromise;
 }
 
 // Scopes used solely by the opt-in Google Workspace integration (never requested by standard sign-in).

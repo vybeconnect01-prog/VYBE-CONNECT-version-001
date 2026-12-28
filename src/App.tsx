@@ -234,6 +234,7 @@ import {
   unregisterFcmToken,
 } from './lib/notifications';
 import { formatFirebaseAuthError } from './lib/authErrors';
+import { createOrResumeAccount, withAuthRetry } from './lib/authRetry';
 import {
   isOfficialVybeAccount,
   isReservedOfficialHandle,
@@ -7623,12 +7624,17 @@ export default function App() {
   };
 
   // Auth Actions
+  // Blocks a second submit while one is still running (state updates lag behind fast double taps)
+  const authInFlightRef = useRef(false);
+
   const handlePhoneEmailAuth = async (emailHint?: string, consentAccepted = false) => {
     if (!consentAccepted) {
       setAuthError(TERMS_CONSENT_ERROR);
       setAuthUnauthorizedDomainError(false);
       return;
     }
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
     setAuthLoading(true);
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
@@ -7648,6 +7654,7 @@ export default function App() {
     } catch (err) {
       handleAuthErrorDisplay(err, 'google');
     } finally {
+      authInFlightRef.current = false;
       setAuthLoading(false);
     }
   };
@@ -7663,12 +7670,16 @@ export default function App() {
       return;
     }
     const cleanEmail = email.trim();
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
     setAuthLoading(true);
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
     try {
       await ensureAuthPersistence();
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      const cred = await withAuthRetry(() =>
+        signInWithEmailAndPassword(auth, cleanEmail, password)
+      );
       void reportAuthLifecycleEvent(cred.user, 'login');
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
@@ -7686,6 +7697,7 @@ export default function App() {
     } catch (err) {
       handleAuthErrorDisplay(err, 'signin');
     } finally {
+      authInFlightRef.current = false;
       setAuthLoading(false);
     }
   };
@@ -7703,6 +7715,8 @@ export default function App() {
     }
     const cleanEmail = email.trim();
     const cleanDisplayName = displayName?.trim().slice(0, 60) || '';
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
     setAuthLoading(true);
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
@@ -7733,7 +7747,10 @@ export default function App() {
         }
       }
       await ensureAuthPersistence();
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      const cred = await createOrResumeAccount(
+        () => createUserWithEmailAndPassword(auth, cleanEmail, password),
+        () => signInWithEmailAndPassword(auth, cleanEmail, password)
+      );
       void reportAuthLifecycleEvent(cred.user, 'register');
       if (cleanDisplayName) {
         try {
@@ -7835,6 +7852,7 @@ export default function App() {
     } catch (err) {
       handleAuthErrorDisplay(err, 'signup');
     } finally {
+      authInFlightRef.current = false;
       setAuthLoading(false);
     }
   };
@@ -8121,8 +8139,13 @@ export default function App() {
     clearUserUiSnapshot();
     clearLastRoute();
     clearScrollPositions();
-    await signOut(auth);
-    showToast('Signed out safely', '👋');
+    try {
+      await withAuthRetry(() => signOut(auth));
+      showToast('Signed out safely', '👋');
+    } catch {
+      setFbUser(auth.currentUser);
+      showToast('Sign out did not finish. Close the app, reopen it and try again.', '⚠️');
+    }
   };
 
   // PayPal (Preferred) & Paystack Checkout Starter (Strict backend verification, zero fake credits)
