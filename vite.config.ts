@@ -127,12 +127,21 @@ export default defineConfig(() => {
           ],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/(health|catalog\/economy|system-notifications)/,
+              urlPattern: /^\/api\/(health|catalog\/economy|system-notifications|sounds)$/,
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'vybe-api-cache',
                 expiration: { maxEntries: 30, maxAgeSeconds: 60 * 15 },
                 networkTimeoutSeconds: 4,
+              },
+            },
+            {
+              urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*\.(?:png|jpg|jpeg|webp|gif|avif)(?:\?.*)?$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'vybe-poster-cache',
+                expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 7 },
+                cacheableResponse: { statuses: [0, 200] },
               },
             },
             {
@@ -207,6 +216,29 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 900,
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/firebase/') || id.includes('/@firebase/')) return 'vendor-firebase';
+            if (
+              id.includes('/react/') ||
+              id.includes('/react-dom/') ||
+              id.includes('/react-is/') ||
+              id.includes('/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            if (id.includes('/lucide-react/')) return 'vendor-icons';
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
+            if (id.includes('/three/')) return 'vendor-three';
+            return undefined;
+          },
+        },
       },
     },
     server: {

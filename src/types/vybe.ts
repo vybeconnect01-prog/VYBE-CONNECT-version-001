@@ -31,10 +31,19 @@ export interface VybeComment {
   id: string;
   uid?: string;
   user: string;
+  authorAvatarUrl?: string;
   verified?: boolean;
   isOfficialAccount?: boolean;
   text: string;
   time: string;
+  createdAt?: string;
+  updatedAt?: string | null;
+  edited?: boolean;
+  parentId?: string | null;
+  replyToHandle?: string | null;
+  replyToUid?: string | null;
+  likesCount?: number;
+  likedByMe?: boolean;
 }
 
 export interface VybePost {

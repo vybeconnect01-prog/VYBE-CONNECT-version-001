@@ -466,7 +466,7 @@ export function CreatorProfileView({
             <div
               role="tablist"
               aria-label="Creator content tabs"
-              className="flex items-center flex-1 overflow-x-auto no-scrollbar"
+              className="grid grid-cols-4 flex-1 items-stretch"
             >
               {(
                 [
@@ -502,19 +502,26 @@ export function CreatorProfileView({
                     key={t.id}
                     type="button"
                     role="tab"
+                    data-testid={`creator-tab-${t.id}`}
                     aria-selected={active}
+                    aria-label={`${t.label} (${t.count})`}
+                    title={`${t.label} (${t.count})`}
                     onClick={() => setContentTab(t.id)}
-                    className={`relative flex-1 min-w-[74px] py-3 px-2 flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                    className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
                       active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
                     }`}
                   >
-                    {t.icon}
-                    <span>{t.label}</span>
-                    {t.count > 0 && (
-                      <span className="text-[10px] font-mono tabular-nums text-zinc-400">
-                        {t.count}
-                      </span>
-                    )}
+                    <span className="flex items-center justify-center">{t.icon}</span>
+                    <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
+                      {t.label}
+                    </span>
+                    <span
+                      className={`text-[9px] sm:text-[10px] font-mono tabular-nums leading-none ${
+                        active ? 'text-vybeCyan' : 'text-zinc-400'
+                      }`}
+                    >
+                      {t.count}
+                    </span>
                     {active && (
                       <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan" />
                     )}

@@ -271,6 +271,18 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     void testFirestoreConnection();
   });
+  const win = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+  };
+  if (typeof win.requestIdleCallback === 'function') {
+    win.requestIdleCallback(() => {
+      void testFirestoreConnection();
+    }, { timeout: 2500 });
+  } else {
+    window.setTimeout(() => {
+      void testFirestoreConnection();
+    }, 800);
+  }
+} else {
+  void testFirestoreConnection();
 }
-
-void testFirestoreConnection();

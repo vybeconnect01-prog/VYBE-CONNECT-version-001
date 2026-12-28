@@ -291,6 +291,22 @@ export interface ServerSuspiciousActivity {
   createdAt: string;
 }
 
+export interface ServerSocialCommentRecord {
+  id: string;
+  authorUid?: string;
+  userHandle: string;
+  authorAvatarUrl?: string;
+  text: string;
+  parentId?: string | null;
+  replyToHandle?: string | null;
+  replyToUid?: string | null;
+  likesCount?: number;
+  likedByMe?: boolean;
+  createdAt: string;
+  updatedAt?: string | null;
+  edited?: boolean;
+}
+
 export interface ServerSocialPostRecord {
   id: string;
   authorUid: string;
@@ -338,7 +354,7 @@ export interface ServerSocialPostRecord {
   likedByMe?: boolean;
   savedByMe?: boolean;
   repostedByMe?: boolean;
-  comments: Array<{ id: string; userHandle: string; text: string; createdAt: string }>;
+  comments: ServerSocialCommentRecord[];
   createdAt: string;
 }
 
@@ -937,9 +953,68 @@ function rowToBiometricProfile(row: SqlRow): ServerBiometricSecurityProfile {
   };
 }
 
+function hydratePostCommentsMap(
+  db: ReturnType<typeof getSqlDb>,
+  postIds: string[],
+  viewerUid?: string
+): Map<string, ServerSocialCommentRecord[]> {
+  const commentsByPost = new Map<string, ServerSocialCommentRecord[]>();
+  if (postIds.length === 0) return commentsByPost;
+  const placeholders = postIds.map(() => '?').join(',');
+  const cmtRows = db
+    .prepare(
+      `SELECT c.*, NULLIF(u.avatar_url, '') AS account_avatar_url,
+              (SELECT COUNT(*) FROM post_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count
+       FROM post_comments c
+       LEFT JOIN user_accounts u ON u.uid = c.author_uid
+       WHERE c.post_id IN (${placeholders})
+       ORDER BY c.created_at ASC, c.id ASC`
+    )
+    .all(...(postIds as SQLInputValue[])) as SqlRow[];
+
+  const likedCommentIds = new Set<string>();
+  const cleanViewer = typeof viewerUid === 'string' ? viewerUid.trim() : '';
+  if (cleanViewer && cmtRows.length > 0) {
+    const cmtIds = cmtRows.map((c) => asStr(c.id));
+    const cmtPlaceholders = cmtIds.map(() => '?').join(',');
+    const likeRows = db
+      .prepare(
+        `SELECT comment_id FROM post_comment_likes WHERE uid = ? AND comment_id IN (${cmtPlaceholders})`
+      )
+      .all(cleanViewer, ...(cmtIds as SQLInputValue[])) as SqlRow[];
+    for (const lr of likeRows) {
+      likedCommentIds.add(asStr(lr.comment_id));
+    }
+  }
+
+  for (const c of cmtRows) {
+    const pid = asStr(c.post_id);
+    const id = asStr(c.id);
+    const updatedAt = asOptStr(c.updated_at) ?? null;
+    const list = commentsByPost.get(pid) ?? [];
+    list.push({
+      id,
+      authorUid: asOptStr(c.author_uid),
+      userHandle: asStr(c.user_handle),
+      authorAvatarUrl: asOptStr(c.account_avatar_url) || asOptStr(c.author_avatar_url),
+      text: asStr(c.text),
+      parentId: asOptStr(c.parent_id) ?? null,
+      replyToHandle: asOptStr(c.reply_to_handle) ?? null,
+      replyToUid: asOptStr(c.reply_to_uid) ?? null,
+      likesCount: asNum(c.likes_count, 0),
+      likedByMe: cleanViewer ? likedCommentIds.has(id) : false,
+      createdAt: asStr(c.created_at),
+      updatedAt,
+      edited: Boolean(updatedAt),
+    });
+    commentsByPost.set(pid, list);
+  }
+  return commentsByPost;
+}
+
 function rowToSocialPost(
   row: SqlRow,
-  comments: Array<{ id: string; userHandle: string; text: string; createdAt: string }>
+  comments: ServerSocialCommentRecord[]
 ): ServerSocialPostRecord {
   let hashtags: string[] = [];
   try {
@@ -7760,8 +7835,21 @@ export function interactServerSocialPost(
     actorUid?: string;
     watchMs?: number;
     desiredState?: boolean;
+    parentId?: string | null;
+    replyToHandle?: string | null;
+    replyToUid?: string | null;
   }
-): (ServerSocialPostRecord & { likedByMe?: boolean; repostedByMe?: boolean; savedByMe?: boolean; duplicateIgnored?: boolean; qualifiedView?: boolean }) | null {
+): (ServerSocialPostRecord & {
+  likedByMe?: boolean;
+  repostedByMe?: boolean;
+  savedByMe?: boolean;
+  duplicateIgnored?: boolean;
+  qualifiedView?: boolean;
+  createdCommentId?: string;
+  resolvedParentId?: string | null;
+  resolvedReplyToUid?: string | null;
+  resolvedReplyToHandle?: string | null;
+}) | null {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const existing = db
@@ -7893,23 +7981,66 @@ export function interactServerSocialPost(
         0
       );
       db.prepare('UPDATE social_posts SET views = ? WHERE id = ?').run(viewCnt, postId);
-    } else if (action === 'comment' && commentText?.trim()) {
+    }
+
+    let createdCommentId: string | undefined;
+    let resolvedParentId: string | null = null;
+    let resolvedReplyToUid: string | null = null;
+    let resolvedReplyToHandle: string | null = null;
+
+    if (action === 'comment' && commentText?.trim()) {
       if (!actorUid) {
         return null;
       }
       const acctRow = db
-        .prepare('SELECT handle FROM user_accounts WHERE uid = ? LIMIT 1')
+        .prepare('SELECT handle, avatar_url FROM user_accounts WHERE uid = ? LIMIT 1')
         .get(actorUid) as SqlRow | undefined;
-      const authoritativeHandle = acctRow ? asStr(acctRow.handle) : (userHandle || `@user_${actorUid.slice(0, 6)}`);
+      const authoritativeHandle = acctRow
+        ? asStr(acctRow.handle)
+        : userHandle || `@user_${actorUid.slice(0, 6)}`;
+      const authoritativeAvatar = acctRow ? asStr(acctRow.avatar_url) : '';
+
+      const requestedParentId =
+        typeof options?.parentId === 'string' && options.parentId.trim()
+          ? options.parentId.trim()
+          : '';
+      if (requestedParentId) {
+        const parentRow = db
+          .prepare(
+            'SELECT id, parent_id, author_uid, user_handle FROM post_comments WHERE id = ? AND post_id = ? LIMIT 1'
+          )
+          .get(requestedParentId, postId) as SqlRow | undefined;
+        if (parentRow) {
+          // Keep nested replies cleanly grouped under the root comment (2-level TikTok-style)
+          resolvedParentId = asOptStr(parentRow.parent_id) || asStr(parentRow.id);
+          resolvedReplyToUid =
+            (typeof options?.replyToUid === 'string' && options.replyToUid.trim()) ||
+            asOptStr(parentRow.author_uid) ||
+            null;
+          resolvedReplyToHandle =
+            (typeof options?.replyToHandle === 'string' && options.replyToHandle.trim()) ||
+            asOptStr(parentRow.user_handle) ||
+            null;
+        }
+      }
+
+      createdCommentId = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       db.prepare(
-        `INSERT INTO post_comments (id, post_id, author_uid, user_handle, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO post_comments (
+           id, post_id, author_uid, user_handle, author_avatar_url, text,
+           parent_id, reply_to_handle, reply_to_uid, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
-        `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        createdCommentId,
         postId,
         actorUid,
         authoritativeHandle,
+        authoritativeAvatar,
         commentText.trim().slice(0, 500),
+        resolvedParentId,
+        resolvedReplyToHandle,
+        resolvedReplyToUid,
         nowIso
       );
     }
@@ -7924,15 +8055,7 @@ export function interactServerSocialPost(
       .get(postId) as SqlRow | undefined;
     if (!updatedRow) return null;
 
-    const cmtRows = db
-      .prepare('SELECT * FROM post_comments WHERE post_id = ? ORDER BY created_at ASC')
-      .all(postId) as SqlRow[];
-    const comments = cmtRows.map((c) => ({
-      id: asStr(c.id),
-      userHandle: asStr(c.user_handle),
-      text: asStr(c.text),
-      createdAt: asStr(c.created_at),
-    }));
+    const comments = hydratePostCommentsMap(db, [postId], actorUid).get(postId) ?? [];
 
     const likedByMe = actorUid
       ? Boolean(
@@ -7963,8 +8086,161 @@ export function interactServerSocialPost(
       savedByMe,
       duplicateIgnored,
       qualifiedView,
+      createdCommentId,
+      resolvedParentId,
+      resolvedReplyToUid,
+      resolvedReplyToHandle,
     };
   });
+}
+
+export function toggleServerCommentLike(
+  postId: string,
+  commentId: string,
+  actorUid: string,
+  desiredState?: boolean
+): {
+  ok: boolean;
+  liked?: boolean;
+  likesCount?: number;
+  comments?: ServerSocialCommentRecord[];
+  commentAuthorUid?: string;
+  commentText?: string;
+  error?: string;
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT id, author_uid, text FROM post_comments WHERE id = ? AND post_id = ? LIMIT 1')
+      .get(commentId, postId) as SqlRow | undefined;
+    if (!row) return { ok: false, error: 'Comment not found.' };
+
+    const existing = db
+      .prepare('SELECT 1 FROM post_comment_likes WHERE comment_id = ? AND uid = ? LIMIT 1')
+      .get(commentId, actorUid);
+    const shouldLike = typeof desiredState === 'boolean' ? desiredState : !existing;
+    if (shouldLike && !existing) {
+      db.prepare(
+        'INSERT INTO post_comment_likes (comment_id, uid, created_at) VALUES (?, ?, ?)'
+      ).run(commentId, actorUid, new Date().toISOString());
+    } else if (!shouldLike && existing) {
+      db.prepare(
+        'DELETE FROM post_comment_likes WHERE comment_id = ? AND uid = ?'
+      ).run(commentId, actorUid);
+    }
+
+    const cntRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM post_comment_likes WHERE comment_id = ?')
+      .get(commentId) as SqlRow | undefined;
+    const comments = hydratePostCommentsMap(db, [postId], actorUid).get(postId) ?? [];
+    return {
+      ok: true,
+      liked: shouldLike,
+      likesCount: asNum(cntRow?.cnt, 0),
+      comments,
+      commentAuthorUid: asOptStr(row.author_uid),
+      commentText: asStr(row.text),
+    };
+  });
+}
+
+export function editServerSocialComment(
+  postId: string,
+  commentId: string,
+  actorUid: string,
+  nextText: string,
+  isAdmin = false
+): {
+  ok: boolean;
+  status?: number;
+  comments?: ServerSocialCommentRecord[];
+  error?: string;
+} {
+  const cleanText = String(nextText || '').trim().slice(0, 500);
+  if (!cleanText) return { ok: false, status: 400, error: 'Comment cannot be empty.' };
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT id, author_uid FROM post_comments WHERE id = ? AND post_id = ? LIMIT 1')
+      .get(commentId, postId) as SqlRow | undefined;
+    if (!row) return { ok: false, status: 404, error: 'Comment not found.' };
+    const authorUid = asStr(row.author_uid);
+    if (!isAdmin && (!authorUid || authorUid !== actorUid)) {
+      return { ok: false, status: 403, error: 'You can only edit your own comments.' };
+    }
+    const updatedAt = new Date().toISOString();
+    db.prepare('UPDATE post_comments SET text = ?, updated_at = ? WHERE id = ? AND post_id = ?').run(
+      cleanText,
+      updatedAt,
+      commentId,
+      postId
+    );
+    const comments = hydratePostCommentsMap(db, [postId], actorUid).get(postId) ?? [];
+    return { ok: true, comments };
+  });
+}
+
+export function deleteServerSocialComment(
+  postId: string,
+  commentId: string,
+  actorUid: string,
+  isAdmin = false
+): {
+  ok: boolean;
+  status?: number;
+  deletedCount?: number;
+  comments?: ServerSocialCommentRecord[];
+  error?: string;
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT id, author_uid FROM post_comments WHERE id = ? AND post_id = ? LIMIT 1')
+      .get(commentId, postId) as SqlRow | undefined;
+    if (!row) return { ok: false, status: 404, error: 'Comment not found.' };
+    const authorUid = asStr(row.author_uid);
+    if (!isAdmin && (!authorUid || authorUid !== actorUid)) {
+      return { ok: false, status: 403, error: 'You can only delete your own comments.' };
+    }
+    const delRes = db
+      .prepare('DELETE FROM post_comments WHERE post_id = ? AND (id = ? OR parent_id = ?)')
+      .run(postId, commentId, commentId);
+    const comments = hydratePostCommentsMap(db, [postId], actorUid).get(postId) ?? [];
+    return { ok: true, deletedCount: Number(delRes.changes ?? 0), comments };
+  });
+}
+
+export function listServerSocialCommentsPaginated(
+  postId: string,
+  options?: { viewerUid?: string; limit?: number; offset?: number }
+): {
+  comments: ServerSocialCommentRecord[];
+  total: number;
+  parentTotal: number;
+  hasMore: boolean;
+  nextOffset: number;
+} {
+  const db = getSqlDb();
+  const safeLimit =
+    options?.limit !== undefined && Number.isFinite(options.limit)
+      ? Math.max(1, Math.min(200, Math.floor(options.limit)))
+      : 20;
+  const safeOffset =
+    options?.offset !== undefined && Number.isFinite(options.offset)
+      ? Math.max(0, Math.floor(options.offset))
+      : 0;
+  const allComments = hydratePostCommentsMap(db, [postId], options?.viewerUid).get(postId) ?? [];
+  const parents = allComments.filter((c) => !c.parentId);
+  const sliceParents = parents.slice(safeOffset, safeOffset + safeLimit);
+  const sliceParentIds = new Set(sliceParents.map((p) => p.id));
+  const replies = allComments.filter((c) => c.parentId && sliceParentIds.has(c.parentId));
+  return {
+    comments: [...sliceParents, ...replies],
+    total: allComments.length,
+    parentTotal: parents.length,
+    hasMore: safeOffset + sliceParents.length < parents.length,
+    nextOffset: safeOffset + sliceParents.length,
+  };
 }
 
 export function listServerSocialPosts(): ServerSocialPostRecord[] {
@@ -7981,28 +8257,7 @@ export function listServerSocialPosts(): ServerSocialPostRecord[] {
   if (postRows.length === 0) return [];
 
   const postIds = postRows.map((p) => asStr(p.id));
-  const placeholders = postIds.map(() => '?').join(',');
-  const cmtRows = db
-    .prepare(
-      `SELECT * FROM post_comments WHERE post_id IN (${placeholders}) ORDER BY created_at ASC`
-    )
-    .all(...(postIds as SQLInputValue[])) as SqlRow[];
-
-  const commentsByPost = new Map<
-    string,
-    Array<{ id: string; userHandle: string; text: string; createdAt: string }>
-  >();
-  for (const c of cmtRows) {
-    const pid = asStr(c.post_id);
-    const list = commentsByPost.get(pid) ?? [];
-    list.push({
-      id: asStr(c.id),
-      userHandle: asStr(c.user_handle),
-      text: asStr(c.text),
-      createdAt: asStr(c.created_at),
-    });
-    commentsByPost.set(pid, list);
-  }
+  const commentsByPost = hydratePostCommentsMap(db, postIds);
 
   return postRows.map((row) => rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? []));
 }
@@ -8021,15 +8276,7 @@ export function getServerSocialPostById(postId: string): ServerSocialPostRecord 
     )
     .get(cleanId) as SqlRow | undefined;
   if (!row) return null;
-  const cmtRows = db
-    .prepare('SELECT * FROM post_comments WHERE post_id = ? ORDER BY created_at ASC')
-    .all(cleanId) as SqlRow[];
-  const comments = cmtRows.map((c) => ({
-    id: asStr(c.id),
-    userHandle: asStr(c.user_handle),
-    text: asStr(c.text),
-    createdAt: asStr(c.created_at),
-  }));
+  const comments = hydratePostCommentsMap(db, [cleanId]).get(cleanId) ?? [];
   return rowToSocialPost(row, comments);
 }
 
@@ -8089,27 +8336,7 @@ export function listServerSocialPostsForViewer(
 
   const postIds = postRows.map((p) => asStr(p.id));
   const placeholders = postIds.map(() => '?').join(',');
-  const cmtRows = db
-    .prepare(
-      `SELECT * FROM post_comments WHERE post_id IN (${placeholders}) ORDER BY created_at ASC`
-    )
-    .all(...(postIds as SQLInputValue[])) as SqlRow[];
-
-  const commentsByPost = new Map<
-    string,
-    Array<{ id: string; userHandle: string; text: string; createdAt: string }>
-  >();
-  for (const c of cmtRows) {
-    const pid = asStr(c.post_id);
-    const list = commentsByPost.get(pid) ?? [];
-    list.push({
-      id: asStr(c.id),
-      userHandle: asStr(c.user_handle),
-      text: asStr(c.text),
-      createdAt: asStr(c.created_at),
-    });
-    commentsByPost.set(pid, list);
-  }
+  const commentsByPost = hydratePostCommentsMap(db, postIds, cleanViewer);
 
   const likedSet = new Set<string>();
   const savedSet = new Set<string>();
@@ -9645,29 +9872,7 @@ export function getServerCreatorProfile(input: {
   }
 
   const postIds = postRows.map((p) => asStr(p.id));
-  const commentsByPost = new Map<
-    string,
-    Array<{ id: string; userHandle: string; text: string; createdAt: string }>
-  >();
-  if (postIds.length > 0) {
-    const placeholders = postIds.map(() => '?').join(',');
-    const cmtRows = db
-      .prepare(
-        `SELECT * FROM post_comments WHERE post_id IN (${placeholders}) ORDER BY created_at ASC`
-      )
-      .all(...(postIds as SQLInputValue[])) as SqlRow[];
-    for (const c of cmtRows) {
-      const pid = asStr(c.post_id);
-      const list = commentsByPost.get(pid) ?? [];
-      list.push({
-        id: asStr(c.id),
-        userHandle: asStr(c.user_handle),
-        text: asStr(c.text),
-        createdAt: asStr(c.created_at),
-      });
-      commentsByPost.set(pid, list);
-    }
-  }
+  const commentsByPost = hydratePostCommentsMap(db, postIds);
 
   const posts = postRows.map((row) =>
     rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? [])
@@ -15791,6 +15996,448 @@ export function deleteAndAnonymizeUserAccount(uid: string): {
       privateMediaFilenames: privateFiles,
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Self-Healing & Autonomous Diagnostics Store
+// ---------------------------------------------------------------------------
+
+const ALLOWED_DIAG_CATEGORIES = new Set([
+  'startup',
+  'video_playback',
+  'video_buffering',
+  'upload',
+  'api',
+  'firebase',
+  'firestore',
+  'websocket',
+  'auth',
+  'chat_delivery',
+  'memory',
+  'crash',
+  'slow_navigation',
+  'performance',
+]);
+
+const ALLOWED_DIAG_SEVERITIES = new Set(['info', 'warning', 'error', 'critical']);
+const ALLOWED_DIAG_STATUSES = new Set(['open', 'recovering', 'resolved', 'regressed']);
+
+const SERVER_SECRET_SCRUB_PATTERNS: Array<[RegExp, string]> = [
+  [/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]'],
+  [/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[JWT_REDACTED]'],
+  [
+    /((?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|sk_live|sk_test|pk_live|paypal[_-]?secret|client[_-]?secret)["']?\s*[:=]\s*["']?)[^\s"',&;]+/gi,
+    '$1[REDACTED]',
+  ],
+  [/([?&](?:token|key|secret|sig|signature|access_token|id_token)=)[^&#\s]+/gi, '$1[REDACTED]'],
+  [/\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g, '[PAYMENT_KEY_REDACTED]'],
+  [/\b(?:\d[ -]*?){13,16}\b/g, '[CARD_REDACTED]'],
+  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL_REDACTED]'],
+];
+
+const SERVER_DIAG_FIXES: Record<string, string> = {
+  startup:
+    'Check critical boot chunks, defer non-essential startup calls, and verify Vite asset paths on a dedicated branch.',
+  video_playback:
+    'Inspect H.264/AAC codec compatibility, Firebase Storage URL recovery, and Range headers for the failing video.',
+  video_buffering:
+    'Tune adaptive quality fallback thresholds and confirm lower-resolution renditions exist for slow connections.',
+  upload:
+    'Verify chunked/resumable upload fallback, size limits, and transient retry handling before proposing a patch.',
+  api:
+    'Inspect Express route latency and upstream timeouts; add idempotent caching only on safe read endpoints.',
+  firebase:
+    'Verify Firebase configuration IDs and ensure offline mode cleanly pauses background listeners.',
+  firestore:
+    'Audit query limits, composite indexes in firestore.indexes.json, and security rules compatibility.',
+  websocket:
+    'Check reverse-proxy idle timeouts, Origin allowlist, and exponential backoff jitter in reconnect logic.',
+  auth:
+    'Review Firebase token refresh lifecycle and keep getIdToken(true) single-flight with a cooldown.',
+  chat_delivery:
+    'Inspect optimistic DM queue reconciliation, E2EE key cache invalidation, and delivery acks.',
+  memory:
+    'Audit unmounted React effects, media element release calls, and cache size bounds on long sessions.',
+  crash:
+    'Reproduce stack trace locally, add a targeted unit test, fix the boundary on a branch, and open a PR.',
+  slow_navigation:
+    'Review lazy chunk preloading, large render lists, and redundant effects on route transitions.',
+  performance:
+    'Profile the affected component and inspect polling intervals, listeners, and image decoding hints.',
+};
+
+function scrubDiagText(raw: unknown, maxLen = 320): string {
+  let text = typeof raw === 'string' ? raw : String(raw ?? '');
+  for (const [pattern, replacement] of SERVER_SECRET_SCRUB_PATTERNS) {
+    text = text.replace(pattern, replacement);
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+export interface DiagnosticIssueInputPayload {
+  fingerprint?: unknown;
+  category?: unknown;
+  severity?: unknown;
+  component?: unknown;
+  message?: unknown;
+  occurrenceCount?: unknown;
+  recoveryAttempts?: unknown;
+  recoverySuccesses?: unknown;
+  recoveryFailures?: unknown;
+  lastRecoveryAction?: unknown;
+  status?: unknown;
+}
+
+export function upsertDiagnosticIssues(
+  items: DiagnosticIssueInputPayload[],
+  sourceOverride?: 'client' | 'server'
+): { accepted: number } {
+  if (!Array.isArray(items) || items.length === 0) return { accepted: 0 };
+  const nowIso = new Date().toISOString();
+  const source = sourceOverride === 'server' ? 'server' : 'client';
+
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    let accepted = 0;
+
+    const selectStmt = db.prepare(
+      `SELECT fingerprint, severity, occurrence_count, recovery_attempts, recovery_successes, recovery_failures, status, last_recovery_action
+       FROM system_diagnostic_issues WHERE fingerprint = ?`
+    );
+    const insertStmt = db.prepare(
+      `INSERT INTO system_diagnostic_issues (
+         fingerprint, category, severity, component, message,
+         occurrence_count, recovery_attempts, recovery_successes, recovery_failures,
+         status, last_recovery_action, recommended_fix, source,
+         first_seen_at, last_seen_at, resolved_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateStmt = db.prepare(
+      `UPDATE system_diagnostic_issues
+       SET severity = ?,
+           occurrence_count = ?,
+           recovery_attempts = ?,
+           recovery_successes = ?,
+           recovery_failures = ?,
+           status = ?,
+           last_recovery_action = ?,
+           last_seen_at = ?,
+           resolved_at = ?
+       WHERE fingerprint = ?`
+    );
+
+    for (const raw of items.slice(0, 15)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const category = ALLOWED_DIAG_CATEGORIES.has(String(raw.category || ''))
+        ? String(raw.category)
+        : 'api';
+      const severity = ALLOWED_DIAG_SEVERITIES.has(String(raw.severity || ''))
+        ? String(raw.severity)
+        : 'warning';
+      const component = scrubDiagText(raw.component || 'app', 60) || 'app';
+      const message = scrubDiagText(raw.message || 'Operational event', 320) || 'Operational event';
+      const rawFp = scrubDiagText(raw.fingerprint || '', 180);
+      const fingerprint =
+        rawFp.length >= 6
+          ? rawFp
+          : `${category}::${component.toLowerCase()}::${message.toLowerCase().slice(0, 90)}`;
+      const incomingOcc = Math.max(1, Math.min(10_000, Math.floor(Number(raw.occurrenceCount) || 1)));
+      const incomingAttempts = Math.max(0, Math.min(10_000, Math.floor(Number(raw.recoveryAttempts) || 0)));
+      const incomingSuccesses = Math.max(0, Math.min(10_000, Math.floor(Number(raw.recoverySuccesses) || 0)));
+      const incomingFailures = Math.max(0, Math.min(10_000, Math.floor(Number(raw.recoveryFailures) || 0)));
+      const incomingStatus = ALLOWED_DIAG_STATUSES.has(String(raw.status || ''))
+        ? String(raw.status)
+        : 'open';
+      const lastRecoveryAction = scrubDiagText(raw.lastRecoveryAction || 'Recorded for diagnostics', 140);
+      const recommendedFix = SERVER_DIAG_FIXES[category] || SERVER_DIAG_FIXES.api;
+
+      const existing = selectStmt.get(fingerprint) as SqlRow | undefined;
+      if (existing) {
+        const prevStatus = asStr(existing.status, 'open');
+        const prevSev = asStr(existing.severity, 'warning');
+        const mergedSeverity =
+          severity === 'critical' || prevSev === 'critical'
+            ? 'critical'
+            : severity === 'error' || prevSev === 'error'
+            ? 'error'
+            : severity;
+        const mergedStatus =
+          prevStatus === 'resolved' && incomingStatus !== 'resolved'
+            ? 'regressed'
+            : incomingStatus === 'resolved'
+            ? 'resolved'
+            : prevStatus === 'regressed'
+            ? 'regressed'
+            : incomingStatus;
+        const resolvedAt = mergedStatus === 'resolved' ? nowIso : null;
+
+        updateStmt.run(
+          mergedSeverity,
+          Math.max(Number(existing.occurrence_count) || 1, incomingOcc) +
+            (incomingOcc <= (Number(existing.occurrence_count) || 0) ? 1 : 0),
+          Math.max(Number(existing.recovery_attempts) || 0, incomingAttempts),
+          Math.max(Number(existing.recovery_successes) || 0, incomingSuccesses),
+          Math.max(Number(existing.recovery_failures) || 0, incomingFailures),
+          mergedStatus,
+          lastRecoveryAction || asStr(existing.last_recovery_action, ''),
+          nowIso,
+          resolvedAt,
+          fingerprint
+        );
+      } else {
+        insertStmt.run(
+          fingerprint,
+          category,
+          severity,
+          component,
+          message,
+          incomingOcc,
+          incomingAttempts,
+          incomingSuccesses,
+          incomingFailures,
+          incomingStatus,
+          lastRecoveryAction,
+          recommendedFix,
+          source,
+          nowIso,
+          nowIso,
+          incomingStatus === 'resolved' ? nowIso : null
+        );
+      }
+      accepted += 1;
+    }
+
+    // Keep diagnostics table strictly bounded at the 500 most recently seen fingerprints
+    db.prepare(
+      `DELETE FROM system_diagnostic_issues
+       WHERE fingerprint NOT IN (
+         SELECT fingerprint FROM system_diagnostic_issues
+         ORDER BY last_seen_at DESC
+         LIMIT 500
+       )`
+    ).run();
+
+    return { accepted };
+  });
+}
+
+export function resolveDiagnosticIssueByFingerprint(
+  fingerprint: string,
+  actorUid: string
+): boolean {
+  const cleanFp = scrubDiagText(fingerprint, 200);
+  if (!cleanFp) return false;
+  const db = getSqlDb();
+  const nowIso = new Date().toISOString();
+  const info = db
+    .prepare(
+      `UPDATE system_diagnostic_issues
+       SET status = 'resolved', resolved_at = ?
+       WHERE fingerprint = ?`
+    )
+    .run(nowIso, cleanFp);
+  if (info.changes > 0) {
+    appendAdminAuditLog({
+      actorUid,
+      actorHandle: 'admin',
+      action: 'diagnostic_issue_resolved',
+      targetType: 'system_diagnostic_issue',
+      targetId: cleanFp,
+      details: { resolvedAt: nowIso },
+    });
+    return true;
+  }
+  return false;
+}
+
+export function runSafeDiagnosticMaintenance(actorUid: string): {
+  prunedResolvedIssues: number;
+  walCheckpointExecuted: boolean;
+  protectedAssetsUntouched: true;
+  ranAt: string;
+} {
+  const db = getSqlDb();
+  const ranAt = new Date().toISOString();
+  const cutoffIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const pruned = db
+    .prepare(
+      `DELETE FROM system_diagnostic_issues
+       WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`
+    )
+    .run(cutoffIso);
+
+  let walCheckpointExecuted = false;
+  try {
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    walCheckpointExecuted = true;
+  } catch {
+    walCheckpointExecuted = false;
+  }
+
+  appendAdminAuditLog({
+    actorUid,
+    actorHandle: 'admin',
+    action: 'diagnostic_safe_maintenance',
+    targetType: 'system_diagnostics',
+    targetId: 'runtime',
+    details: {
+      prunedResolvedIssues: Number(pruned.changes || 0),
+      walCheckpointExecuted,
+      protectedAssetsUntouched: true,
+    },
+  });
+
+  return {
+    prunedResolvedIssues: Number(pruned.changes || 0),
+    walCheckpointExecuted,
+    protectedAssetsUntouched: true,
+    ranAt,
+  };
+}
+
+export function getAdminDiagnosticsOverview(runtimeMetrics: {
+  wsConnectedClients: number;
+  uptimeSec: number;
+  rssMb: number;
+  heapUsedMb: number;
+  heapTotalMb: number;
+  firebaseProjectConfigured: boolean;
+}) {
+  const db = getSqlDb();
+  const rows = db
+    .prepare(
+      `SELECT fingerprint, category, severity, component, message,
+              occurrence_count, recovery_attempts, recovery_successes, recovery_failures,
+              status, last_recovery_action, recommended_fix, source,
+              first_seen_at, last_seen_at, resolved_at
+       FROM system_diagnostic_issues
+       ORDER BY last_seen_at DESC
+       LIMIT 100`
+    )
+    .all() as SqlRow[];
+
+  const issues = rows.map((r) => ({
+    fingerprint: asStr(r.fingerprint),
+    category: asStr(r.category, 'api'),
+    severity: asStr(r.severity, 'warning'),
+    component: asStr(r.component, 'app'),
+    message: scrubDiagText(r.message, 320),
+    occurrenceCount: Number(r.occurrence_count) || 1,
+    recoveryAttempts: Number(r.recovery_attempts) || 0,
+    recoverySuccesses: Number(r.recovery_successes) || 0,
+    recoveryFailures: Number(r.recovery_failures) || 0,
+    status: asStr(r.status, 'open'),
+    lastRecoveryAction: scrubDiagText(r.last_recovery_action, 140),
+    recommendedFix: asStr(r.recommended_fix, SERVER_DIAG_FIXES.api),
+    source: asStr(r.source, 'client'),
+    firstSeenAt: asStr(r.first_seen_at),
+    lastSeenAt: asStr(r.last_seen_at),
+    resolvedAt: r.resolved_at ? asStr(r.resolved_at) : null,
+  }));
+
+  let openIssues = 0;
+  let regressedIssues = 0;
+  let criticalOpen = 0;
+  let totalOccurrences = 0;
+  let recoveryAttempts = 0;
+  let recoverySuccesses = 0;
+  const compCounts = new Map<string, number>();
+  const categoryOpen = new Map<string, number>();
+
+  for (const item of issues) {
+    const isActive = item.status === 'open' || item.status === 'recovering' || item.status === 'regressed';
+    if (isActive) {
+      openIssues += 1;
+      categoryOpen.set(item.category, (categoryOpen.get(item.category) ?? 0) + 1);
+      if (item.severity === 'critical') criticalOpen += 1;
+    }
+    if (item.status === 'regressed') regressedIssues += 1;
+    totalOccurrences += item.occurrenceCount;
+    recoveryAttempts += item.recoveryAttempts;
+    recoverySuccesses += item.recoverySuccesses;
+    compCounts.set(item.component, (compCounts.get(item.component) ?? 0) + item.occurrenceCount);
+  }
+
+  const recoverySuccessRate =
+    recoveryAttempts > 0 ? Math.round((recoverySuccesses / recoveryAttempts) * 100) : 100;
+
+  const serviceStatus = (cats: string[], configured = true): 'healthy' | 'degraded' | 'attention' => {
+    if (!configured) return 'attention';
+    const openCount = cats.reduce((sum, c) => sum + (categoryOpen.get(c) ?? 0), 0);
+    if (openCount >= 3) return 'attention';
+    if (openCount >= 1) return 'degraded';
+    return 'healthy';
+  };
+
+  let sqliteOk = true;
+  try {
+    db.prepare('SELECT 1 AS ok').get();
+  } catch {
+    sqliteOk = false;
+  }
+
+  const overallStatus: 'healthy' | 'degraded' | 'attention' =
+    !sqliteOk || criticalOpen > 0 || regressedIssues > 0
+      ? 'attention'
+      : openIssues > 3
+      ? 'degraded'
+      : 'healthy';
+
+  return {
+    generatedAt: new Date().toISOString(),
+    overallStatus,
+    services: [
+      { id: 'app', label: 'App Runtime', status: serviceStatus(['startup', 'crash', 'memory']) },
+      { id: 'api', label: 'API & SQLite', status: sqliteOk ? serviceStatus(['api']) : 'attention' },
+      {
+        id: 'firebase',
+        label: 'Firebase & Auth',
+        status: serviceStatus(['firebase', 'firestore', 'auth'], runtimeMetrics.firebaseProjectConfigured),
+      },
+      {
+        id: 'websocket',
+        label: 'WebSocket Live',
+        status: serviceStatus(['websocket', 'chat_delivery']),
+        detail: `${runtimeMetrics.wsConnectedClients} connected`,
+      },
+      {
+        id: 'video',
+        label: 'Video Delivery',
+        status: serviceStatus(['video_playback', 'video_buffering']),
+      },
+      { id: 'uploads', label: 'Media Uploads', status: serviceStatus(['upload']) },
+    ],
+    summary: {
+      totalIssues: issues.length,
+      openIssues,
+      regressedIssues,
+      criticalOpen,
+      totalOccurrences,
+      recoveryAttempts,
+      recoverySuccesses,
+      recoverySuccessRate,
+    },
+    performance: {
+      uptimeSec: runtimeMetrics.uptimeSec,
+      rssMb: runtimeMetrics.rssMb,
+      heapUsedMb: runtimeMetrics.heapUsedMb,
+      heapTotalMb: runtimeMetrics.heapTotalMb,
+      wsConnectedClients: runtimeMetrics.wsConnectedClients,
+    },
+    topComponents: Array.from(compCounts.entries())
+      .map(([component, count]) => ({ component, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6),
+    recurringIssues: issues.filter((i) => i.occurrenceCount >= 2 || i.status === 'regressed').slice(0, 20),
+    issues: issues.slice(0, 50),
+    protectionPolicy: {
+      autoSourceCodeEdits: false,
+      autoFinancialDataEdits: false,
+      autoUserContentEdits: false,
+      autoRulesEdits: false,
+      requiresBranchAndPrForFixes: true,
+    },
+  };
 }
 
 

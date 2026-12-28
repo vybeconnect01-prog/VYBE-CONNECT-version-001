@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { recordDiagnosticEvent } from './selfHealing';
 
 export enum OperationType {
   CREATE = 'create',
@@ -48,6 +49,16 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+  recordDiagnosticEvent({
+    category: 'firestore',
+    severity: isFirestoreOfflineError(error) ? 'warning' : 'error',
+    component: 'Firestore',
+    message: `${operationType} ${path ?? ''} ${errInfo.error}`,
+    recoveryStatus: isFirestoreOfflineError(error) ? 'recovering' : 'detected',
+    recoveryAction: isFirestoreOfflineError(error)
+      ? 'firestore_offline_fallback'
+      : 'firestore_error_captured',
+  });
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }

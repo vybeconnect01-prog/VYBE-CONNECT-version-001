@@ -23,6 +23,11 @@ import {
   OperationType,
 } from './firestoreError';
 import {
+  cachedDedupeRequest,
+  clearUserScopedPerfCaches,
+  recordFirestoreLatency,
+} from './perfMonitor';
+import {
   DEFAULT_ECONOMY_CONFIG,
   getTierSpecForCost,
   normalizeGiftRarity,
@@ -854,11 +859,20 @@ export async function addCommentIfRemoteVideo(
   videoId: string,
   authorUid: string,
   userHandle: string,
-  text: string
+  text: string,
+  options?: {
+    commentId?: string;
+    authorAvatarUrl?: string;
+    parentId?: string | null;
+    replyToHandle?: string | null;
+    replyToUid?: string | null;
+  }
 ) {
   const cleanVid = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
   if (!cleanVid || isSeedPostId(cleanVid)) return;
-  const commentId = cleanId('cmt');
+  const commentId = options?.commentId
+    ? options.commentId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128)
+    : cleanId('cmt');
   try {
     const videoRef = doc(db, 'videos', cleanVid);
     const snap = await getDoc(videoRef);
@@ -867,7 +881,16 @@ export async function addCommentIfRemoteVideo(
       videoId: cleanVid,
       authorUid,
       userHandle: userHandle.slice(0, 40),
+      ...(options?.authorAvatarUrl &&
+      !options.authorAvatarUrl.startsWith('blob:') &&
+      !options.authorAvatarUrl.startsWith('data:')
+        ? { authorAvatarUrl: options.authorAvatarUrl.slice(0, 1000) }
+        : {}),
       text: text.slice(0, 500),
+      ...(options?.parentId ? { parentId: options.parentId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) } : {}),
+      ...(options?.replyToHandle ? { replyToHandle: options.replyToHandle.slice(0, 40) } : {}),
+      ...(options?.replyToUid ? { replyToUid: options.replyToUid.slice(0, 128) } : {}),
+      likesCount: 0,
       createdAt: serverTimestamp(),
     });
   } catch (error) {
@@ -878,6 +901,85 @@ export async function addCommentIfRemoteVideo(
       error,
       OperationType.CREATE,
       `videos/${cleanVid}/comments/${commentId}`
+    );
+  }
+}
+
+export async function updateCommentIfRemoteVideo(
+  videoId: string,
+  commentId: string,
+  nextText: string
+) {
+  const cleanVid = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanCmt = commentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!cleanVid || !cleanCmt || isSeedPostId(cleanVid)) return;
+  try {
+    const ref = doc(db, 'videos', cleanVid, 'comments', cleanCmt);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await updateDoc(ref, {
+      text: nextText.trim().slice(0, 500),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `videos/${cleanVid}/comments/${cleanCmt}`
+    );
+  }
+}
+
+export async function deleteCommentIfRemoteVideo(
+  videoId: string,
+  commentId: string
+) {
+  const cleanVid = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanCmt = commentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!cleanVid || !cleanCmt || isSeedPostId(cleanVid)) return;
+  try {
+    const ref = doc(db, 'videos', cleanVid, 'comments', cleanCmt);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await deleteDoc(ref);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `videos/${cleanVid}/comments/${cleanCmt}`
+    );
+  }
+}
+
+export async function toggleCommentLikeIfRemoteVideo(
+  videoId: string,
+  commentId: string,
+  userId: string,
+  liked: boolean
+) {
+  const cleanVid = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanCmt = commentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!cleanVid || !cleanCmt || !userId || isSeedPostId(cleanVid)) return;
+  try {
+    const ref = doc(db, 'videos', cleanVid, 'comments', cleanCmt, 'likes', userId);
+    if (liked) {
+      await setDoc(ref, {
+        videoId: cleanVid,
+        commentId: cleanCmt,
+        uid: userId,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await deleteDoc(ref);
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    handleFirestoreError(
+      error,
+      liked ? OperationType.CREATE : OperationType.DELETE,
+      `videos/${cleanVid}/comments/${cleanCmt}/likes/${userId}`
     );
   }
 }
@@ -1806,22 +1908,33 @@ export async function loadLatestPublishedVideosFromFirestore(
   currentUid: string | null,
   maxCount = 100
 ): Promise<VybePost[]> {
-  try {
-    const netReady = await ensureFirestoreAuthTokenReady();
-    if (!netReady) return [];
-    const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
-    const vidQuery = query(
-      collection(db, 'videos'),
-      where('status', '==', 'published'),
-      limit(safeLimit)
-    );
-    const vidSnap = await getDocs(vidQuery);
-    return vidSnap.docs
-      .map((d) => mapFirestoreVideoDoc(d, currentUid))
-      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
-  } catch {
-    return [];
-  }
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
+  const cacheKey = `fs:videos:${currentUid || 'anon'}:${safeLimit}`;
+  return cachedDedupeRequest(cacheKey, 12_000, async () => {
+    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      const netReady = await ensureFirestoreAuthTokenReady();
+      if (!netReady) return [];
+      const vidQuery = query(
+        collection(db, 'videos'),
+        where('status', '==', 'published'),
+        limit(safeLimit)
+      );
+      const vidSnap = await getDocs(vidQuery);
+      recordFirestoreLatency(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs
+      );
+      return vidSnap.docs
+        .map((d) => mapFirestoreVideoDoc(d, currentUid))
+        .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+    } catch {
+      return [];
+    }
+  });
+}
+
+export function invalidatePublishedVideosCache(): void {
+  clearUserScopedPerfCaches('fs:videos:');
 }
 
 export async function loadUserAccountCollections(

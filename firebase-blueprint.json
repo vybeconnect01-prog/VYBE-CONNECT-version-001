@@ -80,14 +80,20 @@
     },
     "VideoComment": {
       "title": "VideoComment",
-      "description": "Comment on a short-form video.",
+      "description": "Comment or nested reply on a short-form video.",
       "type": "object",
       "properties": {
         "videoId": { "type": "string", "maxLength": 128 },
         "authorUid": { "type": "string", "maxLength": 128 },
         "userHandle": { "type": "string", "maxLength": 40 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 1000 },
         "text": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "parentId": { "type": ["string", "null"], "maxLength": 128 },
+        "replyToHandle": { "type": ["string", "null"], "maxLength": 40 },
+        "replyToUid": { "type": ["string", "null"], "maxLength": 128 },
+        "likesCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["videoId", "authorUid", "userHandle", "text", "createdAt"]
     },

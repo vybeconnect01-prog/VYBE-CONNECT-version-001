@@ -650,21 +650,38 @@ export function ProfileView({
             </button>
           </div>
 
-          {/* Profile Content Tabs: Posts, Videos, Reposts, Likes + Owner Private/Saved */}
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 mt-1">
+          {/* Profile Content Tabs: Posts, Videos, Reposts, Likes, Private, Saved */}
+          <div className="border-b border-white/10 mt-1">
             <div
               role="tablist"
               aria-label="Profile content sections"
-              className="flex items-center flex-1 overflow-x-auto no-scrollbar"
+              className="grid grid-cols-6 w-full items-stretch"
             >
-              {primaryTabs.map((t) => {
+              {[
+                ...primaryTabs,
+                {
+                  id: 'private' as ProfileTab,
+                  label: 'Private',
+                  count: privatePosts.length,
+                  icon: <Lock className="w-4 h-4 shrink-0" />,
+                },
+                {
+                  id: 'saved' as ProfileTab,
+                  label: 'Saved',
+                  count: savedPosts.length,
+                  icon: <Bookmark className="w-4 h-4 shrink-0" />,
+                },
+              ].map((t) => {
                 const active = profileTab === t.id;
                 return (
                   <button
                     key={t.id}
                     type="button"
                     role="tab"
+                    data-testid={`profile-tab-${t.id}`}
                     aria-selected={active}
+                    aria-label={`${t.label} (${t.count})`}
+                    title={`${t.label} (${t.count})`}
                     onClick={() => {
                       if ((t.id === 'posted' || t.id === 'videos') && active) {
                         setPostSort((s) => (s === 'latest' ? 'popular' : 'latest'));
@@ -672,58 +689,27 @@ export function ProfileView({
                         onSwitchProfileTab(t.id);
                       }
                     }}
-                    className={`relative flex-1 min-w-[74px] py-3 px-2 flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                    className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
                       active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
                     }`}
                   >
-                    {t.icon}
-                    <span>{t.label}</span>
-                    {t.count > 0 && (
-                      <span className="text-[10px] font-mono tabular-nums text-zinc-400">
-                        {t.count}
-                      </span>
-                    )}
+                    <span className="flex items-center justify-center">{t.icon}</span>
+                    <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
+                      {t.label}
+                    </span>
+                    <span
+                      className={`text-[9px] sm:text-[10px] font-mono tabular-nums leading-none ${
+                        active ? 'text-vybeCyan' : 'text-zinc-400'
+                      }`}
+                    >
+                      {t.count}
+                    </span>
                     {active && (
-                      <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan" />
+                      <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
                     )}
                   </button>
                 );
               })}
-
-              {/* Owner-only Private & Saved quick tabs preserved without clutter */}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={profileTab === 'private'}
-                aria-label={`Private posts (${privatePosts.length})`}
-                title={`Private (${privatePosts.length})`}
-                onClick={() => onSwitchProfileTab('private')}
-                className={`relative px-3 py-3 flex items-center justify-center transition cursor-pointer shrink-0 ${
-                  profileTab === 'private' ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
-                }`}
-              >
-                <Lock className="w-4 h-4" />
-                {profileTab === 'private' && (
-                  <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={profileTab === 'saved'}
-                aria-label={`Saved posts (${savedPosts.length})`}
-                title={`Saved (${savedPosts.length})`}
-                onClick={() => onSwitchProfileTab('saved')}
-                className={`relative px-3 py-3 flex items-center justify-center transition cursor-pointer shrink-0 ${
-                  profileTab === 'saved' ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
-                }`}
-              >
-                <Bookmark className="w-4 h-4" />
-                {profileTab === 'saved' && (
-                  <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
-                )}
-              </button>
             </div>
           </div>
 

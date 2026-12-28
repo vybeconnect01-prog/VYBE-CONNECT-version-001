@@ -182,12 +182,21 @@ service cloud.firestore {
 
     function isValidComment(data) {
       return data.keys().hasAll(['videoId', 'authorUid', 'userHandle', 'text', 'createdAt']) &&
-        data.keys().hasOnly(['videoId', 'authorUid', 'userHandle', 'text', 'createdAt']) &&
-        data.videoId is string && data.videoId.size() <= 128 &&
+        data.keys().hasOnly([
+          'videoId', 'authorUid', 'userHandle', 'authorAvatarUrl', 'text',
+          'parentId', 'replyToHandle', 'replyToUid', 'likesCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.videoId is string && data.videoId.size() >= 1 && data.videoId.size() <= 128 &&
         data.authorUid is string && data.authorUid == request.auth.uid &&
         data.userHandle is string && data.userHandle.size() >= 2 && data.userHandle.size() <= 40 &&
+        (!('authorAvatarUrl' in data) || (data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 1000)) &&
         data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
-        data.createdAt is timestamp;
+        (!('parentId' in data) || data.parentId == null || (data.parentId is string && data.parentId.size() >= 1 && data.parentId.size() <= 128)) &&
+        (!('replyToHandle' in data) || data.replyToHandle == null || (data.replyToHandle is string && data.replyToHandle.size() >= 2 && data.replyToHandle.size() <= 40)) &&
+        (!('replyToUid' in data) || data.replyToUid == null || (data.replyToUid is string && data.replyToUid.size() >= 1 && data.replyToUid.size() <= 128)) &&
+        (!('likesCount' in data) || (data.likesCount is int && data.likesCount >= 0)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidWallet(data) {
@@ -610,10 +619,41 @@ service cloud.firestore {
         allow create: if isValidId(videoId) && isValidId(commentId) && isAccountActive() &&
           isValidComment(incoming()) &&
           incoming().videoId == videoId &&
+          incoming().get('likesCount', 0) == 0 &&
           incoming().createdAt == request.time &&
-          exists(/databases/$(database)/documents/videos/$(videoId));
-        allow update: if false;
+          !('updatedAt' in incoming()) &&
+          exists(/databases/$(database)/documents/videos/$(videoId)) &&
+          (!('parentId' in incoming()) || incoming().parentId == null || exists(/databases/$(database)/documents/videos/$(videoId)/comments/$(incoming().parentId)));
+        allow update: if isValidId(videoId) && isValidId(commentId) && (
+          isAdmin() || (
+            isAccountActive() &&
+            existing().authorUid == request.auth.uid &&
+            incoming().authorUid == existing().authorUid &&
+            incoming().videoId == existing().videoId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().get('parentId', null) == existing().get('parentId', null) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']) &&
+            incoming().text is string && incoming().text.size() >= 1 && incoming().text.size() <= 500 &&
+            incoming().updatedAt == request.time
+          )
+        );
         allow delete: if isValidId(videoId) && isValidId(commentId) && (isAdmin() || (isVerifiedUser() && existing().authorUid == request.auth.uid));
+
+        match /likes/{userId} {
+          allow get: if isValidId(videoId) && isValidId(commentId) && isValidId(userId) && isSignedIn();
+          allow list: if isSignedIn();
+          allow create: if isValidId(videoId) && isValidId(commentId) && isValidId(userId) && isAccountActive() &&
+            isOwner(userId) &&
+            exists(/databases/$(database)/documents/videos/$(videoId)/comments/$(commentId)) &&
+            incoming().keys().hasAll(['videoId', 'commentId', 'uid', 'createdAt']) &&
+            incoming().keys().hasOnly(['videoId', 'commentId', 'uid', 'createdAt']) &&
+            incoming().videoId == videoId &&
+            incoming().commentId == commentId &&
+            incoming().uid == request.auth.uid &&
+            incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isValidId(videoId) && isValidId(commentId) && isValidId(userId) && isOwner(userId);
+        }
       }
 
       match /likes/{userId} {

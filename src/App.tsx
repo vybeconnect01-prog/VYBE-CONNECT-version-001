@@ -12,7 +12,6 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { ArrowLeft, Compass, Home, LayoutGrid, MessageCircle, Phone, PhoneOff, Plus, Search, User, UserPlus, Video } from 'lucide-react';
-import { CreatorStudioView } from './components/CreatorStudioView';
 import type {
   KycSubmitPayload,
   WithdrawalSubmitPayload,
@@ -24,36 +23,17 @@ import {
   DiscoveryPreferencesModal,
   WatchHistoryModal,
 } from './components/DiscoveryControlsModals';
-import { DiscoverView } from './components/DiscoverView';
-import { FriendsView } from './components/FriendsView';
 import {
   GlobalSearchBar,
   type SearchFilter,
   type SearchUserSelectionMeta,
 } from './components/GlobalSearchBar';
-import {
-  LeaderboardView,
-  WalletAndGiftStoreView,
-} from './components/EconomyAndCreatorViews';
-import { VybePremiumView } from './components/VybePremiumView';
 import { FeedView } from './components/FeedView';
 import { AppRefreshShell } from './components/AppRefreshShell';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
-
-const LazyGiftCelebrationOverlay = React.lazy(() =>
-  import('./components/GiftCelebrationOverlay').then((m) => ({
-    default: m.GiftCelebrationOverlay,
-  }))
-);
-import { InboxView } from './components/InboxView';
-import {
-  AdminDashboardView,
-  HelpAndSafetyView,
-  SettingsAndHelpView,
-} from './components/LegalSupportAdminViews';
-import { CommunitiesView, MatchView } from './components/MatchAndCommunities';
-import { CameraCreateStudio, SelectedStudioSound } from './components/CameraCreateStudio';
+import type { SelectedStudioSound } from './components/CameraCreateStudio';
+import type { ProfileViewerEntry } from './components/ProfileView';
 import {
   AuthOnboardingModal,
   CommentsDrawer,
@@ -64,8 +44,99 @@ import {
   TERMS_CONSENT_ERROR,
   TopUpModal,
 } from './components/Modals';
-import { ProfileView, ProfileViewerEntry } from './components/ProfileView';
-import { CreatorProfileView } from './components/CreatorProfileView';
+
+// Code-split heavy secondary views so the Home Feed & app shell render immediately
+const LazyGiftCelebrationOverlay = React.lazy(() =>
+  import('./components/GiftCelebrationOverlay').then((m) => ({
+    default: m.GiftCelebrationOverlay,
+  }))
+);
+const loadDiscoverView = () => import('./components/DiscoverView');
+const loadFriendsView = () => import('./components/FriendsView');
+const loadSoundsDiscoverView = () => import('./components/SoundsDiscoverView');
+const loadMatchAndCommunities = () => import('./components/MatchAndCommunities');
+const loadInboxView = () => import('./components/InboxView');
+const loadProfileView = () => import('./components/ProfileView');
+const loadCreatorProfileView = () => import('./components/CreatorProfileView');
+const loadCreatorStudioView = () => import('./components/CreatorStudioView');
+const loadEconomyAndCreatorViews = () => import('./components/EconomyAndCreatorViews');
+const loadVybePremiumView = () => import('./components/VybePremiumView');
+const loadLegalSupportAdminViews = () => import('./components/LegalSupportAdminViews');
+const loadCameraCreateStudio = () => import('./components/CameraCreateStudio');
+
+const DiscoverView = React.lazy(() =>
+  loadDiscoverView().then((m) => ({ default: m.DiscoverView }))
+);
+const FriendsView = React.lazy(() =>
+  loadFriendsView().then((m) => ({ default: m.FriendsView }))
+);
+const SoundsDiscoverView = React.lazy(() =>
+  loadSoundsDiscoverView().then((m) => ({ default: m.SoundsDiscoverView }))
+);
+const MatchView = React.lazy(() =>
+  loadMatchAndCommunities().then((m) => ({ default: m.MatchView }))
+);
+const CommunitiesView = React.lazy(() =>
+  loadMatchAndCommunities().then((m) => ({ default: m.CommunitiesView }))
+);
+const InboxView = React.lazy(() =>
+  loadInboxView().then((m) => ({ default: m.InboxView }))
+);
+const ProfileView = React.lazy(() =>
+  loadProfileView().then((m) => ({ default: m.ProfileView }))
+);
+const CreatorProfileView = React.lazy(() =>
+  loadCreatorProfileView().then((m) => ({ default: m.CreatorProfileView }))
+);
+const CreatorStudioView = React.lazy(() =>
+  loadCreatorStudioView().then((m) => ({ default: m.CreatorStudioView }))
+);
+const LeaderboardView = React.lazy(() =>
+  loadEconomyAndCreatorViews().then((m) => ({ default: m.LeaderboardView }))
+);
+const WalletAndGiftStoreView = React.lazy(() =>
+  loadEconomyAndCreatorViews().then((m) => ({ default: m.WalletAndGiftStoreView }))
+);
+const VybePremiumView = React.lazy(() =>
+  loadVybePremiumView().then((m) => ({ default: m.VybePremiumView }))
+);
+const AdminDashboardView = React.lazy(() =>
+  loadLegalSupportAdminViews().then((m) => ({ default: m.AdminDashboardView }))
+);
+const HelpAndSafetyView = React.lazy(() =>
+  loadLegalSupportAdminViews().then((m) => ({ default: m.HelpAndSafetyView }))
+);
+const SettingsAndHelpView = React.lazy(() =>
+  loadLegalSupportAdminViews().then((m) => ({ default: m.SettingsAndHelpView }))
+);
+const CameraCreateStudio = React.lazy(() =>
+  loadCameraCreateStudio().then((m) => ({ default: m.CameraCreateStudio }))
+);
+
+function SectionRouteFallback() {
+  return (
+    <div className="flex-1 h-full w-full flex flex-col items-center justify-center bg-obsidian p-6">
+      <div className="w-6 h-6 rounded-full border-2 border-vybePurple/35 border-t-vybeCyan animate-spin" />
+    </div>
+  );
+}
+
+function preloadSectionChunk(section: string): void {
+  if (section === 'discover' || section === 'recommendations') void loadDiscoverView();
+  else if (section === 'inbox') void loadInboxView();
+  else if (section === 'profile') void loadProfileView();
+  else if (section === 'friends') void loadFriendsView();
+  else if (section === 'sounds') void loadSoundsDiscoverView();
+  else if (section === 'match' || section === 'communities') void loadMatchAndCommunities();
+  else if (section === 'creator' || section === 'insights') void loadCreatorStudioView();
+  else if (section === 'wallet' || section === 'giftstore' || section === 'leaderboard') {
+    void loadEconomyAndCreatorViews();
+  } else if (section === 'premium') void loadVybePremiumView();
+  else if (section === 'create') void loadCameraCreateStudio();
+  else if (section === 'admin' || section === 'settings' || section === 'help' || section === 'legal') {
+    void loadLegalSupportAdminViews();
+  }
+}
 import {
   BiometricChallengeModal,
   BiometricSetupModal,
@@ -109,7 +180,19 @@ import {
   stopAllPlayback,
   unregisterMediaElement,
 } from './lib/mediaPlaybackManager';
-import { SoundsDiscoverView } from './components/SoundsDiscoverView';
+import {
+  clearUserScopedPerfCaches,
+  markAppShellMounted,
+  markFirstMeaningfulFeed,
+  recordApiLatency,
+  recordButtonFeedbackDone,
+  recordButtonFeedbackStart,
+  runWhenIdle,
+} from './lib/perfMonitor';
+import {
+  createWsReconnectController,
+  startSelfHealingMonitors,
+} from './lib/selfHealing';
 import {
   DEFAULT_PREMIUM_PLAN_CONFIG,
 } from './data/premiumConfig';
@@ -187,6 +270,9 @@ import {
   persistGiftEventAndWallet,
   persistVerifiedPaystackPurchase,
   publishVideoToFirestore,
+  toggleCommentLikeIfRemoteVideo,
+  updateCommentIfRemoteVideo,
+  deleteCommentIfRemoteVideo,
   updateVideoMediaUrlIfRemote,
   reconcileTransactionInFirestore,
   resolveUserInFirestore,
@@ -3173,115 +3259,130 @@ export default function App() {
     [fbUser, showToast, user.handle, user.name]
   );
 
-  // 1. Check server health, load catalog/economy config & recommendation ranking
+  // 1. Mark app shell mounted & defer non-critical config/catalog fetches so Home Feed + first video load first
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then(
-        (data: {
-          paystackConfigured?: boolean;
-          paypalConfigured?: boolean;
-          googlePlayBillingComingSoon?: boolean;
-        }) => {
-          setPaystackConfigured(Boolean(data.paystackConfigured));
-          setPaypalConfigured(Boolean(data.paypalConfigured));
-          setGooglePlayComingSoon(data.googlePlayBillingComingSoon !== false);
-        }
-      )
-      .catch(() => {
-        setPaystackConfigured(false);
-        setPaypalConfigured(false);
-        setGooglePlayComingSoon(true);
-      });
+    markAppShellMounted();
+    const cancelIdlePreload = runWhenIdle(() => {
+      // Warm frequently visited screen chunks in the background
+      preloadSectionChunk('discover');
+      preloadSectionChunk('inbox');
+      preloadSectionChunk('profile');
+    }, 1800);
 
-    fetch('/api/premium/config')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { planConfig?: PremiumPlanConfig } | null) => {
-        if (data?.planConfig) {
-          setPremiumPlanConfig(data.planConfig);
-        }
-      })
-      .catch(() => {
-        // Keep official default VYBE+ plan config
-      });
+    const cancelDeferredConfig = runWhenIdle(() => {
+      fetch('/api/health')
+        .then((r) => r.json())
+        .then(
+          (data: {
+            paystackConfigured?: boolean;
+            paypalConfigured?: boolean;
+            googlePlayBillingComingSoon?: boolean;
+          }) => {
+            setPaystackConfigured(Boolean(data.paystackConfigured));
+            setPaypalConfigured(Boolean(data.paypalConfigured));
+            setGooglePlayComingSoon(data.googlePlayBillingComingSoon !== false);
+          }
+        )
+        .catch(() => {
+          setPaystackConfigured(false);
+          setPaypalConfigured(false);
+          setGooglePlayComingSoon(true);
+        });
 
-    fetch('/api/catalog/economy')
-      .then((r) => r.json())
-      .then(
-        (data: {
-          coinPackages?: CoinPackage[];
-          giftCategories?: GiftCategoryConfig[];
-          gifts?: GiftTier[];
-        }) => {
-          if (Array.isArray(data.coinPackages) && data.coinPackages.length > 0) {
-            setCoinPackages(data.coinPackages);
+      fetch('/api/premium/config')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { planConfig?: PremiumPlanConfig } | null) => {
+          if (data?.planConfig) {
+            setPremiumPlanConfig(data.planConfig);
           }
-          if (Array.isArray(data.giftCategories) && data.giftCategories.length > 0) {
-            setGiftCategories(data.giftCategories);
-          }
-          if (Array.isArray(data.gifts) && data.gifts.length > 0) {
-            const overrideMap = new Map(data.gifts.map((g) => [g.id, g]));
-            const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
-            const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
-            for (const custom of data.gifts) {
-              if (!baseIds.has(custom.id)) merged.unshift(custom);
+        })
+        .catch(() => {
+          // Keep official default VYBE+ plan config
+        });
+
+      fetch('/api/catalog/economy')
+        .then((r) => r.json())
+        .then(
+          (data: {
+            coinPackages?: CoinPackage[];
+            giftCategories?: GiftCategoryConfig[];
+            gifts?: GiftTier[];
+          }) => {
+            if (Array.isArray(data.coinPackages) && data.coinPackages.length > 0) {
+              setCoinPackages(data.coinPackages);
             }
-            setGiftCatalog(merged);
+            if (Array.isArray(data.giftCategories) && data.giftCategories.length > 0) {
+              setGiftCategories(data.giftCategories);
+            }
+            if (Array.isArray(data.gifts) && data.gifts.length > 0) {
+              const overrideMap = new Map(data.gifts.map((g) => [g.id, g]));
+              const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
+              const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
+              for (const custom of data.gifts) {
+                if (!baseIds.has(custom.id)) merged.unshift(custom);
+              }
+              setGiftCatalog(merged);
+            }
           }
-        }
-      )
-      .catch(() => {
-        // Keep official default coin packages & gift universe
-      });
+        )
+        .catch(() => {
+          // Keep official default coin packages & gift universe
+        });
 
-    fetch('/api/sounds')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { sounds?: StoredPlatformSound[] } | null) => {
-        if (data && Array.isArray(data.sounds)) {
-          setStoredSounds(data.sounds);
-          const labels = data.sounds.map((s) => s.label).filter(Boolean);
-          if (labels.length > 0) {
-            setCustomSounds((prev) => Array.from(new Set([...labels, ...prev])));
+      fetch('/api/sounds')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { sounds?: StoredPlatformSound[] } | null) => {
+          if (data && Array.isArray(data.sounds)) {
+            setStoredSounds(data.sounds);
+            const labels = data.sounds.map((s) => s.label).filter(Boolean);
+            if (labels.length > 0) {
+              setCustomSounds((prev) => Array.from(new Set([...labels, ...prev])));
+            }
           }
-        }
-      })
-      .catch(() => {
-        // Keep default sounds offline
-      });
+        })
+        .catch(() => {
+          // Keep default sounds offline
+        });
 
-    void refreshMonetizationOverview(null);
+      void refreshMonetizationOverview(null);
 
-    loadGiftCatalogAndEconomyConfig()
-      .then(({ economyConfig: remoteCfg, giftOverrides }) => {
-        if (remoteCfg) {
-          setEconomyConfig({
-            ...DEFAULT_ECONOMY_CONFIG,
-            ...remoteCfg,
-            minGiftVc: Math.max(100, Math.min(50000, remoteCfg.minGiftVc ?? 100)),
-            maxGiftUsd: Math.min(500, Math.max(100, remoteCfg.maxGiftUsd ?? 500)),
-            highValueConfirmVc: Math.max(100, remoteCfg.highValueConfirmVc ?? 100),
-          });
-        }
-        if (giftOverrides.length > 0) {
-          const validOverrides = giftOverrides.filter(
-            (g) => g.costVc >= 100 && g.costVc <= 50000 && GIFT_CATEGORIES.includes(g.category)
-          );
-          if (validOverrides.length > 0) {
-            const overrideMap = new Map(
-              validOverrides.map((g) => [g.id, { ...g, rarity: normalizeGiftRarity(g.rarity) }])
+      loadGiftCatalogAndEconomyConfig()
+        .then(({ economyConfig: remoteCfg, giftOverrides }) => {
+          if (remoteCfg) {
+            setEconomyConfig({
+              ...DEFAULT_ECONOMY_CONFIG,
+              ...remoteCfg,
+              minGiftVc: Math.max(100, Math.min(50000, remoteCfg.minGiftVc ?? 100)),
+              maxGiftUsd: Math.min(500, Math.max(100, remoteCfg.maxGiftUsd ?? 500)),
+              highValueConfirmVc: Math.max(100, remoteCfg.highValueConfirmVc ?? 100),
+            });
+          }
+          if (giftOverrides.length > 0) {
+            const validOverrides = giftOverrides.filter(
+              (g) => g.costVc >= 100 && g.costVc <= 50000 && GIFT_CATEGORIES.includes(g.category)
             );
-            const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
-            const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
-            for (const custom of validOverrides) {
-              if (!baseIds.has(custom.id)) merged.unshift({ ...custom, rarity: normalizeGiftRarity(custom.rarity) });
+            if (validOverrides.length > 0) {
+              const overrideMap = new Map(
+                validOverrides.map((g) => [g.id, { ...g, rarity: normalizeGiftRarity(g.rarity) }])
+              );
+              const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
+              const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
+              for (const custom of validOverrides) {
+                if (!baseIds.has(custom.id)) merged.unshift({ ...custom, rarity: normalizeGiftRarity(custom.rarity) });
+              }
+              setGiftCatalog(merged);
             }
-            setGiftCatalog(merged);
           }
-        }
-      })
-      .catch(() => {
-        // Keep default master catalogue & config
-      });
+        })
+        .catch(() => {
+          // Keep default master catalogue & config
+        });
+    }, 900);
+
+    return () => {
+      cancelIdlePreload();
+      cancelDeferredConfig();
+    };
   }, []);
 
   const feedHydrationSeqRef = useRef(0);
@@ -3336,9 +3437,18 @@ export default function App() {
         repostedByMe?: boolean;
         comments: Array<{
           id: string;
+          authorUid?: string;
           userHandle: string;
+          authorAvatarUrl?: string;
           text: string;
+          parentId?: string | null;
+          replyToHandle?: string | null;
+          replyToUid?: string | null;
+          likesCount?: number;
+          likedByMe?: boolean;
           createdAt: string;
+          updatedAt?: string;
+          edited?: boolean;
         }>;
         createdAt: string;
       },
@@ -3415,12 +3525,30 @@ export default function App() {
         publishedAt: sp.createdAt,
         status: 'published',
         comments: Array.isArray(sp.comments)
-          ? sp.comments.map((c) => ({
-              id: c.id,
-              user: c.userHandle,
-              text: c.text,
-              time: 'Saved',
-            }))
+          ? sp.comments.map((c) => {
+              const isOfficial = isOfficialVybeAccount({
+                uid: c.authorUid,
+                handle: c.userHandle,
+              });
+              return {
+                id: c.id,
+                uid: c.authorUid || undefined,
+                user: c.userHandle,
+                authorAvatarUrl: c.authorAvatarUrl || undefined,
+                verified: isOfficial,
+                isOfficialAccount: isOfficial,
+                text: c.text,
+                time: c.createdAt ? new Date(c.createdAt).toLocaleString() : 'Saved',
+                createdAt: c.createdAt || undefined,
+                updatedAt: c.updatedAt || undefined,
+                edited: Boolean(c.edited || c.updatedAt),
+                parentId: c.parentId || null,
+                replyToHandle: c.replyToHandle || null,
+                replyToUid: c.replyToUid || null,
+                likesCount: Math.max(0, Number(c.likesCount ?? 0)),
+                likedByMe: Boolean(c.likedByMe),
+              };
+            })
           : [],
       };
     },
@@ -3495,12 +3623,14 @@ export default function App() {
             window.setTimeout(() => resolve([]), 6000);
           }),
         ]);
+        const feedFetchStartedAt = performance.now();
         try {
           postsRes = await fetch('/api/social/posts', {
             headers,
             cache: 'no-store',
             signal: controller.signal,
           });
+          recordApiLatency(performance.now() - feedFetchStartedAt);
         } finally {
           window.clearTimeout(timeoutId);
         }
@@ -3508,6 +3638,7 @@ export default function App() {
         if (seq !== feedHydrationSeqRef.current) {
           return { ok: true, addedCount: 0 };
         }
+        markFirstMeaningfulFeed();
 
         if (!postsRes.ok) {
           const msg =
@@ -5521,13 +5652,21 @@ export default function App() {
   useEffect(() => {
     let closedByCleanup = false;
     let reconnectTimer: number | null = null;
+    const wsReconnect = createWsReconnectController({
+      baseDelayMs: 1500,
+      maxDelayMs: 30_000,
+      maxConsecutiveFailures: 8,
+    });
 
     const connectWs = () => {
+      if (closedByCleanup) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef.current = socket;
 
       socket.onopen = () => {
+        wsReconnect.onConnected();
         setWsSocket(socket);
         socket.send(
           JSON.stringify({
@@ -6304,14 +6443,40 @@ export default function App() {
       socket.onclose = () => {
         setWsSocket((prev) => (prev === socket ? null : prev));
         if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connectWs, 3500);
+          const delay = wsReconnect.nextDelayMs();
+          if (delay !== null) {
+            reconnectTimer = window.setTimeout(connectWs, delay);
+          }
         }
       };
     };
 
+    const handleOnlineReconnect = () => {
+      if (closedByCleanup) return;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      wsReconnect.reset();
+      connectWs();
+    };
+
+    window.addEventListener('online', handleOnlineReconnect);
     connectWs();
+    const stopMonitors = startSelfHealingMonitors(async () => {
+      const current = auth.currentUser;
+      if (!current) return null;
+      try {
+        return await current.getIdToken();
+      } catch {
+        return null;
+      }
+    });
     return () => {
       closedByCleanup = true;
+      window.removeEventListener('online', handleOnlineReconnect);
+      stopMonitors();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
       setWsSocket(null);
@@ -7264,6 +7429,9 @@ export default function App() {
         text?: string;
         watchMs?: number;
         desiredState?: boolean;
+        parentId?: string | null;
+        replyToHandle?: string | null;
+        replyToUid?: string | null;
       }
     ) => {
       const current = auth.currentUser || fbUser;
@@ -7312,11 +7480,24 @@ export default function App() {
             likedByMe?: boolean;
             savedByMe?: boolean;
             repostedByMe?: boolean;
+            createdCommentId?: string;
+            resolvedParentId?: string | null;
+            resolvedReplyToHandle?: string | null;
+            resolvedReplyToUid?: string | null;
             comments?: Array<{
               id: string;
+              authorUid?: string;
               userHandle: string;
+              authorAvatarUrl?: string;
               text: string;
+              parentId?: string | null;
+              replyToHandle?: string | null;
+              replyToUid?: string | null;
+              likesCount?: number;
+              likedByMe?: boolean;
               createdAt: string;
+              updatedAt?: string;
+              edited?: boolean;
             }>;
           };
         };
@@ -7892,6 +8073,7 @@ export default function App() {
     setNeedsEmailVerification(false);
     setFbUser(null);
     clearWorkspaceAccessToken();
+    clearUserScopedPerfCaches();
     setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
     setLoginBiometricUnlocked(false);
     setBiometricSetupOpen(false);
@@ -8324,6 +8506,7 @@ export default function App() {
 
   // Feed Interactions
   const handleToggleLike = (postId: string) => {
+    const feedbackStart = recordButtonFeedbackStart();
     if (!(auth.currentUser || fbUser)) {
       setAuthModalOpen(true);
       showToast('Sign in to like posts', '🔒');
@@ -8356,6 +8539,7 @@ export default function App() {
         return prev;
       });
     }
+    recordButtonFeedbackDone(feedbackStart);
     void postAuthenticatedInteraction(postId, {
       action: 'like',
       desiredState: desiredLiked,
@@ -8722,7 +8906,68 @@ export default function App() {
     showToast('Vybe link copied to clipboard!', '🔗');
   };
 
-  const handleAddComment = async (postId: string, text: string) => {
+  const mapServerCommentsToVybe = useCallback(
+    (
+      rows: Array<{
+        id: string;
+        authorUid?: string;
+        userHandle: string;
+        authorAvatarUrl?: string;
+        text: string;
+        parentId?: string | null;
+        replyToHandle?: string | null;
+        replyToUid?: string | null;
+        likesCount?: number;
+        likedByMe?: boolean;
+        createdAt: string;
+        updatedAt?: string;
+        edited?: boolean;
+      }>
+    ) => {
+      const isCurrentOfficial = isOfficialVybeAccount({
+        uid: user.uid,
+        email: fbUser?.email,
+        emailVerified: fbUser?.emailVerified,
+      });
+      return rows.map((c) => {
+        const isSelf =
+          (Boolean(c.authorUid) && c.authorUid === user.uid) ||
+          c.userHandle.toLowerCase() === user.handle.toLowerCase();
+        const isOfficial = isSelf
+          ? isCurrentOfficial
+          : isOfficialVybeAccount({ uid: c.authorUid, handle: c.userHandle });
+        return {
+          id: c.id,
+          uid: c.authorUid || (isSelf ? user.uid : undefined),
+          user: c.userHandle,
+          authorAvatarUrl: c.authorAvatarUrl || (isSelf ? user.avatarUrl : undefined),
+          verified: isSelf ? Boolean(user.verified || isCurrentOfficial) : isOfficial,
+          isOfficialAccount: isOfficial,
+          text: c.text,
+          time: c.createdAt ? new Date(c.createdAt).toLocaleString() : 'Just now',
+          createdAt: c.createdAt || undefined,
+          updatedAt: c.updatedAt || undefined,
+          edited: Boolean(c.edited || c.updatedAt),
+          parentId: c.parentId || null,
+          replyToHandle: c.replyToHandle || null,
+          replyToUid: c.replyToUid || null,
+          likesCount: Math.max(0, Number(c.likesCount ?? 0)),
+          likedByMe: Boolean(c.likedByMe),
+        };
+      });
+    },
+    [user.uid, user.handle, user.avatarUrl, user.verified, fbUser?.email, fbUser?.emailVerified]
+  );
+
+  const handleAddComment = async (
+    postId: string,
+    text: string,
+    replyTarget?: {
+      parentId?: string | null;
+      replyToHandle?: string | null;
+      replyToUid?: string | null;
+    }
+  ) => {
     const activeAuthUser = auth.currentUser || fbUser;
     if (!activeAuthUser) {
       setAuthModalOpen(true);
@@ -8738,20 +8983,28 @@ export default function App() {
       emailVerified: fbUser?.emailVerified,
     });
     const prevCommentsSnapshot = posts.find((p) => p.id === postId)?.comments ?? [];
+    const nowIso = new Date().toISOString();
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
         const nextComments = [
+          ...p.comments,
           {
             id: tempId,
             uid: user.uid,
             user: user.handle,
+            authorAvatarUrl: user.avatarUrl || undefined,
             verified: Boolean(user.verified || isCurrentOfficial),
             isOfficialAccount: isCurrentOfficial,
             text: cleanText,
             time: 'Sending…',
+            createdAt: nowIso,
+            parentId: replyTarget?.parentId ?? null,
+            replyToHandle: replyTarget?.replyToHandle ?? null,
+            replyToUid: replyTarget?.replyToUid ?? null,
+            likesCount: 0,
+            likedByMe: false,
           },
-          ...p.comments,
         ];
         return { ...p, comments: nextComments };
       })
@@ -8760,6 +9013,9 @@ export default function App() {
     const serverRes = await postAuthenticatedInteraction(postId, {
       action: 'comment',
       text: cleanText,
+      parentId: replyTarget?.parentId ?? null,
+      replyToHandle: replyTarget?.replyToHandle ?? null,
+      replyToUid: replyTarget?.replyToUid ?? null,
     });
     if (!serverRes?.post) {
       // Roll back optimistic comment when backend rejects or network fails
@@ -8773,18 +9029,7 @@ export default function App() {
     }
 
     if (Array.isArray(serverRes.post.comments)) {
-      const confirmedComments = [...serverRes.post.comments].reverse().map((c) => {
-        const isSelf = c.userHandle.toLowerCase() === user.handle.toLowerCase();
-        return {
-          id: c.id,
-          uid: isSelf ? user.uid : undefined,
-          user: c.userHandle,
-          verified: isSelf ? Boolean(user.verified || isCurrentOfficial) : false,
-          isOfficialAccount: isSelf ? isCurrentOfficial : false,
-          text: c.text,
-          time: c.createdAt ? new Date(c.createdAt).toLocaleString() : 'Just now',
-        };
-      });
+      const confirmedComments = mapServerCommentsToVybe(serverRes.post.comments);
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId ? { ...p, comments: confirmedComments } : p
@@ -8806,7 +9051,264 @@ export default function App() {
     }
 
     if (fbUser?.emailVerified && !isSeedPostId(postId)) {
-      void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, cleanText);
+      void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, cleanText, {
+        commentId: serverRes.post.createdCommentId,
+        authorAvatarUrl: user.avatarUrl || undefined,
+        parentId: serverRes.post.resolvedParentId ?? replyTarget?.parentId ?? null,
+        replyToHandle: serverRes.post.resolvedReplyToHandle ?? replyTarget?.replyToHandle ?? null,
+        replyToUid: serverRes.post.resolvedReplyToUid ?? replyTarget?.replyToUid ?? null,
+      });
+    }
+  };
+
+  const handleToggleCommentLike = async (postId: string, commentId: string) => {
+    const activeAuthUser = auth.currentUser || fbUser;
+    if (!activeAuthUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to like comments', '🔒');
+      return;
+    }
+    if (!commentId || commentId.startsWith('c-temp-')) return;
+    const prevCommentsSnapshot = posts.find((p) => p.id === postId)?.comments ?? [];
+    const target = prevCommentsSnapshot.find((c) => c.id === commentId);
+    const nextLiked = !Boolean(target?.likedByMe);
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        return {
+          ...p,
+          comments: p.comments.map((c) => {
+            if (c.id !== commentId) return c;
+            const currentCount = Math.max(0, Number(c.likesCount ?? 0));
+            return {
+              ...c,
+              likedByMe: nextLiked,
+              likesCount: Math.max(0, currentCount + (nextLiked ? 1 : -1)),
+            };
+          }),
+        };
+      })
+    );
+    try {
+      const token = await activeAuthUser.getIdToken();
+      const res = await fetch(
+        `/api/social/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ desiredState: nextLiked }),
+        }
+      );
+      if (!res.ok) throw new Error('like_failed');
+      const data = (await res.json()) as {
+        liked?: boolean;
+        likesCount?: number;
+        comments?: Array<{
+          id: string;
+          authorUid?: string;
+          userHandle: string;
+          authorAvatarUrl?: string;
+          text: string;
+          parentId?: string | null;
+          replyToHandle?: string | null;
+          replyToUid?: string | null;
+          likesCount?: number;
+          likedByMe?: boolean;
+          createdAt: string;
+          updatedAt?: string;
+          edited?: boolean;
+        }>;
+      };
+      if (Array.isArray(data.comments)) {
+        const confirmed = mapServerCommentsToVybe(data.comments);
+        setPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, comments: confirmed } : p))
+        );
+      }
+      if (fbUser?.emailVerified && !isSeedPostId(postId)) {
+        void toggleCommentLikeIfRemoteVideo(
+          postId,
+          commentId,
+          fbUser.uid,
+          Boolean(data.liked ?? nextLiked)
+        );
+      }
+    } catch {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+        )
+      );
+      showToast('Could not update comment like.', '⚠️');
+    }
+  };
+
+  const handleEditComment = async (
+    postId: string,
+    commentId: string,
+    nextText: string
+  ): Promise<boolean> => {
+    const activeAuthUser = auth.currentUser || fbUser;
+    if (!activeAuthUser) {
+      setAuthModalOpen(true);
+      return false;
+    }
+    const cleanText = nextText.trim();
+    if (!cleanText) return false;
+    const prevCommentsSnapshot = posts.find((p) => p.id === postId)?.comments ?? [];
+    const nowIso = new Date().toISOString();
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        return {
+          ...p,
+          comments: p.comments.map((c) =>
+            c.id === commentId
+              ? { ...c, text: cleanText, updatedAt: nowIso, edited: true }
+              : c
+          ),
+        };
+      })
+    );
+    try {
+      const token = await activeAuthUser.getIdToken();
+      const res = await fetch(
+        `/api/social/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ text: cleanText }),
+        }
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+          )
+        );
+        showToast(err.error || 'Could not edit comment.', '⚠️');
+        return false;
+      }
+      const data = (await res.json()) as {
+        comments?: Array<{
+          id: string;
+          authorUid?: string;
+          userHandle: string;
+          authorAvatarUrl?: string;
+          text: string;
+          parentId?: string | null;
+          replyToHandle?: string | null;
+          replyToUid?: string | null;
+          likesCount?: number;
+          likedByMe?: boolean;
+          createdAt: string;
+          updatedAt?: string;
+          edited?: boolean;
+        }>;
+      };
+      if (Array.isArray(data.comments)) {
+        const confirmed = mapServerCommentsToVybe(data.comments);
+        setPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, comments: confirmed } : p))
+        );
+      }
+      if (fbUser?.emailVerified && !isSeedPostId(postId)) {
+        void updateCommentIfRemoteVideo(postId, commentId, cleanText);
+      }
+      return true;
+    } catch {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+        )
+      );
+      showToast('Could not edit comment.', '⚠️');
+      return false;
+    }
+  };
+
+  const handleDeleteComment = async (
+    postId: string,
+    commentId: string
+  ): Promise<boolean> => {
+    const activeAuthUser = auth.currentUser || fbUser;
+    if (!activeAuthUser) {
+      setAuthModalOpen(true);
+      return false;
+    }
+    const prevCommentsSnapshot = posts.find((p) => p.id === postId)?.comments ?? [];
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        return {
+          ...p,
+          comments: p.comments.filter(
+            (c) => c.id !== commentId && c.parentId !== commentId
+          ),
+        };
+      })
+    );
+    try {
+      const token = await activeAuthUser.getIdToken();
+      const res = await fetch(
+        `/api/social/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+          )
+        );
+        showToast(err.error || 'Could not delete comment.', '⚠️');
+        return false;
+      }
+      const data = (await res.json()) as {
+        comments?: Array<{
+          id: string;
+          authorUid?: string;
+          userHandle: string;
+          authorAvatarUrl?: string;
+          text: string;
+          parentId?: string | null;
+          replyToHandle?: string | null;
+          replyToUid?: string | null;
+          likesCount?: number;
+          likedByMe?: boolean;
+          createdAt: string;
+          updatedAt?: string;
+          edited?: boolean;
+        }>;
+      };
+      if (Array.isArray(data.comments)) {
+        const confirmed = mapServerCommentsToVybe(data.comments);
+        setPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, comments: confirmed } : p))
+        );
+      }
+      if (fbUser?.emailVerified && !isSeedPostId(postId)) {
+        void deleteCommentIfRemoteVideo(postId, commentId);
+      }
+      return true;
+    } catch {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId ? { ...p, comments: prevCommentsSnapshot } : p
+        )
+      );
+      showToast('Could not delete comment.', '⚠️');
+      return false;
     }
   };
 
@@ -11807,14 +12309,16 @@ export default function App() {
               </div>
             </header>
             <div className="flex-1 overflow-hidden">
-              <HelpAndSafetyView
-                initialTab="legal"
-                tickets={[]}
-                onSubmitTicket={() => {
-                  showToast('Please sign in first to submit a support ticket.', '🔐');
-                  setGuestViewingLegal(false);
-                }}
-              />
+              <Suspense fallback={<SectionRouteFallback />}>
+                <HelpAndSafetyView
+                  initialTab="legal"
+                  tickets={[]}
+                  onSubmitTicket={() => {
+                    showToast('Please sign in first to submit a support ticket.', '🔐');
+                    setGuestViewingLegal(false);
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         ) : (
@@ -12295,6 +12799,7 @@ export default function App() {
               onRefresh={() => handleRefreshAppSection(activeSection)}
               onDismissError={() => setSectionRefreshError(null)}
             >
+            <Suspense fallback={<SectionRouteFallback />}>
           {(activeSection === 'discover' || activeSection === 'recommendations') && (
             <DiscoverView
               initialTab={activeSection === 'recommendations' ? 'recommendations' : 'lounge'}
@@ -13086,6 +13591,7 @@ export default function App() {
               }
             />
           )}
+            </Suspense>
             </AppRefreshShell>
           )}
         </main>
@@ -13110,6 +13616,8 @@ export default function App() {
 
           <button
             type="button"
+            onPointerEnter={() => preloadSectionChunk('discover')}
+            onTouchStart={() => preloadSectionChunk('discover')}
             onClick={() => setActiveSection('discover')}
             className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
               activeSection === 'discover' || activeSection === 'recommendations'
@@ -13123,6 +13631,8 @@ export default function App() {
 
           <button
             type="button"
+            onPointerEnter={() => preloadSectionChunk('create')}
+            onTouchStart={() => preloadSectionChunk('create')}
             onClick={() => {
               setCreatePrefillTag('');
               setCreateModalOpen(true);
@@ -13139,6 +13649,8 @@ export default function App() {
 
           <button
             type="button"
+            onPointerEnter={() => preloadSectionChunk('inbox')}
+            onTouchStart={() => preloadSectionChunk('inbox')}
             onClick={() => handleOpenChatInbox()}
             className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
               activeSection === 'inbox'
@@ -13160,6 +13672,8 @@ export default function App() {
 
           <button
             type="button"
+            onPointerEnter={() => preloadSectionChunk('profile')}
+            onTouchStart={() => preloadSectionChunk('profile')}
             onClick={() => setActiveSection('profile')}
             className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
               activeSection === 'profile'
@@ -13195,8 +13709,15 @@ export default function App() {
       <CommentsDrawer
         post={activeCommentPost}
         userName={user.name}
+        currentUserUid={user.uid}
+        currentUserHandle={user.handle}
+        currentUserAvatarUrl={user.avatarUrl}
+        isAdmin={isAdmin}
         onClose={() => setCommentPostId(null)}
         onSubmitComment={handleAddComment}
+        onToggleCommentLike={handleToggleCommentLike}
+        onEditComment={handleEditComment}
+        onDeleteComment={handleDeleteComment}
       />
 
       <GiftTrayModal
@@ -13311,7 +13832,9 @@ export default function App() {
         </div>
       )}
 
-      <CameraCreateStudio
+      {createModalOpen && (
+        <Suspense fallback={null}>
+          <CameraCreateStudio
         open={createModalOpen}
         canAutoActivateCamera={Boolean(fbUser && user.ageVerified)}
         prefillTag={createPrefillTag}
@@ -13467,7 +13990,9 @@ export default function App() {
           setPreselectedStudioSound(null);
         }}
         onPublish={(payload) => handlePublishVybe(payload)}
-      />
+          />
+        </Suspense>
+      )}
 
       <EditProfileModal
         open={editProfileOpen}

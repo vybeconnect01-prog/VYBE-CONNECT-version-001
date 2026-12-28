@@ -1254,6 +1254,23 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'social_posts', 'max_quality', 'TEXT');
   ensureColumnExists(db, 'social_posts', 'renditions_json', 'TEXT');
   ensureColumnExists(db, 'post_comments', 'author_uid', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'post_comments', 'parent_id', 'TEXT');
+  ensureColumnExists(db, 'post_comments', 'reply_to_handle', 'TEXT');
+  ensureColumnExists(db, 'post_comments', 'reply_to_uid', 'TEXT');
+  ensureColumnExists(db, 'post_comments', 'author_avatar_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'post_comments', 'updated_at', 'TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_post_comments_parent
+      ON post_comments(post_id, parent_id, created_at ASC);
+    CREATE TABLE IF NOT EXISTS post_comment_likes (
+      comment_id TEXT NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+      uid TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (comment_id, uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_post_comment_likes_uid
+      ON post_comment_likes(uid);
+  `);
   ensureColumnExists(db, 'user_notifications', 'event_key', 'TEXT');
   ensureColumnExists(db, 'user_notifications', 'category', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'user_notifications', 'entity_type', 'TEXT');
@@ -1271,6 +1288,26 @@ export function getSqlDb(): DatabaseSync {
       ON user_notifications(uid, kind, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_profile_views_viewer_target
       ON profile_views(viewer_uid, target_uid, created_at DESC);
+    CREATE TABLE IF NOT EXISTS system_diagnostic_issues (
+      fingerprint TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'warning',
+      component TEXT NOT NULL,
+      message TEXT NOT NULL,
+      occurrence_count INTEGER NOT NULL DEFAULT 1,
+      recovery_attempts INTEGER NOT NULL DEFAULT 0,
+      recovery_successes INTEGER NOT NULL DEFAULT 0,
+      recovery_failures INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      last_recovery_action TEXT NOT NULL DEFAULT '',
+      recommended_fix TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'client',
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_diag_issues_status_seen
+      ON system_diagnostic_issues(status, last_seen_at DESC);
   `);
 
   dbInstance = db;

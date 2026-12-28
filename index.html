@@ -18,15 +18,57 @@
     <meta property="og:image" content="/pwa-512x512.png?v=2" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://firebasestorage.googleapis.com" crossorigin />
+    <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
+    <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      rel="preload"
+      as="style"
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
-      rel="stylesheet"
+      onload="this.onload=null;this.rel='stylesheet'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
+    <style>
+      /* Instant obsidian app shell rendered before JS bundle hydrates */
+      .vybe-boot-shell{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:space-between;background:radial-gradient(circle at 50% 30%,rgba(160,32,240,.14),#050507 62%);color:#fafafa;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
+      .vybe-boot-top{display:flex;align-items:center;justify-content:center;gap:18px;padding:max(18px,env(safe-area-inset-top)) 16px 8px;font-size:13px;font-weight:700;opacity:.65}
+      .vybe-boot-center{display:flex;flex-direction:column;align-items:center;gap:12px}
+      .vybe-boot-mark{font-size:20px;font-weight:800;letter-spacing:-.02em}
+      .vybe-boot-mark span{color:#00e5ff}
+      .vybe-boot-ring{width:24px;height:24px;border-radius:999px;border:2px solid rgba(160,32,240,.35);border-top-color:#00e5ff;animation:vybe-spin .75s linear infinite}
+      .vybe-boot-nav{display:flex;align-items:center;justify-content:space-around;padding:12px 12px max(12px,env(safe-area-inset-bottom));border-top:1px solid rgba(255,255,255,.08);background:rgba(10,10,16,.9)}
+      .vybe-boot-dot{width:22px;height:22px;border-radius:8px;background:rgba(255,255,255,.08)}
+      @keyframes vybe-spin{to{transform:rotate(360deg)}}
+    </style>
   </head>
   <body class="bg-[#050507] text-[#FAFAFA] antialiased selection:bg-[#A020F0]/35 selection:text-white">
-    <div id="root"></div>
+    <div id="root">
+      <div class="vybe-boot-shell" aria-label="Loading Vybe Connect">
+        <div class="vybe-boot-top">
+          <span>Following</span>
+          <span style="color:#fff">For You</span>
+          <span>Trending</span>
+        </div>
+        <div class="vybe-boot-center">
+          <div class="vybe-boot-mark"><em>VYBE</em> <span>CONNECT</span></div>
+          <div class="vybe-boot-ring"></div>
+        </div>
+        <div class="vybe-boot-nav">
+          <div class="vybe-boot-dot"></div>
+          <div class="vybe-boot-dot"></div>
+          <div class="vybe-boot-dot" style="width:36px;background:linear-gradient(90deg,#a020f0,#00e5ff)"></div>
+          <div class="vybe-boot-dot"></div>
+          <div class="vybe-boot-dot"></div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

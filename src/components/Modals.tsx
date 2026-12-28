@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AtSign,
@@ -13,6 +13,7 @@ import {
   Fingerprint,
   Gem,
   Globe,
+  Heart,
   Link2,
   Loader2,
   Lock,
@@ -69,6 +70,7 @@ import {
   GiftRarity,
   GiftTier,
   UserProfile,
+  VybeComment,
   VybePost,
 } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
@@ -79,30 +81,368 @@ const LazyGift3DPreview = React.lazy(() =>
   import('./Gift3DPreview').then((m) => ({ default: m.Gift3DPreview }))
 );
 
-/* 1. COMMENTS DRAWER */
+/* 1. COMMENTS DRAWER (TikTok-style Nested Replies) */
+interface ReplyTargetState {
+  commentId: string;
+  parentId: string;
+  userHandle: string;
+  uid?: string;
+}
+
 interface CommentsDrawerProps {
   post: VybePost | null;
   userName: string;
+  currentUserUid?: string;
+  currentUserHandle?: string;
+  currentUserAvatarUrl?: string;
+  isAdmin?: boolean;
   onClose: () => void;
-  onSubmitComment: (postId: string, text: string) => void;
+  onSubmitComment: (
+    postId: string,
+    text: string,
+    replyTarget?: {
+      parentId?: string | null;
+      replyToHandle?: string | null;
+      replyToUid?: string | null;
+    }
+  ) => void | Promise<unknown>;
+  onToggleCommentLike?: (postId: string, commentId: string) => void | Promise<unknown>;
+  onEditComment?: (postId: string, commentId: string, nextText: string) => Promise<boolean> | boolean;
+  onDeleteComment?: (postId: string, commentId: string) => Promise<boolean> | boolean;
+}
+
+const PARENT_COMMENTS_PAGE_SIZE = 20;
+const REPLIES_PREVIEW_STEP = 10;
+
+function formatCommentTime(timeStr?: string, createdAt?: string): string {
+  const source = createdAt || timeStr || '';
+  if (!source) return 'Just now';
+  if (source === 'Sending…' || source === 'Just now' || source === 'Saved') return source;
+  const dt = new Date(source);
+  if (Number.isNaN(dt.getTime())) return source;
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d`;
+  return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
 export function CommentsDrawer({
   post,
   userName,
+  currentUserUid,
+  currentUserHandle,
+  currentUserAvatarUrl,
+  isAdmin = false,
   onClose,
   onSubmitComment,
+  onToggleCommentLike,
+  onEditComment,
+  onDeleteComment,
 }: CommentsDrawerProps) {
   const [text, setText] = useState('');
+  const [replyTarget, setReplyTarget] = useState<ReplyTargetState | null>(null);
+  const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
+  const [visibleRepliesCount, setVisibleRepliesCount] = useState<Record<string, number>>({});
+  const [visibleParentsCount, setVisibleParentsCount] = useState(PARENT_COMMENTS_PAGE_SIZE);
+  const [submitting, setSubmitting] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const submitLockRef = useRef(false);
+
+  useEffect(() => {
+    setText('');
+    setReplyTarget(null);
+    setExpandedThreads({});
+    setVisibleRepliesCount({});
+    setVisibleParentsCount(PARENT_COMMENTS_PAGE_SIZE);
+    setEditingId(null);
+    setEditingText('');
+    setConfirmDeleteId(null);
+  }, [post?.id]);
 
   if (!post) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const allComments = post.comments ?? [];
+  const parentComments: VybeComment[] = [];
+  const repliesByParent = new Map<string, VybeComment[]>();
+
+  for (const c of allComments) {
+    if (c.parentId) {
+      const list = repliesByParent.get(c.parentId) ?? [];
+      list.push(c);
+      repliesByParent.set(c.parentId, list);
+    } else {
+      parentComments.push(c);
+    }
+  }
+
+  // Chronological ordering (oldest -> newest) for both parents and nested replies
+  const sortChronologically = (a: VybeComment, b: VybeComment) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : NaN;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : NaN;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb;
+    return 0;
+  };
+  const sortedParents = [...parentComments].sort(sortChronologically);
+  for (const [pid, list] of repliesByParent.entries()) {
+    repliesByParent.set(pid, [...list].sort(sortChronologically));
+  }
+
+  const visibleParents = sortedParents.slice(0, visibleParentsCount);
+  const remainingParents = Math.max(0, sortedParents.length - visibleParents.length);
+
+  const canModifyComment = (c: VybeComment): boolean => {
+    if (isAdmin) return true;
+    if (currentUserUid && c.uid && c.uid === currentUserUid) return true;
+    if (
+      currentUserHandle &&
+      c.user.toLowerCase() === currentUserHandle.toLowerCase() &&
+      !c.id.startsWith('c-temp-')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const handleStartReply = (c: VybeComment, rootParentId: string) => {
+    setEditingId(null);
+    setConfirmDeleteId(null);
+    setReplyTarget({
+      commentId: c.id,
+      parentId: rootParentId,
+      userHandle: c.user,
+      uid: c.uid,
+    });
+    setExpandedThreads((prev) => ({ ...prev, [rootParentId]: true }));
+    window.setTimeout(() => inputRef.current?.focus(), 30);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = text.trim();
-    if (!trimmed) return;
-    onSubmitComment(post.id, trimmed);
+    if (!trimmed || submitLockRef.current || submitting) return;
+    submitLockRef.current = true;
+    setSubmitting(true);
+    const activeReply = replyTarget;
     setText('');
+    setReplyTarget(null);
+    if (activeReply) {
+      setExpandedThreads((prev) => ({ ...prev, [activeReply.parentId]: true }));
+    }
+    try {
+      await Promise.resolve(
+        onSubmitComment(
+          post.id,
+          trimmed,
+          activeReply
+            ? {
+                parentId: activeReply.parentId,
+                replyToHandle: activeReply.userHandle,
+                replyToUid: activeReply.uid ?? null,
+              }
+            : undefined
+        )
+      );
+    } finally {
+      submitLockRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveEdit = async (commentId: string) => {
+    const trimmed = editingText.trim();
+    if (!trimmed || !onEditComment || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const ok = await Promise.resolve(onEditComment(post.id, commentId, trimmed));
+      if (ok) {
+        setEditingId(null);
+        setEditingText('');
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDelete = async (commentId: string) => {
+    if (!onDeleteComment || deletingId) return;
+    setDeletingId(commentId);
+    try {
+      await Promise.resolve(onDeleteComment(post.id, commentId));
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const renderCommentRow = (c: VybeComment, rootParentId: string, isReply = false) => {
+    const isEditing = editingId === c.id;
+    const isConfirmingDelete = confirmDeleteId === c.id;
+    const modifiable = canModifyComment(c) && !c.id.startsWith('c-temp-');
+    const likesCount = Math.max(0, Number(c.likesCount ?? 0));
+
+    return (
+      <div
+        key={c.id}
+        data-testid={isReply ? `comment-reply-${c.id}` : `comment-item-${c.id}`}
+        className={`flex items-start gap-2.5 ${isReply ? 'py-1' : ''}`}
+      >
+        <UserAvatar
+          uid={c.uid}
+          handle={c.user}
+          name={c.user}
+          src={c.authorAvatarUrl}
+          sizeClass={isReply ? 'w-6 h-6' : 'w-8 h-8'}
+        />
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            <span className="inline-flex items-center gap-1 min-w-0">
+              <span className={`${isReply ? 'text-[11px]' : 'text-xs'} font-bold text-zinc-200 truncate`}>
+                {c.user}
+              </span>
+              {isOfficialVybeAccount({ uid: c.uid, handle: c.user }) && (
+                <VerifiedBadge size="xs" isOfficial />
+              )}
+            </span>
+            {c.replyToHandle && isReply && (
+              <span className="text-[10px] font-semibold text-vybeCyan truncate">
+                ▸ {c.replyToHandle}
+              </span>
+            )}
+            <span className="text-[10px] text-zinc-500 shrink-0">
+              {formatCommentTime(c.time, c.createdAt)}
+              {c.edited ? ' · edited' : ''}
+            </span>
+          </div>
+
+          {isEditing ? (
+            <div className="mt-1.5 space-y-1.5">
+              <input
+                type="text"
+                value={editingText}
+                onChange={(e) => setEditingText(e.target.value)}
+                maxLength={500}
+                autoFocus
+                aria-label="Edit comment"
+                className="w-full bg-card border border-vybeCyan/60 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingEdit || !editingText.trim()}
+                  onClick={() => void handleSaveEdit(c.id)}
+                  className="px-2.5 py-1 rounded-full bg-vybeCyan text-obsidian font-bold text-[10px] cursor-pointer disabled:opacity-50"
+                >
+                  {savingEdit ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(null);
+                    setEditingText('');
+                  }}
+                  className="px-2.5 py-1 rounded-full bg-white/10 text-zinc-300 font-semibold text-[10px] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className={`${isReply ? 'text-[11px]' : 'text-xs'} text-white mt-0.5 leading-relaxed break-words`}>
+              {c.text}
+            </p>
+          )}
+
+          {!isEditing && (
+            <div className="flex items-center gap-3.5 mt-1">
+              <button
+                type="button"
+                data-testid={`comment-reply-btn-${c.id}`}
+                onClick={() => handleStartReply(c, rootParentId)}
+                className="text-[11px] font-semibold text-zinc-400 hover:text-vybeCyan transition cursor-pointer"
+              >
+                Reply
+              </button>
+
+              {modifiable && onEditComment && (
+                <button
+                  type="button"
+                  data-testid={`comment-edit-btn-${c.id}`}
+                  onClick={() => {
+                    setConfirmDeleteId(null);
+                    setEditingId(c.id);
+                    setEditingText(c.text);
+                  }}
+                  className="text-[11px] font-semibold text-zinc-400 hover:text-white transition cursor-pointer"
+                >
+                  Edit
+                </button>
+              )}
+
+              {modifiable && onDeleteComment && !isConfirmingDelete && (
+                <button
+                  type="button"
+                  data-testid={`comment-delete-btn-${c.id}`}
+                  onClick={() => setConfirmDeleteId(c.id)}
+                  className="text-[11px] font-semibold text-zinc-500 hover:text-rose-400 transition cursor-pointer"
+                >
+                  Delete
+                </button>
+              )}
+
+              {isConfirmingDelete && (
+                <span className="inline-flex items-center gap-1.5 text-[10px]">
+                  <button
+                    type="button"
+                    disabled={deletingId === c.id}
+                    onClick={() => void handleConfirmDelete(c.id)}
+                    className="text-rose-400 font-bold hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                  >
+                    {deletingId === c.id ? 'Deleting…' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(null)}
+                    className="text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Like button on right side of comment/reply */}
+        <button
+          type="button"
+          data-testid={`comment-like-btn-${c.id}`}
+          onClick={() => onToggleCommentLike?.(post.id, c.id)}
+          aria-label={c.likedByMe ? 'Unlike comment' : 'Like comment'}
+          className="flex flex-col items-center justify-center gap-0.5 pt-0.5 px-1 text-zinc-400 hover:text-vybePink transition cursor-pointer shrink-0"
+        >
+          <Heart
+            className={`w-3.5 h-3.5 ${
+              c.likedByMe ? 'text-vybePink fill-vybePink' : ''
+            }`}
+          />
+          {likesCount > 0 && (
+            <span className="text-[9px] font-mono tabular-nums text-zinc-400">
+              {likesCount}
+            </span>
+          )}
+        </button>
+      </div>
+    );
   };
 
   return (
@@ -113,11 +453,11 @@ export function CommentsDrawer({
       aria-label="Comments"
     >
       <div className="flex-1 lg:hidden" onClick={onClose} />
-      <div className="glass-strong rounded-t-3xl lg:rounded-3xl w-full lg:max-w-md h-[68vh] lg:h-[540px] flex flex-col p-5 animate-slide-up border border-white/10">
+      <div className="glass-strong rounded-t-3xl lg:rounded-3xl w-full lg:max-w-md h-[72vh] lg:h-[580px] flex flex-col p-4 sm:p-5 animate-slide-up border border-white/10">
         <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-3 lg:hidden" />
         <div className="flex items-center justify-between pb-3 border-b border-white/10">
           <h3 className="font-display font-bold text-sm text-white font-mono tabular-nums">
-            {post.comments.length} Comments
+            {allComments.length} {allComments.length === 1 ? 'Comment' : 'Comments'}
           </h3>
           <button
             type="button"
@@ -129,56 +469,148 @@ export function CommentsDrawer({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto no-scrollbar py-3 space-y-3.5">
-          {post.comments.length === 0 ? (
+        <div className="flex-1 overflow-y-auto no-scrollbar py-3 space-y-4">
+          {sortedParents.length === 0 ? (
             <p className="text-xs text-zinc-500 text-center py-10">
               No comments yet — start the conversation!
             </p>
           ) : (
-            post.comments.map((c) => (
-              <div key={c.id} className="flex items-start gap-2.5">
-                <UserAvatar
-                  uid={c.uid}
-                  handle={c.user}
-                  name={c.user}
-                  sizeClass="w-8 h-8"
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="inline-flex items-center gap-1 min-w-0">
-                      <span className="text-xs font-bold text-zinc-300 truncate">{c.user}</span>
-                      {isOfficialVybeAccount({ uid: c.uid, handle: c.user }) && (
-                        <VerifiedBadge size="xs" isOfficial />
-                      )}
-                    </span>
-                    <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
+            <>
+              {visibleParents.map((parent) => {
+                const threadReplies = repliesByParent.get(parent.id) ?? [];
+                const isExpanded = Boolean(expandedThreads[parent.id]);
+                const shownLimit = visibleRepliesCount[parent.id] ?? REPLIES_PREVIEW_STEP;
+                const visibleReplies = isExpanded ? threadReplies.slice(0, shownLimit) : [];
+                const remainingReplies = Math.max(0, threadReplies.length - visibleReplies.length);
+
+                return (
+                  <div key={parent.id} className="space-y-2">
+                    {renderCommentRow(parent, parent.id, false)}
+
+                    {threadReplies.length > 0 && (
+                      <div className="ml-10 space-y-2">
+                        {isExpanded && (
+                          <div className="pl-3 border-l border-white/10 space-y-2.5">
+                            {visibleReplies.map((rep) => renderCommentRow(rep, parent.id, true))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-4">
+                          {!isExpanded ? (
+                            <button
+                              type="button"
+                              data-testid={`view-replies-btn-${parent.id}`}
+                              onClick={() =>
+                                setExpandedThreads((prev) => ({ ...prev, [parent.id]: true }))
+                              }
+                              className="inline-flex items-center gap-1.5 text-[11px] font-bold text-zinc-400 hover:text-vybeCyan transition cursor-pointer"
+                            >
+                              <span className="w-5 h-px bg-zinc-600" />
+                              <span>
+                                View {threadReplies.length}{' '}
+                                {threadReplies.length === 1 ? 'reply' : 'replies'}
+                              </span>
+                            </button>
+                          ) : (
+                            <>
+                              {remainingReplies > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setVisibleRepliesCount((prev) => ({
+                                      ...prev,
+                                      [parent.id]: (prev[parent.id] ?? REPLIES_PREVIEW_STEP) + REPLIES_PREVIEW_STEP,
+                                    }))
+                                  }
+                                  className="text-[11px] font-bold text-vybeCyan hover:underline cursor-pointer"
+                                >
+                                  View {remainingReplies} more{' '}
+                                  {remainingReplies === 1 ? 'reply' : 'replies'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedThreads((prev) => ({ ...prev, [parent.id]: false }))
+                                }
+                                className="text-[11px] font-semibold text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                              >
+                                Hide replies
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <p className="text-xs text-white mt-0.5 leading-relaxed">{c.text}</p>
+                );
+              })}
+
+              {remainingParents > 0 && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleParentsCount((prev) => prev + PARENT_COMMENTS_PAGE_SIZE)}
+                    className="px-4 py-1.5 rounded-full bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-bold text-vybeCyan transition cursor-pointer"
+                  >
+                    Load more comments ({remainingParents} remaining)
+                  </button>
                 </div>
-              </div>
-            ))
+              )}
+            </>
           )}
         </div>
 
-        <form
-          onSubmit={handleSubmit}
-          className="pt-3 border-t border-white/10 flex items-center gap-2"
-        >
-          <UserAvatar name={userName} sizeClass="w-8 h-8" />
-          <input
-            type="text"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder="Add a comment to this Vybe..."
-            className="flex-1 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
-          />
-          <button
-            type="submit"
-            className="min-h-[40px] px-4 py-2 rounded-full bg-vybePurple text-white font-extrabold text-xs hover:brightness-110 transition cursor-pointer"
-          >
-            Post
-          </button>
-        </form>
+        <div className="pt-2.5 border-t border-white/10 space-y-2">
+          {replyTarget && (
+            <div
+              data-testid="replying-to-banner"
+              className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white/6 border border-white/10 text-[11px]"
+            >
+              <span className="text-zinc-300 truncate">
+                Replying to <span className="font-bold text-vybeCyan">{replyTarget.userHandle}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setReplyTarget(null)}
+                aria-label="Cancel reply"
+                className="text-zinc-400 hover:text-white cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="flex items-center gap-2">
+            <UserAvatar
+              uid={currentUserUid}
+              handle={currentUserHandle}
+              name={userName}
+              src={currentUserAvatarUrl}
+              sizeClass="w-8 h-8"
+            />
+            <input
+              ref={inputRef}
+              type="text"
+              value={text}
+              maxLength={500}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={
+                replyTarget
+                  ? `Reply to ${replyTarget.userHandle}...`
+                  : 'Add a comment to this Vybe...'
+              }
+              className="flex-1 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+            />
+            <button
+              type="submit"
+              disabled={submitting || !text.trim()}
+              className="min-h-[40px] px-4 py-2 rounded-full bg-vybePurple text-white font-extrabold text-xs hover:brightness-110 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {submitting ? 'Sending…' : 'Post'}
+            </button>
+          </form>
+        </div>
       </div>
     </div>
   );

@@ -145,6 +145,10 @@ import {
   incrementStoredSoundUses,
   insertWalletTransaction,
   interactServerSocialPost,
+  toggleServerCommentLike,
+  editServerSocialComment,
+  deleteServerSocialComment,
+  listServerSocialCommentsPaginated,
   isSecurityAccountLocked,
   listAdminAuditLogs,
   listAdminWithdrawalsOverview,
@@ -224,6 +228,10 @@ import {
   updateModerationReportStatus,
   updatePayoutReceiptStatus,
   updatePremiumPlanConfig,
+  upsertDiagnosticIssues,
+  resolveDiagnosticIssueByFingerprint,
+  runSafeDiagnosticMaintenance,
+  getAdminDiagnosticsOverview,
   updatePremiumPreferences,
   updateStoredSoundMetadata,
   upsertBiometricProfileRecord,
@@ -3145,6 +3153,18 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const acctRecord = getUserAccountByUid(uid);
+      const parentIdParam =
+        action === 'comment' && typeof req.body?.parentId === 'string' && req.body.parentId.trim()
+          ? req.body.parentId.trim()
+          : null;
+      const replyToHandleParam =
+        action === 'comment' && typeof req.body?.replyToHandle === 'string' && req.body.replyToHandle.trim()
+          ? req.body.replyToHandle.trim()
+          : null;
+      const replyToUidParam =
+        action === 'comment' && typeof req.body?.replyToUid === 'string' && req.body.replyToUid.trim()
+          ? req.body.replyToUid.trim()
+          : null;
       const updated = interactServerSocialPost(
         postId,
         action,
@@ -3154,6 +3174,9 @@ export async function startServer(options?: StartServerOptions) {
           actorUid: uid,
           watchMs: typeof req.body?.watchMs === 'number' ? req.body.watchMs : undefined,
           desiredState: typeof req.body?.desiredState === 'boolean' ? req.body.desiredState : undefined,
+          parentId: parentIdParam,
+          replyToHandle: replyToHandleParam,
+          replyToUid: replyToUidParam,
         }
       );
       if (!updated) {
@@ -3217,22 +3240,24 @@ export async function startServer(options?: StartServerOptions) {
             updated.comments && updated.comments.length > 0
               ? updated.comments[updated.comments.length - 1]
               : undefined;
-          const commentId = latestComment?.id || `${Date.now()}`;
+          const commentId = updated.createdCommentId || latestComment?.id || `${Date.now()}`;
           const preview = commentText.slice(0, 120);
           const replyToHandle =
-            typeof req.body?.replyToHandle === 'string'
+            updated.resolvedReplyToHandle ||
+            (typeof req.body?.replyToHandle === 'string'
               ? req.body.replyToHandle.trim()
-              : '';
+              : '');
           const replyToAcct = replyToHandle ? getUserAccountByHandle(replyToHandle) : undefined;
+          const replyRecipientUid = updated.resolvedReplyToUid || replyToAcct?.uid || '';
           const notifiedUids = new Set<string>();
 
-          if (replyToAcct?.uid && replyToAcct.uid !== uid) {
-            notifiedUids.add(replyToAcct.uid);
+          if (replyRecipientUid && replyRecipientUid !== uid) {
+            notifiedUids.add(replyRecipientUid);
             notifyUserEvent({
-              uid: replyToAcct.uid,
+              uid: replyRecipientUid,
               kind: 'social',
               category: 'reply',
-              eventKey: `reply:${postId}:${commentId}:${replyToAcct.uid}`,
+              eventKey: `reply:${postId}:${commentId}:${replyRecipientUid}`,
               senderUid: uid,
               senderHandle: actorHandle,
               senderName: actorName,
@@ -3293,6 +3318,145 @@ export async function startServer(options?: StartServerOptions) {
       }
 
       res.json({ post: updated });
+    }
+  );
+
+  app.get('/api/social/posts/:id/comments', async (req: Request, res: Response) => {
+    const postId = String(req.params.id || '').trim();
+    if (!postId) {
+      res.status(400).json({ error: 'Post ID required.' });
+      return;
+    }
+    const post = getServerSocialPostById(postId);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    let viewerUid: string | undefined;
+    const authHeader = req.header('Authorization') || '';
+    if (authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = await verifyFirebaseIdToken(authHeader.slice(7).trim());
+        viewerUid = decoded?.uid;
+      } catch {
+        // Optional auth for public comment reading
+      }
+    }
+    if (post.isPrivate && (!viewerUid || post.authorUid !== viewerUid)) {
+      res.status(403).json({ error: 'Private post.' });
+      return;
+    }
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+    const offsetRaw = req.query.offset !== undefined ? Number(req.query.offset) : undefined;
+    const page = listServerSocialCommentsPaginated(postId, {
+      viewerUid,
+      limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : undefined,
+    });
+    res.setHeader('Cache-Control', viewerUid ? 'private, no-store' : 'no-store');
+    res.json(page);
+  });
+
+  app.post(
+    '/api/social/posts/:id/comments/:commentId/like',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const postId = String(req.params.id || '').trim();
+      const commentId = String(req.params.commentId || '').trim();
+      const desiredState =
+        typeof req.body?.desiredState === 'boolean' ? req.body.desiredState : undefined;
+      const result = toggleServerCommentLike(postId, commentId, uid, desiredState);
+      if (!result.ok) {
+        res.status(404).json({ error: result.error || 'Comment not found.' });
+        return;
+      }
+      if (result.liked && result.commentAuthorUid && result.commentAuthorUid !== uid) {
+        const acct = getUserAccountByUid(uid);
+        const actorName = acct?.displayName || acct?.handle?.replace(/^@/, '') || 'Someone';
+        notifyUserEvent({
+          uid: result.commentAuthorUid,
+          kind: 'social',
+          category: 'like',
+          eventKey: `comment_like:${postId}:${commentId}:${uid}`,
+          senderUid: uid,
+          senderHandle: acct?.handle || '',
+          senderName: actorName,
+          senderAvatarUrl: acct?.avatarUrl || '',
+          entityType: 'post',
+          entityId: postId,
+          deepLink: `post:${postId}`,
+          title: `${actorName} liked your comment`,
+          body: result.commentText
+            ? `${actorName} liked "${result.commentText.slice(0, 80)}"`
+            : `${actorName} liked your comment`,
+        });
+      }
+      res.json({
+        ok: true,
+        liked: result.liked,
+        likesCount: result.likesCount,
+        comments: result.comments,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/social/posts/:id/comments/:commentId',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const postId = String(req.params.id || '').trim();
+      const commentId = String(req.params.commentId || '').trim();
+      const nextText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const safety = checkSafetyFilter(nextText);
+      if (!safety.allowed) {
+        res.status(400).json({ error: safety.reason });
+        return;
+      }
+      const adminUser =
+        Boolean(req.authUser?.email_verified) &&
+        req.authUser?.email?.toLowerCase() === ADMIN_EMAIL;
+      const result = editServerSocialComment(postId, commentId, uid, nextText, adminUser);
+      if (!result.ok) {
+        res.status(result.status || 400).json({ error: result.error || 'Could not edit comment.' });
+        return;
+      }
+      res.json({ ok: true, comments: result.comments });
+    }
+  );
+
+  app.delete(
+    '/api/social/posts/:id/comments/:commentId',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const postId = String(req.params.id || '').trim();
+      const commentId = String(req.params.commentId || '').trim();
+      const adminUser =
+        Boolean(req.authUser?.email_verified) &&
+        req.authUser?.email?.toLowerCase() === ADMIN_EMAIL;
+      const result = deleteServerSocialComment(postId, commentId, uid, adminUser);
+      if (!result.ok) {
+        res.status(result.status || 400).json({ error: result.error || 'Could not delete comment.' });
+        return;
+      }
+      res.json({ ok: true, deletedCount: result.deletedCount, comments: result.comments });
     }
   );
 
@@ -11072,6 +11236,92 @@ export async function startServer(options?: StartServerOptions) {
         transaction: result.transaction,
         overview: getAdminPremiumOverview(),
       });
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Self-Healing & Autonomous Diagnostics Endpoints
+  // -------------------------------------------------------------------------
+  app.post(
+    '/api/diagnostics/report',
+    createRateLimiter(20, 60_000),
+    (req: Request, res: Response) => {
+      const body = req.body as { source?: unknown; issues?: unknown };
+      if (!body || !Array.isArray(body.issues)) {
+        res.status(400).json({ error: 'issues array is required.' });
+        return;
+      }
+      if (body.issues.length === 0) {
+        res.json({ ok: true, accepted: 0 });
+        return;
+      }
+      const { accepted } = upsertDiagnosticIssues(
+        body.issues.slice(0, 15) as Parameters<typeof upsertDiagnosticIssues>[0],
+        'client'
+      );
+      res.status(202).json({ ok: true, accepted });
+    }
+  );
+
+  app.get(
+    '/api/admin/diagnostics/overview',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const mem = process.memoryUsage();
+      const firebaseProjectConfigured = Boolean(
+        process.env.FIREBASE_PROJECT_ID ||
+          process.env.VITE_FIREBASE_PROJECT_ID ||
+          fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json'))
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json(
+        getAdminDiagnosticsOverview({
+          wsConnectedClients: wss.clients.size,
+          uptimeSec: Math.round(process.uptime()),
+          rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+          heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+          heapTotalMb: Math.round((mem.heapTotal / (1024 * 1024)) * 10) / 10,
+          firebaseProjectConfigured,
+        })
+      );
+    }
+  );
+
+  app.post(
+    '/api/admin/diagnostics/issues/:fingerprint/resolve',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const fingerprint = decodeURIComponent(String(req.params.fingerprint || ''));
+      const ok = resolveDiagnosticIssueByFingerprint(
+        fingerprint,
+        req.authUser?.uid || ADMIN_EMAIL
+      );
+      if (!ok) {
+        res.status(404).json({ error: 'Diagnostic issue not found.' });
+        return;
+      }
+      res.json({ ok: true, fingerprint });
+    }
+  );
+
+  app.post(
+    '/api/admin/diagnostics/safe-repair',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const result = runSafeDiagnosticMaintenance(req.authUser?.uid || ADMIN_EMAIL);
+      res.json({ ok: true, ...result });
     }
   );
 
