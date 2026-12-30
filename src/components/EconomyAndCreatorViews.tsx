@@ -1868,21 +1868,25 @@ export function WalletAndGiftStoreView({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <label htmlFor="gift-recipient-select" className="text-xs text-zinc-400">
+            <label htmlFor="gift-recipient-input" className="text-xs text-zinc-400">
               Recipient:
             </label>
-            <select
-              id="gift-recipient-select"
+            <input
+              id="gift-recipient-input"
+              data-testid="gift-recipient-input"
+              type="text"
+              list="gift-recipient-suggestions"
               value={recipientHandle}
               onChange={(e) => setRecipientHandle(e.target.value)}
-              className="bg-obsidian border border-white/10 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
-            >
-              {TOP_CREATORS.map((c) => (
-                <option key={c.handle} value={c.handle}>
-                  {c.handle}
-                </option>
+              placeholder="@creator"
+              autoComplete="off"
+              className="w-40 sm:w-44 bg-obsidian border border-white/10 rounded-xl px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+            />
+            <datalist id="gift-recipient-suggestions">
+              {topEarnersList.map((c) => (
+                <option key={c.handle} value={c.handle} />
               ))}
-            </select>
+            </datalist>
           </div>
         </div>
 
@@ -2097,22 +2101,37 @@ export function WalletAndGiftStoreView({
               </button>
               <button
                 type="button"
-                disabled={isStorePreviewMinorBlocked || activeFundingBalance < storePreviewSplit.totalVc}
+                disabled={
+                  isStorePreviewMinorBlocked ||
+                  !recipientHandle.trim() ||
+                  activeFundingBalance < storePreviewSplit.totalVc
+                }
                 onClick={() => {
+                  const raw = recipientHandle.trim();
+                  if (!raw) return;
+                  const normalizedRecipient = raw.startsWith('@') ? raw : `@${raw}`;
                   const gid = previewGift.id;
                   setPreviewGift(null);
-                  onSendGiftFromStore(gid, recipientHandle, { quantity, fundingSource });
+                  onSendGiftFromStore(gid, normalizedRecipient, { quantity, fundingSource });
                 }}
                 className={`px-4 py-2 rounded-xl text-xs font-extrabold transition ${
-                  !isStorePreviewMinorBlocked && activeFundingBalance >= storePreviewSplit.totalVc
+                  !isStorePreviewMinorBlocked &&
+                  recipientHandle.trim() &&
+                  activeFundingBalance >= storePreviewSplit.totalVc
                     ? 'vybe-gradient-bg text-white cursor-pointer hover:brightness-110'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                 }`}
               >
                 {isStorePreviewMinorBlocked
                   ? '18+ Required'
+                  : !recipientHandle.trim()
+                  ? 'Enter @handle'
                   : activeFundingBalance >= storePreviewSplit.totalVc
-                  ? `Send ${quantity}x to ${recipientHandle}`
+                  ? `Send ${quantity}x to ${
+                      recipientHandle.trim().startsWith('@')
+                        ? recipientHandle.trim()
+                        : `@${recipientHandle.trim()}`
+                    }`
                   : 'Insufficient Balance'}
               </button>
             </div>
@@ -3752,6 +3771,15 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
           </div>
         ) : (
           <div className="bg-card border border-white/10 rounded-2xl divide-y divide-white/8">
+            {giftLeaders.topCreators.length === 0 && list.length === 0 && (
+              <div className="p-8 text-center space-y-1.5" data-testid="leaderboard-empty-state">
+                <Award className="w-6 h-6 text-amber-300/80 mx-auto" />
+                <div className="text-sm font-bold text-white">No ranked creators yet</div>
+                <p className="text-xs text-zinc-400">
+                  Real creator rankings appear automatically as gifts and views come in.
+                </p>
+              </div>
+            )}
             {giftLeaders.topCreators.length > 0 &&
               giftLeaders.topCreators.map((cr) => (
                 <div key={`live-${cr.handle}`} className="p-4 flex items-center justify-between gap-4 bg-vybeCyan/5">

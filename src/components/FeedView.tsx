@@ -221,6 +221,7 @@ interface ManagedFeedVideoProps {
   qualityPreference?: VideoQualityPreference;
   onQualityPreferenceChange?: (quality: VideoQualityPreference) => void;
   onToggleSound?: () => void;
+  onAutoplayMutedChange?: (muted: boolean) => void;
   getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
   onCompleteWatch?: (postId: string) => void;
@@ -313,6 +314,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   qualityPreference = 'auto',
   onQualityPreferenceChange,
   onToggleSound,
+  onAutoplayMutedChange,
   getAuthToken,
   onTrackWatchSeconds,
   onCompleteWatch,
@@ -433,6 +435,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [autoplayMuted, setAutoplayMuted] = useState(false);
+
+  useEffect(() => {
+    onAutoplayMutedChange?.(autoplayMuted);
+  }, [autoplayMuted, onAutoplayMutedChange]);
   const [videoError, setVideoError] = useState<string | null>(() => {
     if (videoStatus === 'failed' || isMarkedUnavailable) {
       return 'Video file is unavailable or was removed from storage.';
@@ -1502,6 +1508,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onRecoveredMediaUrl,
 }: FeedPostSlideProps) {
   const [volumeSliderOpen, setVolumeSliderOpen] = useState(false);
+  const [slideAutoplayMuted, setSlideAutoplayMuted] = useState(false);
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
@@ -1539,7 +1546,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       isStudioAudio: isStudio,
     };
   }, [matchedSound, post.authorName, post.handle, post.id, post.sound, post.soundId, post.soundUrl, resolvedCreatorAvatarUrl]);
-  const isAudioActivelyPlaying = isActive && !isPaused && soundEnabled && masterVolume > 0;
+  const isAudioActivelyPlaying =
+    isActive && !isPaused && soundEnabled && masterVolume > 0 && !slideAutoplayMuted;
 
   return (
     <article
@@ -1582,6 +1590,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               qualityPreference={qualityPreference}
               onQualityPreferenceChange={onQualityPreferenceChange}
               onToggleSound={onToggleSound}
+              onAutoplayMutedChange={setSlideAutoplayMuted}
               getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
               onCompleteWatch={onCompleteWatch}
@@ -1828,31 +1837,37 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           </span>
         </button>
 
-        {/* 6. Audio / Record Artwork */}
+        {/* 6. Floating Spinning Music Disc */}
         <button
           type="button"
           data-testid="rail-action-audio"
+          data-spinning={isAudioActivelyPlaying ? 'true' : 'false'}
           onClick={(e) => {
             e.stopPropagation();
             onOpenMusic(audioMeta.soundName, audioMeta);
           }}
-          aria-label={`Open audio: ${audioMeta.soundName}`}
+          aria-label={`Open sound details: ${audioMeta.soundName}`}
           title={`${audioMeta.soundName} (${audioMeta.sourceLabel})`}
           className="mt-1 flex flex-col items-center cursor-pointer group"
         >
           <div
-            className={`w-10 h-10 rounded-full p-1 bg-gradient-to-tr from-zinc-900 via-zinc-700 to-zinc-900 border-2 border-white/75 shadow-[0_3px_12px_rgba(0,0,0,0.85)] flex items-center justify-center overflow-hidden transition group-hover:scale-105 active:scale-95 ${
-              isAudioActivelyPlaying ? 'animate-spin-slow' : ''
-            }`}
+            className="relative w-11 h-11 rounded-full p-1.5 bg-gradient-to-tr from-zinc-950 via-zinc-700 to-zinc-950 border-2 border-white/80 shadow-[0_3px_14px_rgba(0,0,0,0.9)] flex items-center justify-center overflow-hidden transition group-hover:scale-105 active:scale-95 animate-spin-slow"
+            style={{ animationPlayState: isAudioActivelyPlaying ? 'running' : 'paused' }}
           >
             {audioMeta.coverUrl ? (
-              <img
-                src={audioMeta.coverUrl}
-                alt={audioMeta.soundName || 'Audio artwork'}
-                className="w-full h-full rounded-full object-cover"
-              />
+              <>
+                <img
+                  src={audioMeta.coverUrl}
+                  alt={audioMeta.soundName || 'Audio artwork'}
+                  className="w-full h-full rounded-full object-cover"
+                />
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute w-2.5 h-2.5 rounded-full bg-obsidian border border-white/75"
+                />
+              </>
             ) : (
-              <Disc3 className="w-5 h-5 text-white" />
+              <Disc3 className="w-6 h-6 text-white" />
             )}
           </div>
         </button>

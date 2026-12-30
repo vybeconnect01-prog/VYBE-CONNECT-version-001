@@ -45,6 +45,7 @@ import {
   MatchCandidate,
   ModerationReport,
   ReceivedGiftRecord,
+  StoredPlatformSound,
   SupportTicket,
   UserProfile,
   VybePost,
@@ -703,6 +704,19 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
       isOfficialAccount: isOfficial,
       caption: post.caption.slice(0, 300),
       sound: post.sound.slice(0, 120),
+      ...(post.soundId ? { soundId: post.soundId.slice(0, 128) } : {}),
+      ...(post.soundUrl &&
+      (post.soundUrl.startsWith('https://') || post.soundUrl.startsWith('/uploads/'))
+        ? { soundUrl: post.soundUrl.slice(0, 2000) }
+        : {}),
+      ...(post.soundCoverUrl &&
+      (post.soundCoverUrl.startsWith('https://') || post.soundCoverUrl.startsWith('/uploads/'))
+        ? { soundCoverUrl: post.soundCoverUrl.slice(0, 2000) }
+        : {}),
+      ...(post.soundArtist ? { soundArtist: post.soundArtist.slice(0, 80) } : {}),
+      ...(typeof post.isOriginalSound === 'boolean'
+        ? { isOriginalSound: post.isOriginalSound }
+        : {}),
       category: post.category.slice(0, 40),
       visualTag: post.visualTag.slice(0, 60),
       themeIndex: Math.max(0, Math.min(10, Math.round(post.themeIndex))),
@@ -2720,3 +2734,159 @@ export async function updateProfileViewPrivacyInFirestore(
     // Non-fatal; Express SQLite stores authoritative privacy state
   }
 }
+
+export async function publishSoundToFirestore(
+  uid: string,
+  sound: StoredPlatformSound,
+  options?: { isOriginalSound?: boolean }
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  const isSafeUrl = (u?: string) =>
+    Boolean(u && (u.startsWith('https://') || u.startsWith('/uploads/')));
+  if (!isSafeUrl(sound.audioUrl)) return;
+  const soundId = sound.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!soundId) return;
+  try {
+    await setDoc(doc(db, 'sounds', soundId), {
+      id: soundId,
+      title: sound.title.slice(0, 120),
+      label: (sound.label || sound.title).slice(0, 160),
+      ...(sound.artist ? { artist: sound.artist.slice(0, 80) } : {}),
+      ...(sound.album ? { album: sound.album.slice(0, 80) } : {}),
+      ...(isSafeUrl(sound.coverUrl) ? { coverUrl: sound.coverUrl!.slice(0, 2000) } : {}),
+      ...(sound.description ? { description: sound.description.slice(0, 300) } : {}),
+      ...(sound.genre ? { genre: sound.genre.slice(0, 40) } : {}),
+      ...(Array.isArray(sound.tags) ? { tags: sound.tags.slice(0, 10) } : {}),
+      ...(typeof sound.durationSec === 'number' && Number.isFinite(sound.durationSec)
+        ? { durationSec: Math.max(0, Math.min(7200, sound.durationSec)) }
+        : {}),
+      allowReuse: sound.allowReuse !== false,
+      rightsDeclared: Boolean(sound.rightsDeclared),
+      isOriginalSound: Boolean(options?.isOriginalSound),
+      audioUrl: sound.audioUrl.slice(0, 2000),
+      uploaderUid: uid,
+      uploaderHandle: (sound.uploaderHandle || '@vybe').slice(0, 40),
+      playsCount: 0,
+      savesCount: 0,
+      usesCount: 0,
+      moderationStatus: 'active',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    // Non-fatal; Express SQLite holds authoritative sound catalog
+  }
+}
+
+export async function listSoundsFromFirestore(maxCount = 50): Promise<StoredPlatformSound[]> {
+  try {
+    const q = query(
+      collection(db, 'sounds'),
+      where('moderationStatus', '==', 'active'),
+      orderBy('createdAt', 'desc'),
+      limit(Math.max(1, Math.min(100, maxCount)))
+    );
+    const snap = await getDocs(q);
+    const list: StoredPlatformSound[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const createdAt =
+        d.createdAt instanceof Timestamp
+          ? d.createdAt.toDate().toISOString()
+          : typeof d.createdAt === 'string'
+          ? d.createdAt
+          : new Date().toISOString();
+      list.push({
+        id: docSnap.id,
+        title: String(d.title || 'Untitled Sound'),
+        label: String(d.label || d.title || 'Untitled Sound'),
+        artist: typeof d.artist === 'string' ? d.artist : undefined,
+        album: typeof d.album === 'string' ? d.album : undefined,
+        coverUrl: typeof d.coverUrl === 'string' ? d.coverUrl : undefined,
+        description: typeof d.description === 'string' ? d.description : undefined,
+        genre: typeof d.genre === 'string' ? d.genre : undefined,
+        tags: Array.isArray(d.tags) ? d.tags.filter((t): t is string => typeof t === 'string') : undefined,
+        durationSec: typeof d.durationSec === 'number' ? d.durationSec : 0,
+        allowReuse: d.allowReuse !== false,
+        rightsDeclared: Boolean(d.rightsDeclared),
+        playsCount: Number(d.playsCount ?? 0),
+        savesCount: Number(d.savesCount ?? 0),
+        usesCount: Number(d.usesCount ?? 0),
+        moderationStatus:
+          d.moderationStatus === 'restricted' || d.moderationStatus === 'removed'
+            ? d.moderationStatus
+            : 'active',
+        audioUrl: String(d.audioUrl || ''),
+        uploaderUid: typeof d.uploaderUid === 'string' ? d.uploaderUid : undefined,
+        uploaderHandle: String(d.uploaderHandle || '@vybe'),
+        mimeType: 'audio/mpeg',
+        sizeBytes: 0,
+        createdAt,
+      });
+    });
+    return list;
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return [];
+    return [];
+  }
+}
+
+export async function setSavedSoundInFirestore(
+  uid: string,
+  sound: {
+    id: string;
+    title: string;
+    artist?: string;
+    coverUrl?: string;
+    audioUrl?: string;
+    uploaderHandle?: string;
+    isOriginalSound?: boolean;
+  },
+  saved: boolean
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  const soundId = sound.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!soundId) return;
+  const isSafeUrl = (u?: string) =>
+    Boolean(u && (u.startsWith('https://') || u.startsWith('/uploads/')));
+  try {
+    const ref = doc(db, 'users', uid, 'savedSounds', soundId);
+    if (!saved) {
+      await deleteDoc(ref);
+      return;
+    }
+    await setDoc(ref, {
+      uid,
+      soundId,
+      title: (sound.title || 'Untitled Sound').slice(0, 120),
+      ...(sound.artist ? { artist: sound.artist.slice(0, 80) } : {}),
+      ...(isSafeUrl(sound.coverUrl) ? { coverUrl: sound.coverUrl!.slice(0, 2000) } : {}),
+      ...(isSafeUrl(sound.audioUrl) ? { audioUrl: sound.audioUrl!.slice(0, 2000) } : {}),
+      ...(sound.uploaderHandle ? { uploaderHandle: sound.uploaderHandle.slice(0, 40) } : {}),
+      ...(typeof sound.isOriginalSound === 'boolean'
+        ? { isOriginalSound: sound.isOriginalSound }
+        : {}),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    // Non-fatal; Express SQLite holds authoritative saved sounds state
+  }
+}
+
+export async function listSavedSoundIdsFromFirestore(uid: string): Promise<string[]> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return [];
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'savedSounds'),
+      where('uid', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.id);
+  } catch {
+    return [];
+  }
+}
+

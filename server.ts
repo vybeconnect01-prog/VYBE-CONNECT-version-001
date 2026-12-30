@@ -5143,9 +5143,10 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const allowedStatuses = ['ended', 'rejected', 'unanswered', 'failed'] as const;
+      type CallEndStatus = (typeof allowedStatuses)[number];
       const requestedStatus = String(req.body?.status || 'ended');
-      const finalStatus = allowedStatuses.includes(requestedStatus as any)
-        ? (requestedStatus as 'ended' | 'rejected' | 'unanswered' | 'failed')
+      const finalStatus: CallEndStatus = (allowedStatuses as readonly string[]).includes(requestedStatus)
+        ? (requestedStatus as CallEndStatus)
         : 'ended';
       const result = endCallSession({
         sessionId: String(req.params.id),

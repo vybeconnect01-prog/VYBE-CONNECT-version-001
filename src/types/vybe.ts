@@ -60,6 +60,9 @@ export interface VybePost {
   sound: string;
   soundId?: string;
   soundUrl?: string;
+  soundCoverUrl?: string;
+  soundArtist?: string;
+  isOriginalSound?: boolean;
   soundStartSec?: number;
   soundEndSec?: number;
   videoVolume?: number;
