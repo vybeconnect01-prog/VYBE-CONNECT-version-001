@@ -478,12 +478,211 @@ export function setMediaSessionMetadata(meta: {
 export function clearMediaSession(): void {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   try {
-    navigator.mediaSession.playbackState = 'none';
-    navigator.mediaSession.setActionHandler('play', null);
-    navigator.mediaSession.setActionHandler('pause', null);
-    navigator.mediaSession.setActionHandler('nexttrack', null);
-    navigator.mediaSession.setActionHandler('previoustrack', null);
+    navigator.mediaSession.metadata = null;
   } catch {
     // ignore
   }
+  try {
+    navigator.mediaSession.playbackState = 'none';
+  } catch {
+    // ignore
+  }
+  const actions: MediaSessionAction[] = [
+    'play',
+    'pause',
+    'stop',
+    'seekbackward',
+    'seekforward',
+    'seekto',
+    'previoustrack',
+    'nexttrack',
+  ];
+  for (const action of actions) {
+    try {
+      navigator.mediaSession.setActionHandler(action, null);
+    } catch {
+      // ignore unsupported mediaSession actions
+    }
+  }
 }
+
+/**
+ * Applies browser attributes and properties that keep video/audio playback strictly inside
+ * the app (disables Cast/Remote Playback, Picture-in-Picture, AirPlay, and download chrome).
+ */
+export function hardenInAppMediaElement(el: HTMLMediaElement | null | undefined): void {
+  if (!el) return;
+  try {
+    (el as HTMLMediaElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+  } catch {
+    // ignore
+  }
+  try {
+    el.setAttribute('controlsList', 'nodownload noplaybackrate noremoteplayback');
+    el.setAttribute('x-webkit-airplay', 'deny');
+    el.setAttribute('playsInline', '');
+  } catch {
+    // ignore
+  }
+  if (el.tagName === 'VIDEO') {
+    const vid = el as HTMLVideoElement;
+    try {
+      vid.playsInline = true;
+      vid.disablePictureInPicture = true;
+      vid.setAttribute('disablePictureInPicture', '');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+let sharedInAppAudioCtx: AudioContext | null = null;
+let audioUnlockListenerAttached = false;
+const inAppAudioNodes = new WeakMap<
+  HTMLMediaElement,
+  { ctx: AudioContext; source: MediaElementAudioSourceNode; gain: GainNode }
+>();
+
+export function isSameOriginMediaUrl(rawUrl?: string | null): boolean {
+  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!url) return false;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return true;
+  if (url.startsWith('/') && !url.startsWith('//')) return true;
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    return parsed.origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function getOrCreateInAppAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedInAppAudioCtx) {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      sharedInAppAudioCtx = new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+  return sharedInAppAudioCtx;
+}
+
+export function attachInAppAudioUnlockListener(): void {
+  if (audioUnlockListenerAttached || typeof window === 'undefined') return;
+  audioUnlockListenerAttached = true;
+  const unlockOnce = () => {
+    const ctx = getOrCreateInAppAudioContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+  };
+  window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+  window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
+}
+
+export async function unlockInAppAudio(): Promise<boolean> {
+  attachInAppAudioUnlockListener();
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      return false;
+    }
+  }
+  return ctx.state === 'running';
+}
+
+export function syncInAppAudioVolume(
+  el: HTMLMediaElement | null | undefined,
+  volume: number,
+  muted = false
+): void {
+  if (!el) return;
+  const clamped = muted ? 0 : Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+  const node = inAppAudioNodes.get(el);
+  if (node) {
+    try {
+      node.gain.gain.setTargetAtTime(clamped, node.ctx.currentTime, 0.015);
+    } catch {
+      node.gain.gain.value = clamped;
+    }
+    el.muted = false;
+    el.volume = 1;
+    return;
+  }
+  el.muted = muted || clamped === 0;
+  el.volume = clamped;
+}
+
+/**
+ * Routes a single-source same-origin (e.g. blob: upload or /api/sounds/file/...) media element
+ * through the app's own Web Audio API graph so Chromium does not promote its audio to the
+ * browser's external Media Output widget. Strictly refuses cross-origin URLs and suspended
+ * AudioContexts so playback is NEVER silenced.
+ */
+export function routeElementToInAppAudio(
+  el: HTMLMediaElement | null | undefined,
+  options?: { volume?: number; muted?: boolean; srcOverride?: string }
+): boolean {
+  if (!el) return false;
+  hardenInAppMediaElement(el);
+  const volume =
+    typeof options?.volume === 'number' && Number.isFinite(options.volume)
+      ? Math.max(0, Math.min(1, options.volume))
+      : el.volume;
+  const muted = options?.muted === true || volume === 0;
+
+  const existing = inAppAudioNodes.get(el);
+  if (existing) {
+    if (existing.ctx.state === 'suspended') {
+      void existing.ctx.resume().catch(() => {});
+    }
+    syncInAppAudioVolume(el, volume, muted);
+    return true;
+  }
+
+  const candidateSrc = options?.srcOverride || el.currentSrc || el.getAttribute('src') || el.src;
+  if (!isSameOriginMediaUrl(candidateSrc)) {
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx || ctx.state !== 'running') {
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+
+  try {
+    const source = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    gain.gain.value = muted ? 0 : volume;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    inAppAudioNodes.set(el, { ctx, source, gain });
+    // Keep element unmuted at unity gain; loudness is controlled solely inside the Web Audio graph
+    el.muted = false;
+    el.volume = 1;
+    return true;
+  } catch {
+    // Graceful fallback to normal HTML5 element audio if Web Audio routing is unsupported
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+}
+
+export function isElementRoutedInApp(el: HTMLMediaElement | null | undefined): boolean {
+  return Boolean(el && inAppAudioNodes.has(el));
+}
+

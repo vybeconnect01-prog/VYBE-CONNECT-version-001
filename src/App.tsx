@@ -166,9 +166,11 @@ import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
 import {
   claimAudioFocus,
+  clearMediaSession,
   getPersistedVolume,
   getSectionActivePostId,
   getSectionScrollTop,
+  hardenInAppMediaElement,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -6781,6 +6783,7 @@ export default function App() {
           },
           { preserveFeedVideo: isVideoPost }
         );
+        clearMediaSession();
         void audioEl.play().catch(() => {
           // Playback waiting for user gesture
         });
@@ -12475,7 +12478,7 @@ export default function App() {
       <audio
         ref={(node) => {
           if (node) {
-            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+            hardenInAppMediaElement(node);
           }
           phoneAudioRef.current = node;
         }}

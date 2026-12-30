@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
+import { clearMediaSession, hardenInAppMediaElement } from '../lib/mediaPlaybackManager';
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
 
@@ -450,12 +451,18 @@ export function WhatsAppStatusRow({
           <div className="relative flex-1 flex items-center justify-center overflow-hidden px-4">
             {currentSlide.type === 'video' && (
               <video
+                ref={(node) => {
+                  if (node) hardenInAppMediaElement(node);
+                }}
                 src={currentSlide.url}
                 autoPlay
                 playsInline
                 disablePictureInPicture
                 disableRemotePlayback
                 controlsList="nodownload noplaybackrate noremoteplayback"
+                onPlaying={() => clearMediaSession()}
+                onPause={() => clearMediaSession()}
+                onEnded={() => clearMediaSession()}
                 className="max-h-full w-full object-contain"
               />
             )}
@@ -474,7 +481,20 @@ export function WhatsAppStatusRow({
                 {currentSlide.caption && (
                   <p className="text-sm text-white/90 leading-relaxed">{currentSlide.caption}</p>
                 )}
-                <audio src={currentSlide.url} autoPlay controls className="w-full" />
+                <audio
+                  ref={(node) => {
+                    if (node) hardenInAppMediaElement(node);
+                  }}
+                  src={currentSlide.url}
+                  autoPlay
+                  playsInline
+                  controls
+                  controlsList="nodownload noplaybackrate noremoteplayback"
+                  onPlaying={() => clearMediaSession()}
+                  onPause={() => clearMediaSession()}
+                  onEnded={() => clearMediaSession()}
+                  className="w-full"
+                />
               </div>
             )}
 

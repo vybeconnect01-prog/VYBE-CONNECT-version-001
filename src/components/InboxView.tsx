@@ -76,7 +76,9 @@ import {
 } from '../lib/mediaUpload';
 import {
   claimAudioFocus,
+  clearMediaSession,
   getPersistedVolume,
+  hardenInAppMediaElement,
   releaseAudioFocus,
 } from '../lib/mediaPlaybackManager';
 import {
@@ -341,20 +343,32 @@ function ResolvedMediaContent({
     return (
       <div className="space-y-1.5">
         <video
+          ref={(node) => {
+            if (node) hardenInAppMediaElement(node);
+          }}
           src={resolvedUrl}
           controls
           playsInline
-          controlsList="nodownload"
+          disablePictureInPicture
+          disableRemotePlayback
+          controlsList="nodownload noplaybackrate noremoteplayback"
           preload="metadata"
           onPlay={(e) => {
             const videoEl = e.currentTarget;
             videoEl.volume = getPersistedVolume();
+            clearMediaSession();
             claimAudioFocus(`chat-video-${msg.id}`, () => {
               if (!videoEl.paused) videoEl.pause();
             });
           }}
-          onPause={() => releaseAudioFocus(`chat-video-${msg.id}`)}
-          onEnded={() => releaseAudioFocus(`chat-video-${msg.id}`)}
+          onPause={() => {
+            clearMediaSession();
+            releaseAudioFocus(`chat-video-${msg.id}`);
+          }}
+          onEnded={() => {
+            clearMediaSession();
+            releaseAudioFocus(`chat-video-${msg.id}`);
+          }}
           className="rounded-xl max-h-64 w-full bg-black"
         />
         {msg.text && msg.text !== '[video]' && msg.text !== msg.fileName && (
@@ -515,7 +529,17 @@ function VoiceMessagePlayer({
 
   return (
     <div className="flex items-center gap-2.5 min-w-[195px] max-w-[260px]">
-      <audio ref={audioRef} src={safeUrl} preload="metadata" className="hidden" />
+      <audio
+        ref={(node) => {
+          if (node) hardenInAppMediaElement(node);
+          audioRef.current = node;
+        }}
+        src={safeUrl}
+        playsInline
+        controlsList="nodownload noplaybackrate noremoteplayback"
+        preload="metadata"
+        className="hidden"
+      />
       <button
         type="button"
         onClick={() => void togglePlay()}
@@ -3116,13 +3140,19 @@ export function InboxView({
             {!isRecordingVoice && voiceDraft && (
               <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-card border border-vybePink/40">
                 <audio
-                  ref={draftAudioRef}
+                  ref={(node) => {
+                    if (node) hardenInAppMediaElement(node);
+                    draftAudioRef.current = node;
+                  }}
                   src={voiceDraft.url}
+                  playsInline
+                  controlsList="nodownload noplaybackrate noremoteplayback"
                   preload="metadata"
                   onTimeUpdate={(e) => setDraftPlayTime(e.currentTarget.currentTime || 0)}
                   onEnded={() => {
                     setIsPlayingDraft(false);
                     setDraftPlayTime(0);
+                    clearMediaSession();
                   }}
                   className="hidden"
                 />

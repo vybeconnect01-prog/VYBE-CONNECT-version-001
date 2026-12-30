@@ -36,10 +36,12 @@ import { recordDiagnosticEvent } from '../lib/selfHealing';
 import {
   buildScopedMediaId,
   claimAudioFocus,
+  clearMediaSession,
   getPersistedVolume,
   getSectionPausedState,
   getSectionPlaybackTimestamp,
   getSectionQualityPreference,
+  hardenInAppMediaElement,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -922,7 +924,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       )}
       {resolvedSrc && (
         <video
-          ref={videoRef}
+          ref={(node) => {
+            if (node) hardenInAppMediaElement(node);
+            videoRef.current = node;
+          }}
           data-feed-video="true"
           data-playback-scope={playbackScope}
           data-post-id={postId}
@@ -1037,6 +1042,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             setIsBuffering(false);
           }}
           onPlaying={() => {
+            clearMediaSession();
             clearWatchdog();
             setHasFirstFrame(true);
             setIsBuffering(false);

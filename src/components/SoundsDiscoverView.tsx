@@ -34,6 +34,7 @@ import {
   claimAudioFocus,
   clearMediaSession,
   getPersistedVolume,
+  hardenInAppMediaElement,
   releaseAudioFocus,
   setPersistedVolume,
   subscribeVolumeChange,
@@ -1242,7 +1243,7 @@ export function SoundsDiscoverView({
       <audio
         ref={(node) => {
           if (node) {
-            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+            hardenInAppMediaElement(node);
           }
           audioRef.current = node;
         }}

@@ -48,6 +48,15 @@ import {
   getFileExtension,
   uploadMediaWithFallback,
 } from '../lib/mediaUpload';
+import {
+  claimAudioFocus,
+  clearMediaSession,
+  hardenInAppMediaElement,
+  releaseAudioFocus,
+  routeElementToInAppAudio,
+  syncInAppAudioVolume,
+  unlockInAppAudio,
+} from '../lib/mediaPlaybackManager';
 import { GiftTier, LiveChatMessage, LivePoll, StoredPlatformSound } from '../types/vybe';
 import { ConcreteVideoQualityTier, VideoRendition } from '../utils/videoQuality';
 import { resolveThemeIndexForSound, vybeSoundEngine } from '../utils/synthAudio';
@@ -346,6 +355,8 @@ export function CameraCreateStudio({
         // ignore
       }
     }
+    releaseAudioFocus('studio-video-preview');
+    clearMediaSession();
     setVideoPlaying(false);
     setVideoLoading(false);
   };
@@ -363,8 +374,41 @@ export function CameraCreateStudio({
       }
     }
     vybeSoundEngine.stop();
+    releaseAudioFocus('studio-audio-preview');
+    clearMediaSession();
     setStudioAudioPlaying(false);
     setPreviewingSoundKey(null);
+  };
+
+  const playComposerVideoInApp = (vid: HTMLVideoElement | null, volOverride?: number) => {
+    if (!vid) return;
+    const effectiveVol = Math.max(0, Math.min(1, typeof volOverride === 'number' ? volOverride : videoVolume));
+    hardenInAppMediaElement(vid);
+    clearMediaSession();
+    claimAudioFocus(
+      'studio-video-preview',
+      () => {
+        if (composerVideoRef.current && !composerVideoRef.current.paused) {
+          composerVideoRef.current.pause();
+        }
+      },
+      { preserveIds: ['studio-audio-preview'] }
+    );
+    const startPlay = () => {
+      routeElementToInAppAudio(vid, {
+        volume: effectiveVol,
+        muted: effectiveVol === 0,
+        srcOverride: capturedPreviewUrl,
+      });
+      void vid.play().catch(() => {});
+    };
+    void unlockInAppAudio()
+      .then(() => {
+        startPlay();
+      })
+      .catch(() => {
+        startPlay();
+      });
   };
 
   const startSoundPlayback = (
@@ -396,7 +440,29 @@ export function CameraCreateStudio({
       } catch {
         // Metadata not ready yet; loadedmetadata handler will keep volume synced
       }
-      void audio.play().catch(() => {});
+      hardenInAppMediaElement(audio);
+      clearMediaSession();
+      claimAudioFocus(
+        'studio-audio-preview',
+        () => {
+          if (studioAudioRef.current && !studioAudioRef.current.paused) {
+            studioAudioRef.current.pause();
+          }
+        },
+        { preserveIds: ['studio-video-preview'] }
+      );
+      void unlockInAppAudio()
+        .then(() => {
+          routeElementToInAppAudio(audio, {
+            volume: musicVolume,
+            muted: musicVolume === 0,
+            srcOverride: targetUrl,
+          });
+          void audio.play().catch(() => {});
+        })
+        .catch(() => {
+          void audio.play().catch(() => {});
+        });
       setStudioAudioPlaying(true);
       setPreviewingSoundKey(previewKey ?? null);
       return;
@@ -409,6 +475,7 @@ export function CameraCreateStudio({
         // ignore
       }
     }
+    clearMediaSession();
     const themeIdx =
       typeof sound?.themeIndex === 'number'
         ? sound.themeIndex
@@ -429,6 +496,8 @@ export function CameraCreateStudio({
       }
     }
     vybeSoundEngine.stop();
+    releaseAudioFocus('studio-audio-preview');
+    clearMediaSession();
     setStudioAudioPlaying(false);
     setPreviewingSoundKey(null);
   };
@@ -535,15 +604,14 @@ export function CameraCreateStudio({
     const vid = composerVideoRef.current;
     if (vid) {
       const clamped = Math.max(0, Math.min(1, videoVolume));
-      vid.volume = clamped;
-      vid.muted = clamped === 0;
+      syncInAppAudioVolume(vid, clamped, clamped === 0);
     }
   }, [videoVolume, capturedPreviewUrl]);
 
   useEffect(() => {
     const clamped = Math.max(0, Math.min(1, musicVolume));
     if (studioAudioRef.current) {
-      studioAudioRef.current.volume = clamped;
+      syncInAppAudioVolume(studioAudioRef.current, clamped, clamped === 0);
     }
     vybeSoundEngine.setVolume(clamped);
   }, [musicVolume]);
@@ -1244,7 +1312,7 @@ export function CameraCreateStudio({
         <audio
           ref={(node) => {
             if (node) {
-              (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+              hardenInAppMediaElement(node);
             }
             studioAudioRef.current = node;
           }}
@@ -2432,22 +2500,38 @@ export function CameraCreateStudio({
                 {capturedPreviewUrl && capturedKind === 'video' && !videoError && (
                   <video
                     key={capturedPreviewUrl}
-                    ref={composerVideoRef}
+                    ref={(node) => {
+                      if (node) {
+                        hardenInAppMediaElement(node);
+                      }
+                      composerVideoRef.current = node;
+                    }}
                     src={capturedPreviewUrl}
                     poster={capturedPosterUrl}
                     preload="auto"
                     loop
-                    controls
                     playsInline
+                    disablePictureInPicture
+                    disableRemotePlayback
+                    controlsList="nodownload noplaybackrate noremoteplayback"
                     muted={videoVolume === 0}
+                    onClick={() => {
+                      const vid = composerVideoRef.current;
+                      if (!vid) return;
+                      if (vid.paused) {
+                        playComposerVideoInApp(vid);
+                      } else {
+                        vid.pause();
+                      }
+                    }}
                     onLoadStart={() => {
                       setVideoLoading(true);
                       setVideoError(null);
                     }}
                     onLoadedMetadata={(e) => {
                       const vid = e.currentTarget;
-                      vid.volume = Math.max(0, Math.min(1, videoVolume));
-                      vid.muted = videoVolume === 0;
+                      hardenInAppMediaElement(vid);
+                      syncInAppAudioVolume(vid, videoVolume, videoVolume === 0);
                       setVideoDurationSec(Number.isFinite(vid.duration) ? vid.duration : 0);
                       setVideoLoading(false);
                     }}
@@ -2455,6 +2539,7 @@ export function CameraCreateStudio({
                     onCanPlay={() => setVideoLoading(false)}
                     onWaiting={() => setVideoLoading(true)}
                     onPlaying={() => {
+                      clearMediaSession();
                       setVideoLoading(false);
                       setVideoPlaying(true);
                     }}
@@ -2462,16 +2547,32 @@ export function CameraCreateStudio({
                       setVideoCurrentSec(e.currentTarget.currentTime);
                     }}
                     onPlay={(e) => {
+                      const vid = e.currentTarget;
+                      clearMediaSession();
+                      claimAudioFocus(
+                        'studio-video-preview',
+                        () => {
+                          if (!vid.paused) vid.pause();
+                        },
+                        { preserveIds: ['studio-audio-preview'] }
+                      );
+                      routeElementToInAppAudio(vid, {
+                        volume: videoVolume,
+                        muted: videoVolume === 0,
+                        srcOverride: capturedPreviewUrl,
+                      });
                       setVideoPlaying(true);
                       if (activeStudioSound) {
                         startSoundPlayback(
                           activeStudioSound,
-                          e.currentTarget.currentTime || 0
+                          vid.currentTime || 0
                         );
                       }
                     }}
                     onPause={() => {
                       setVideoPlaying(false);
+                      releaseAudioFocus('studio-video-preview');
+                      clearMediaSession();
                       pauseStudioAudioOnly();
                     }}
                     onSeeked={(e) => {
@@ -2491,11 +2592,15 @@ export function CameraCreateStudio({
                     }}
                     onEnded={() => {
                       setVideoPlaying(false);
+                      releaseAudioFocus('studio-video-preview');
+                      clearMediaSession();
                       pauseStudioAudioOnly();
                     }}
                     onError={(e) => {
                       setVideoLoading(false);
                       setVideoPlaying(false);
+                      releaseAudioFocus('studio-video-preview');
+                      clearMediaSession();
                       pauseStudioAudioOnly();
                       const code = e.currentTarget.error?.code;
                       setVideoError(
@@ -2506,7 +2611,7 @@ export function CameraCreateStudio({
                           : 'Unable to load this video file. Please pick another video from your gallery.'
                       );
                     }}
-                    className="absolute inset-0 w-full h-full object-contain bg-black"
+                    className="absolute inset-0 w-full h-full object-contain bg-black cursor-pointer"
                   />
                 )}
 
@@ -2552,47 +2657,81 @@ export function CameraCreateStudio({
                   </div>
                 )}
 
-                {/* Play/Pause & Duration Header Overlay (does not block native video bottom controls) */}
+                {/* In-App Video Controls Bar (replaces browser-native controls & external media output UI) */}
                 {capturedKind === 'video' && capturedPreviewUrl && !videoError && (
-                  <div className="absolute top-3 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
+                  <div
+                    data-testid="studio-in-app-video-controls"
+                    className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 px-3 py-2.5 bg-gradient-to-t from-black/90 via-black/70 to-transparent"
+                  >
                     <button
                       type="button"
                       data-testid="studio-video-play-toggle"
+                      aria-label={videoPlaying ? 'Pause video preview' : 'Play video preview'}
                       onClick={() => {
                         const vid = composerVideoRef.current;
                         if (!vid) return;
                         if (vid.paused) {
-                          vid.volume = Math.max(0, Math.min(1, videoVolume));
-                          vid.muted = videoVolume === 0;
-                          void vid.play().catch(() => {});
+                          playComposerVideoInApp(vid);
                         } else {
                           vid.pause();
                         }
                       }}
-                      className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 border border-white/15 text-[11px] font-bold text-white hover:border-vybeCyan cursor-pointer"
+                      className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 border border-white/20 flex items-center justify-center text-white shrink-0 cursor-pointer"
                     >
                       {videoPlaying ? (
-                        <>
-                          <Pause className="w-3.5 h-3.5 text-vybeCyan" />
-                          <span>Pause</span>
-                        </>
+                        <Pause className="w-3.5 h-3.5 text-vybeCyan" />
                       ) : (
-                        <>
-                          <Play className="w-3.5 h-3.5 text-vybeCyan fill-vybeCyan" />
-                          <span>Play</span>
-                        </>
+                        <Play className="w-3.5 h-3.5 text-vybeCyan fill-vybeCyan ml-0.5" />
                       )}
                     </button>
-                    {videoDurationSec > 0 && (
-                      <span className="px-2.5 py-1 rounded-full bg-black/70 border border-white/10 text-[10px] font-mono text-zinc-200 tabular-nums">
-                        {formatTimer(videoCurrentSec)} / {formatTimer(videoDurationSec)}
-                      </span>
-                    )}
+                    <span className="text-[10px] font-mono text-zinc-200 tabular-nums shrink-0">
+                      {formatTimer(videoCurrentSec)}
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={videoDurationSec > 0 ? videoDurationSec : 1}
+                      step={0.1}
+                      value={Math.min(videoCurrentSec, videoDurationSec > 0 ? videoDurationSec : 1)}
+                      onChange={(e) => {
+                        const next = Number(e.target.value) || 0;
+                        const vid = composerVideoRef.current;
+                        if (vid) {
+                          try {
+                            vid.currentTime = next;
+                          } catch {
+                            // ignore seek error before metadata
+                          }
+                        }
+                        setVideoCurrentSec(next);
+                      }}
+                      aria-label="Seek video preview"
+                      className="flex-1 h-1 accent-vybeCyan cursor-pointer"
+                    />
+                    <span className="text-[10px] font-mono text-zinc-300 tabular-nums shrink-0">
+                      {formatTimer(videoDurationSec)}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={videoVolume === 0 ? 'Unmute video preview' : 'Mute video preview'}
+                      onClick={() => {
+                        const nextVol = videoVolume === 0 ? 1 : 0;
+                        setVideoVolume(nextVol);
+                        syncInAppAudioVolume(composerVideoRef.current, nextVol, nextVol === 0);
+                      }}
+                      className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 flex items-center justify-center text-white shrink-0 cursor-pointer"
+                    >
+                      {videoVolume === 0 ? (
+                        <VolumeX className="w-3.5 h-3.5 text-zinc-300" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5 text-vybeCyan" />
+                      )}
+                    </button>
                   </div>
                 )}
 
                 <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent pointer-events-none" />
-                <div className="relative z-10 flex items-center justify-between text-xs pointer-events-none mb-8">
+                <div className="relative z-10 flex items-center justify-between text-xs pointer-events-none mb-12">
                   <span className="font-bold text-white flex items-center gap-1.5">
                     <span>{userHandle}</span>
                     {studioPremiumFrame && createPremiumTools && (
@@ -2635,10 +2774,8 @@ export function CameraCreateStudio({
                             return;
                           }
                           if (capturedKind === 'video' && vid) {
-                            vid.volume = Math.max(0, Math.min(1, videoVolume));
-                            vid.muted = videoVolume === 0;
                             startSoundPlayback(activeStudioSound, vid.currentTime || 0);
-                            void vid.play().catch(() => {});
+                            playComposerVideoInApp(vid);
                           } else {
                             startSoundPlayback(activeStudioSound, 0);
                           }

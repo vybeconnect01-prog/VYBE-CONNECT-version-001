@@ -6,10 +6,13 @@ import type { Request, Response } from 'express';
 import { classifyVideoUrl, isDirectlyPlayableVideoUrl } from '../src/utils/videoUrl';
 import {
   claimAudioFocus,
+  clearMediaSession,
   getActiveFeedVideoId,
   getActivePlaybackId,
   getPersistedVolume,
   getRegisteredMediaCount,
+  hardenInAppMediaElement,
+  isSameOriginMediaUrl,
   pauseAndReleaseMediaElement,
   registerMediaElement,
   releaseAudioFocus,
@@ -439,6 +442,101 @@ async function runTests() {
 
     passed += 1;
     console.log('✓ Test 4: File Byte-Range streaming & 404 handling passed');
+  }
+
+  // 5. In-app audio routing, Chrome media output suppression & custom studio controls
+  {
+    assert.equal(isSameOriginMediaUrl('blob:https://app.example/1234'), true);
+    assert.equal(isSameOriginMediaUrl('/uploads/videos/sample.mp4'), true);
+    assert.equal(isSameOriginMediaUrl('/api/sounds/file/snd_1'), true);
+    assert.equal(isSameOriginMediaUrl('data:audio/mp3;base64,AAAA'), true);
+    assert.equal(
+      isSameOriginMediaUrl('https://firebasestorage.googleapis.com/v0/b/test/o/v.mp4?alt=media'),
+      false,
+      'Cross-origin Firebase Storage URLs must never be routed through createMediaElementSource'
+    );
+    assert.equal(isSameOriginMediaUrl('//cdn.example.com/v.mp4'), false);
+
+    // Verify hardenInAppMediaElement sets every remote-playback / PiP / AirPlay guard
+    const attrs = new Map<string, string>();
+    const mockVid = {
+      tagName: 'VIDEO',
+      playsInline: false,
+      disablePictureInPicture: false,
+      disableRemotePlayback: false,
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, v);
+      },
+    };
+    hardenInAppMediaElement(mockVid as unknown as HTMLMediaElement);
+    assert.equal(mockVid.disableRemotePlayback, true);
+    assert.equal(mockVid.disablePictureInPicture, true);
+    assert.equal(mockVid.playsInline, true);
+    assert.equal(attrs.get('x-webkit-airplay'), 'deny');
+    assert.equal(attrs.get('controlsList'), 'nodownload noplaybackrate noremoteplayback');
+
+    // Verify clearMediaSession clears metadata, playbackState, and action handlers
+    const clearedActions: string[] = [];
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const mockMediaSession = {
+      metadata: { title: 'External Track' } as unknown,
+      playbackState: 'playing',
+      setActionHandler: (action: string, handler: unknown) => {
+        if (handler === null) clearedActions.push(action);
+      },
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaSession: mockMediaSession },
+    });
+    try {
+      clearMediaSession();
+      assert.equal(mockMediaSession.metadata, null);
+      assert.equal(mockMediaSession.playbackState, 'none');
+      assert.ok(clearedActions.includes('play'));
+      assert.ok(clearedActions.includes('pause'));
+      assert.ok(clearedActions.includes('stop'));
+    } finally {
+      if (origNav) {
+        Object.defineProperty(globalThis, 'navigator', origNav);
+      } else {
+        delete (globalThis as { navigator?: unknown }).navigator;
+      }
+    }
+
+    // Verify uploaded video composer uses custom in-app controls (no native <video controls>)
+    const camSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/CameraCreateStudio.tsx'),
+      'utf8'
+    );
+    const previewIdx = camSrc.indexOf('capturedPreviewUrl && capturedKind === \'video\' && !videoError');
+    assert.ok(previewIdx > 0, 'Studio uploaded video preview block must exist');
+    const previewVideoTag = camSrc.slice(previewIdx, previewIdx + 900);
+    assert.ok(
+      !/\n\s+controls\b/.test(previewVideoTag),
+      'Studio uploaded video preview must NOT use native browser controls'
+    );
+    assert.ok(previewVideoTag.includes('disablePictureInPicture'));
+    assert.ok(previewVideoTag.includes('disableRemotePlayback'));
+    assert.ok(camSrc.includes('data-testid="studio-in-app-video-controls"'));
+    assert.ok(camSrc.includes('routeElementToInAppAudio'));
+    assert.ok(camSrc.includes('unlockInAppAudio'));
+    assert.ok(camSrc.includes('clearMediaSession'));
+
+    for (const rel of [
+      'src/components/FeedView.tsx',
+      'src/components/WhatsAppStatusRow.tsx',
+      'src/components/InboxView.tsx',
+      'src/components/SoundsDiscoverView.tsx',
+      'src/App.tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+      assert.ok(src.includes('hardenInAppMediaElement'), `${rel} must call hardenInAppMediaElement`);
+      assert.ok(src.includes('clearMediaSession'), `${rel} must call clearMediaSession`);
+    }
+
+    passed += 1;
+    console.log('✓ Test 5: In-app audio routing & Chrome external media suppression passed');
   }
 
   console.log(`\nALL ${passed} VIDEO PLAYBACK TESTS PASSED`);
