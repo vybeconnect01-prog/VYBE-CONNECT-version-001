@@ -38,6 +38,12 @@ jobs:
       - name: TypeScript check
         run: npx tsc --noEmit
 
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Run automated tests
         run: npm test --if-present
 

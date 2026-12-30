@@ -2273,6 +2273,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/sounds/:id',
+    createRateLimiter(60, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -4045,6 +4046,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/notifications/fcm-token',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -4134,6 +4136,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/presence/offline',
+    createRateLimiter(60, 60_000),
     express.text({ type: '*/*', limit: '16kb' }),
     async (req: Request, res: Response) => {
       let bodyObj: Record<string, unknown> = {};
@@ -4481,6 +4484,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/economy/profile-sync',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5243,7 +5247,7 @@ export async function startServer(options?: StartServerOptions) {
   });
 
   // Personalized Multi-Signal For You Recommendation Engine
-  app.post('/api/recommendations', async (req: Request, res: Response) => {
+  app.post('/api/recommendations', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
     const userInterests: string[] = Array.isArray(req.body?.userInterests)
@@ -5285,7 +5289,7 @@ export async function startServer(options?: StartServerOptions) {
     res.json(rankForYouFeed({ uid, userInterests, offset, limit }));
   });
 
-  app.post('/api/recommendations/feed', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/feed', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
     const userInterests: string[] = Array.isArray(req.body?.userInterests)
@@ -5328,7 +5332,7 @@ export async function startServer(options?: StartServerOptions) {
     res.json(getDiscoverCreators({ uid, userHandle, userInterests, query, limit }));
   });
 
-  app.post('/api/recommendations/creators', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/creators', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     res.json(
       getDiscoverCreators({
@@ -5364,7 +5368,7 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
-  app.post('/api/recommendations/match', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/match', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const sortMode =
       req.body?.sortMode === 'shared_interests' || req.body?.sortMode === 'recent_active'
@@ -5408,7 +5412,7 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
-  app.post('/api/recommendations/music', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/music', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     res.json(
       getMusicRecommendations({
@@ -5526,6 +5530,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/watch-history/:id',
+    createRateLimiter(60, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5549,6 +5554,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/watch-history',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5577,6 +5583,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/discovery/preferences',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5634,6 +5641,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/discovery/reset',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5716,6 +5724,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/discovery/feedback',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5873,6 +5882,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/moderation/reports/:id',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6049,6 +6059,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payments/paypal/capture-order/:orderId',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -6103,6 +6114,7 @@ export async function startServer(options?: StartServerOptions) {
   // Explicit User Cancellation / Abandonment Endpoint (Never Credits Coins)
   app.post(
     '/api/payments/cancel',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -6251,6 +6263,7 @@ export async function startServer(options?: StartServerOptions) {
   // Admin Refund & Chargeback Reconciliation Endpoint
   app.post(
     '/api/payments/reconcile',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6709,6 +6722,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/anti-bot/review',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6775,6 +6789,7 @@ export async function startServer(options?: StartServerOptions) {
   // Non-destructive media repair pass (restores from SQLite mirror, relinks broken refs, flags missing)
   app.post(
     '/api/admin/storage/repair',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6806,6 +6821,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/storage/cleanup-orphans',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6857,6 +6873,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/status',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6899,6 +6916,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/age-verified',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6925,6 +6943,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/verified',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6971,6 +6990,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/kyc',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7017,6 +7037,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/coin-packages',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7039,6 +7060,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/economy-config',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7057,6 +7079,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/gift-catalog',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7097,6 +7120,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/gift-categories',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7129,6 +7153,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/admin/gift-categories/:id',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7158,6 +7183,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/sounds/:id/moderate',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7251,6 +7277,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/payout-methods/:uid/verify',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7275,6 +7302,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/payouts/run-monthly-cycle',
+    createRateLimiter(5, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7296,6 +7324,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/payouts/:reference',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7518,6 +7547,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/deposits/:reference/review',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7580,6 +7610,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/vip-limit-requests/:id/review',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -8700,6 +8731,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/method',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -8773,6 +8805,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/retry/:reference',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -8870,6 +8903,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/reconcile/:reference',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -9135,7 +9169,33 @@ export async function startServer(options?: StartServerOptions) {
   });
 
   // WebSocket Server for Real-Time Live Streams, WebRTC Signaling, Games & Moderation
-  const wss = new WebSocketServer({ noServer: true });
+  const MAX_WS_CONNECTIONS_PER_IP = Math.max(
+    1,
+    Number(process.env.WS_MAX_CONNECTIONS_PER_IP || 25) || 25
+  );
+  const wsConnectionsByIp = new Map<string, number>();
+  const wsClientIps = new WeakMap<WebSocket, { ip: string; released: boolean }>();
+
+  function getWsClientIp(request: http.IncomingMessage): string {
+    const xff = request.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff[0] : typeof xff === 'string' ? xff.split(',')[0] : '';
+    const candidate = (raw || request.socket?.remoteAddress || 'unknown').trim();
+    return candidate || 'unknown';
+  }
+
+  function releaseWsIpSlot(ws: WebSocket) {
+    const entry = wsClientIps.get(ws);
+    if (!entry || entry.released) return;
+    entry.released = true;
+    const next = (wsConnectionsByIp.get(entry.ip) ?? 1) - 1;
+    if (next <= 0) {
+      wsConnectionsByIp.delete(entry.ip);
+    } else {
+      wsConnectionsByIp.set(entry.ip, next);
+    }
+  }
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
   server.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(
@@ -9143,7 +9203,27 @@ export async function startServer(options?: StartServerOptions) {
         `http://${request.headers.host || 'localhost'}`
       );
       if (reqUrl.pathname === '/ws') {
+        const clientIp = getWsClientIp(request);
+        const currentCount = wsConnectionsByIp.get(clientIp) ?? 0;
+        if (currentCount >= MAX_WS_CONNECTIONS_PER_IP) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wsConnectionsByIp.set(clientIp, currentCount + 1);
+        let handedOff = false;
+        const releaseReserved = () => {
+          if (handedOff) return;
+          handedOff = true;
+          const next = (wsConnectionsByIp.get(clientIp) ?? 1) - 1;
+          if (next <= 0) wsConnectionsByIp.delete(clientIp);
+          else wsConnectionsByIp.set(clientIp, next);
+        };
+        socket.once('close', releaseReserved);
+        socket.once('error', releaseReserved);
         wss.handleUpgrade(request, socket, head, (ws) => {
+          handedOff = true;
+          wsClientIps.set(ws, { ip: clientIp, released: false });
           wss.emit('connection', ws, request);
         });
       } else if (process.env.NODE_ENV === 'production') {
@@ -9521,11 +9601,16 @@ export async function startServer(options?: StartServerOptions) {
 
         if (msg.type === 'chat:register' && msg.payload) {
           const meta = wsChatMeta.get(ws) ?? { threads: new Set<string>() };
+          // Never trust client-supplied thread IDs before verifying Firebase identity & membership.
+          meta.threads.clear();
+          const requestedGroupThreads: string[] = [];
           if (Array.isArray(msg.payload.threadIds)) {
-            meta.threads.clear();
+            const seen = new Set<string>();
             for (const tid of msg.payload.threadIds.slice(0, 100)) {
-              if (typeof tid === 'string' && tid.trim().startsWith('grp-')) {
-                meta.threads.add(tid.trim().slice(0, 80));
+              const cleanTid = typeof tid === 'string' ? tid.trim().slice(0, 80) : '';
+              if (cleanTid.startsWith('grp-') && !seen.has(cleanTid)) {
+                seen.add(cleanTid);
+                requestedGroupThreads.push(cleanTid);
               }
             }
           }
@@ -9538,57 +9623,77 @@ export async function startServer(options?: StartServerOptions) {
             : [];
           const invisibleOverride =
             typeof msg.payload.invisible === 'boolean' ? msg.payload.invisible : undefined;
+          const rawToken = typeof msg.payload.token === 'string' ? msg.payload.token.trim() : '';
           wsChatMeta.set(ws, meta);
-          if (typeof msg.payload.token === 'string' && msg.payload.token.trim()) {
-            void verifyFirebaseIdToken(msg.payload.token.trim())
-              .then((decoded) => {
-                const cur = wsChatMeta.get(ws);
-                if (cur) {
-                  cur.uid = decoded.uid;
-                  cur.isAdmin = isVerifiedAdmin(decoded);
-                  cur.sessionId = requestedSessionId;
-                  const acct = getUserAccountByUid(decoded.uid);
-                  const authHandle = acct?.handle?.trim().toLowerCase()
-                    || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
-                  if (authHandle) cur.handle = authHandle;
-                  const presence = touchPresenceHeartbeat?.(
-                    decoded.uid,
-                    requestedSessionId,
-                    ws,
-                    invisibleOverride
-                  );
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(
-                      JSON.stringify({
-                        type: 'chat:registered',
-                        ok: true,
-                        uid: decoded.uid,
-                        handle: authHandle,
-                        sessionId: requestedSessionId,
-                        presence,
-                      })
-                    );
-                    if (watchUids.length > 0) {
-                      ws.send(
-                        JSON.stringify({
-                          type: 'presence:state',
-                          payload: { presence: getUsersPresenceMap(watchUids) },
-                        })
-                      );
-                    }
+          if (!rawToken) {
+            meta.uid = undefined;
+            meta.handle = undefined;
+            meta.isAdmin = false;
+            meta.threads.clear();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'chat:registered', ok: false, error: 'Authentication required.' }));
+            }
+            return;
+          }
+          void verifyFirebaseIdToken(rawToken)
+            .then((decoded) => {
+              const cur = wsChatMeta.get(ws);
+              if (cur) {
+                cur.uid = decoded.uid;
+                cur.isAdmin = isVerifiedAdmin(decoded);
+                cur.sessionId = requestedSessionId;
+                const acct = getUserAccountByUid(decoded.uid);
+                const authHandle = acct?.handle?.trim().toLowerCase()
+                  || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
+                if (authHandle) cur.handle = authHandle;
+                cur.threads.clear();
+                for (const cleanTid of requestedGroupThreads) {
+                  if (cur.isAdmin || isUserParticipantInThread(cleanTid, decoded.uid, authHandle)) {
+                    cur.threads.add(cleanTid);
                   }
                 }
-              })
-              .catch(() => {
-                // Reject spoofed handles when Firebase token verification fails
-                const cur = wsChatMeta.get(ws);
-                if (cur) {
-                  cur.uid = undefined;
-                  cur.handle = undefined;
-                  cur.isAdmin = false;
+                const presence = touchPresenceHeartbeat?.(
+                  decoded.uid,
+                  requestedSessionId,
+                  ws,
+                  invisibleOverride
+                );
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'chat:registered',
+                      ok: true,
+                      uid: decoded.uid,
+                      handle: authHandle,
+                      sessionId: requestedSessionId,
+                      authorizedThreads: Array.from(cur.threads),
+                      presence,
+                    })
+                  );
+                  if (watchUids.length > 0) {
+                    ws.send(
+                      JSON.stringify({
+                        type: 'presence:state',
+                        payload: { presence: getUsersPresenceMap(watchUids) },
+                      })
+                    );
+                  }
                 }
-              });
-          }
+              }
+            })
+            .catch(() => {
+              // Reject spoofed handles & group subscriptions when Firebase token verification fails
+              const cur = wsChatMeta.get(ws);
+              if (cur) {
+                cur.uid = undefined;
+                cur.handle = undefined;
+                cur.isAdmin = false;
+                cur.threads.clear();
+              }
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'chat:registered', ok: false, error: 'Invalid authentication token.' }));
+              }
+            });
           return;
         }
 
@@ -9643,8 +9748,19 @@ export async function startServer(options?: StartServerOptions) {
         }
 
         if (msg.type === 'room:join' && typeof msg.roomId === 'string') {
+          const requestedRoom = msg.roomId.trim().slice(0, 120);
+          if (!requestedRoom) return;
+          if (requestedRoom.startsWith('grp-') || requestedRoom.startsWith('dm_')) {
+            const cur = wsChatMeta.get(ws);
+            if (!cur?.uid || (!cur.isAdmin && !isUserParticipantInThread(requestedRoom, cur.uid, cur.handle))) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'call:error', code: 'FORBIDDEN', error: 'Not authorized to join this private room.' }));
+              }
+              return;
+            }
+          }
           liveRooms.get(joinedRoom)?.delete(ws);
-          joinedRoom = msg.roomId;
+          joinedRoom = requestedRoom;
           if (!liveRooms.has(joinedRoom)) liveRooms.set(joinedRoom, new Set());
           liveRooms.get(joinedRoom)!.add(ws);
 
@@ -10718,6 +10834,14 @@ export async function startServer(options?: StartServerOptions) {
             const senderNorm = resolvedSenderHandle.toLowerCase();
             const recipientNorm = recipientHandle.toLowerCase();
             const isGroupThread = threadId.startsWith('grp-');
+            if (
+              isGroupThread &&
+              !callerMeta.threads.has(threadId) &&
+              !callerMeta.isAdmin &&
+              !isUserParticipantInThread(threadId, callerMeta.uid, callerMeta.handle)
+            ) {
+              return;
+            }
             const eventRaw = JSON.stringify({
               type: 'chat:message',
               roomId: threadId,
@@ -10750,6 +10874,10 @@ export async function startServer(options?: StartServerOptions) {
           }
 
           if (msg.type === 'live:comment') {
+            const callerMeta = wsChatMeta.get(ws);
+            if (!callerMeta?.uid) {
+              return;
+            }
             broadcastToRoom(targetRoom, {
               type: msg.type,
               roomId: targetRoom,
@@ -10766,11 +10894,14 @@ export async function startServer(options?: StartServerOptions) {
           msg.type === 'live:start' ||
           msg.type === 'system:notification'
         ) {
+          const callerMeta = wsChatMeta.get(ws);
+          if (!callerMeta?.uid) {
+            return;
+          }
+          if (msg.type === 'system:notification' && !callerMeta.isAdmin) {
+            return;
+          }
           if (msg.type === 'live:start') {
-            const callerMeta = wsChatMeta.get(ws);
-            if (!callerMeta?.uid) {
-              return;
-            }
             const existingHostPeer = roomHostPeer.get(targetRoom);
             const existingHostUid = roomHostUid.get(targetRoom);
             if (
@@ -10836,6 +10967,7 @@ export async function startServer(options?: StartServerOptions) {
     });
 
     ws.on('close', () => {
+      releaseWsIpSlot(ws);
       const closingMeta = wsChatMeta.get(ws);
       peerSockets.delete(peerId);
       wsMessageRate.delete(ws);
@@ -10926,6 +11058,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/premium/notifications/read',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -11197,6 +11330,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/premium/config',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -11212,6 +11346,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/premium/refund',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -11293,6 +11428,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/diagnostics/issues/:fingerprint/resolve',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -11314,6 +11450,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/diagnostics/safe-repair',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -11384,6 +11521,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/impersonation/review',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {

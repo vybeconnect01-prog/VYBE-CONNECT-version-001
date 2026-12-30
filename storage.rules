@@ -95,15 +95,27 @@ service firebase.storage {
       allow delete: if isVerifiedOwner(userId) || isAdmin();
     }
 
-    // Participant-scoped encrypted/private chat media
+    // Participant-scoped encrypted/private chat media.
+    // Note: Group membership is authoritative in the backend SQLite store, so group media
+    // reads for non-owner members are served through the authenticated Express proxy
+    // (/api/media/private/:fileId -> isUserParticipantInThread). Direct Storage reads
+    // for vybe-chat are strictly restricted to the verified sender, exact canonical DM
+    // participants (`dm_<uid1>__<uid2>`), or verified platform admin.
+    function isCanonicalDmParticipant(threadId) {
+      return request.auth.uid.matches('^[A-Za-z0-9_-]+$') && (
+        threadId.matches('^dm_' + request.auth.uid + '__[A-Za-z0-9_-]+$') ||
+        threadId.matches('^dm_[A-Za-z0-9_-]+__' + request.auth.uid + '$')
+      );
+    }
+
     match /vybe-chat/{threadId}/{userId}/{fileName} {
       allow read: if isVerifiedUser() && (
         request.auth.uid == userId ||
-        threadId.matches('.*' + request.auth.uid + '.*') ||
-        threadId.matches('^grp-.*') ||
+        isCanonicalDmParticipant(threadId) ||
         isAdmin()
       );
       allow create, update: if isVerifiedOwner(userId) &&
+        (!threadId.matches('^dm_.*') || isCanonicalDmParticipant(threadId)) &&
         fileName.size() >= 1 &&
         fileName.size() <= 180 &&
         request.resource != null &&
