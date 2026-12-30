@@ -33,8 +33,10 @@ import { TOP_CREATORS, TRENDING_SOUNDS, VIBE_THEMES } from '../data/seedData';
 import {
   claimAudioFocus,
   clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
   hardenInAppMediaElement,
+  isSameOriginMediaUrl,
   releaseAudioFocus,
   setPersistedVolume,
   subscribeVolumeChange,
@@ -163,6 +165,8 @@ export function SoundsDiscoverView({
 
   // Embedded Scoped Audio Player State (NEVER auto-plays on mount or return)
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bufferPlayerRef = useRef(createInAppBufferPlayer());
+  const usingBufferRef = useRef(false);
   const usingSynthRef = useRef(false);
   const recordedPlayIdsRef = useRef<Set<string>>(new Set());
   const [activeTrack, setActiveTrack] = useState<UnifiedMusicTrack | null>(null);
@@ -212,6 +216,8 @@ export function SoundsDiscoverView({
   const stopPlaybackAndRelease = useCallback(() => {
     releaseAudioFocus('sounds-discover-player');
     clearMediaSession();
+    bufferPlayerRef.current.stop();
+    usingBufferRef.current = false;
     vybeSoundEngine.stop();
     usingSynthRef.current = false;
     const el = audioRef.current;
@@ -253,6 +259,27 @@ export function SoundsDiscoverView({
       stopPlaybackAndRelease();
     };
   }, [stopPlaybackAndRelease]);
+
+  useEffect(() => {
+    bufferPlayerRef.current.setVolume(volume);
+    vybeSoundEngine.setVolume(volume);
+    if (audioRef.current) {
+      audioRef.current.volume = Math.max(0, Math.min(1, volume));
+      audioRef.current.muted = volume === 0;
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    if (!isPlaying || !usingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      if (!usingBufferRef.current) return;
+      const cur = bufferPlayerRef.current.getCurrentTime();
+      const dur = bufferPlayerRef.current.getDuration();
+      setCurrentTimeSec(cur);
+      if (dur > 0) setAudioDurationSec(dur);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isPlaying]);
 
   useEffect(() => {
     return () => {
@@ -586,6 +613,11 @@ export function SoundsDiscoverView({
       const sameTrack = activeTrack?.id === track.id;
 
       const pauseTrack = () => {
+        if (usingBufferRef.current) {
+          setCurrentTimeSec(bufferPlayerRef.current.getCurrentTime());
+        }
+        bufferPlayerRef.current.stop();
+        usingBufferRef.current = false;
         el?.pause();
         vybeSoundEngine.stop();
         usingSynthRef.current = false;
@@ -599,6 +631,8 @@ export function SoundsDiscoverView({
         claimAudioFocus(
           'sounds-discover-player',
           () => {
+            bufferPlayerRef.current.stop();
+            usingBufferRef.current = false;
             el?.pause();
             vybeSoundEngine.stop();
             usingSynthRef.current = false;
@@ -609,20 +643,59 @@ export function SoundsDiscoverView({
         );
       };
 
+      const startUrlPlayback = (url: string, offsetSec: number, toastMsg: string) => {
+        vybeSoundEngine.stop();
+        usingSynthRef.current = false;
+        bufferPlayerRef.current.stop();
+        const fallbackToHtmlAudio = () => {
+          usingBufferRef.current = false;
+          if (!el) return;
+          const sameSrc =
+            el.src === url || (!url.startsWith('blob:') && el.src.endsWith(url));
+          if (!sameSrc) {
+            el.src = url;
+          }
+          try {
+            el.currentTime = offsetSec;
+          } catch {
+            // ignore before metadata
+          }
+          el.volume = Math.max(0, Math.min(1, volume));
+          el.muted = volume === 0;
+          void el.play().catch(() => {
+            onShowToast?.(toastMsg, '🎵');
+          });
+        };
+
+        if (isSameOriginMediaUrl(url)) {
+          el?.pause();
+          usingBufferRef.current = true;
+          bufferPlayerRef.current.play({
+            url,
+            offsetSec,
+            loop: false,
+            volume,
+            onEnded: () => {
+              usingBufferRef.current = false;
+              setIsPlaying(false);
+              setCurrentTimeSec(0);
+              clearMediaSession();
+            },
+            onFallback: fallbackToHtmlAudio,
+          });
+        } else {
+          fallbackToHtmlAudio();
+        }
+        setIsPlaying(true);
+      };
+
       if (sameTrack) {
         if (isPlaying) {
           pauseTrack();
         } else {
           startTrackFocus();
           if (track.audioUrl && el) {
-            vybeSoundEngine.stop();
-            usingSynthRef.current = false;
-            el.volume = volume;
-            el.muted = volume === 0;
-            void el.play().catch(() => {
-              onShowToast?.('Tap play again to start audio.', '🎵');
-            });
-            setIsPlaying(true);
+            startUrlPlayback(track.audioUrl, currentTimeSec || 0, 'Tap play again to start audio.');
           } else {
             vybeSoundEngine.start(track.themeIndex);
             usingSynthRef.current = true;
@@ -633,6 +706,8 @@ export function SoundsDiscoverView({
       }
 
       // Starting a different track cleanly resets any prior audio source and claims focus
+      bufferPlayerRef.current.stop();
+      usingBufferRef.current = false;
       vybeSoundEngine.stop();
       usingSynthRef.current = false;
       startTrackFocus();
@@ -641,15 +716,7 @@ export function SoundsDiscoverView({
       setAudioDurationSec(track.durationSec || 0);
 
       if (track.audioUrl && el) {
-        el.pause();
-        el.src = track.audioUrl;
-        el.currentTime = 0;
-        el.volume = volume;
-        el.muted = volume === 0;
-        void el.play().catch(() => {
-          onShowToast?.('Tap play to start audio playback.', '🎵');
-        });
-        setIsPlaying(true);
+        startUrlPlayback(track.audioUrl, 0, 'Tap play to start audio playback.');
       } else {
         if (el) {
           el.pause();
@@ -662,7 +729,7 @@ export function SoundsDiscoverView({
 
       recordTrackPlayIfNeeded(track);
     },
-    [activeTrack?.id, isPlaying, onShowToast, recordTrackPlayIfNeeded, volume]
+    [activeTrack?.id, currentTimeSec, isPlaying, onShowToast, recordTrackPlayIfNeeded, volume]
   );
 
   const handleOpenTrackDetail = useCallback(
@@ -1847,7 +1914,27 @@ export function SoundsDiscoverView({
                   onChange={(e) => {
                     const t = Number(e.target.value);
                     setCurrentTimeSec(t);
-                    if (audioRef.current) {
+                    if (usingBufferRef.current && activeTrack?.audioUrl && isPlaying) {
+                      bufferPlayerRef.current.play({
+                        url: activeTrack.audioUrl,
+                        offsetSec: t,
+                        loop: false,
+                        volume,
+                        onEnded: () => {
+                          usingBufferRef.current = false;
+                          setIsPlaying(false);
+                          setCurrentTimeSec(0);
+                          clearMediaSession();
+                        },
+                        onFallback: () => {
+                          usingBufferRef.current = false;
+                          if (audioRef.current) {
+                            audioRef.current.currentTime = t;
+                            void audioRef.current.play().catch(() => {});
+                          }
+                        },
+                      });
+                    } else if (audioRef.current) {
                       audioRef.current.currentTime = t;
                     }
                   }}

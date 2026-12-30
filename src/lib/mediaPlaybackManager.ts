@@ -586,6 +586,24 @@ export function attachInAppAudioUnlockListener(): void {
   window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
 }
 
+export function isInAppAudioRunning(): boolean {
+  return Boolean(sharedInAppAudioCtx && sharedInAppAudioCtx.state === 'running');
+}
+
+export function unlockInAppAudioSync(): boolean {
+  attachInAppAudioUnlockListener();
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'suspended') {
+    try {
+      void ctx.resume().catch(() => {});
+    } catch {
+      return false;
+    }
+  }
+  return ctx.state === 'running';
+}
+
 export async function unlockInAppAudio(): Promise<boolean> {
   attachInAppAudioUnlockListener();
   const ctx = getOrCreateInAppAudioContext();
@@ -623,10 +641,10 @@ export function syncInAppAudioVolume(
 }
 
 /**
- * Routes a single-source same-origin (e.g. blob: upload or /api/sounds/file/...) media element
- * through the app's own Web Audio API graph so Chromium does not promote its audio to the
- * browser's external Media Output widget. Strictly refuses cross-origin URLs and suspended
- * AudioContexts so playback is NEVER silenced.
+ * Routes a single-source keyed same-origin (e.g. blob: upload) media element through the
+ * app's own Web Audio API graph ONLY when AudioContext is ALREADY running synchronously.
+ * NEVER call this on a reusable <audio>/<video> element that might later switch to a
+ * cross-origin URL (like Firebase Storage), or Chromium will permanently silence that element.
  */
 export function routeElementToInAppAudio(
   el: HTMLMediaElement | null | undefined,
@@ -685,4 +703,199 @@ export function routeElementToInAppAudio(
 export function isElementRoutedInApp(el: HTMLMediaElement | null | undefined): boolean {
   return Boolean(el && inAppAudioNodes.has(el));
 }
+
+const decodedBufferCache = new Map<string, AudioBuffer>();
+const MAX_DECODED_AUDIO_CACHE = 8;
+
+function cacheDecodedBuffer(url: string, buffer: AudioBuffer): void {
+  if (decodedBufferCache.has(url)) {
+    decodedBufferCache.delete(url);
+  }
+  decodedBufferCache.set(url, buffer);
+  if (decodedBufferCache.size > MAX_DECODED_AUDIO_CACHE) {
+    const oldestKey = decodedBufferCache.keys().next().value;
+    if (oldestKey) decodedBufferCache.delete(oldestKey);
+  }
+}
+
+export interface InAppBufferPlayer {
+  play: (opts: {
+    url: string;
+    offsetSec?: number;
+    loop?: boolean;
+    volume?: number;
+    onEnded?: () => void;
+    onFallback: () => void;
+  }) => void;
+  stop: () => void;
+  setVolume: (volume: number) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  isPlaying: () => boolean;
+}
+
+/**
+ * Pure Web Audio API player for same-origin uploaded music (blob: or /api/sounds/file/...).
+ * Uses fetch -> decodeAudioData -> AudioBufferSourceNode so Chrome does NOT create an
+ * external Media Output notification card and NEVER locks any <audio> element.
+ * Calls onFallback() cleanly if decoding fails or URL is cross-origin.
+ */
+export function createInAppBufferPlayer(): InAppBufferPlayer {
+  let activeSource: AudioBufferSourceNode | null = null;
+  let activeGain: GainNode | null = null;
+  let activeBuffer: AudioBuffer | null = null;
+  let activeLoop = false;
+  let activeVolume = 0.85;
+  let startedAtCtxTime = 0;
+  let startedOffsetSec = 0;
+  let playing = false;
+  let playSeq = 0;
+
+  const stopInternal = () => {
+    playSeq += 1;
+    playing = false;
+    if (activeSource) {
+      activeSource.onended = null;
+      try {
+        activeSource.stop();
+      } catch {
+        // ignore if already stopped
+      }
+      try {
+        activeSource.disconnect();
+      } catch {
+        // ignore
+      }
+      activeSource = null;
+    }
+    if (activeGain) {
+      try {
+        activeGain.disconnect();
+      } catch {
+        // ignore
+      }
+      activeGain = null;
+    }
+  };
+
+  const startBufferNow = (
+    ctx: AudioContext,
+    buffer: AudioBuffer,
+    offsetSec: number,
+    loop: boolean,
+    volume: number,
+    onEnded?: () => void
+  ) => {
+    const clampedVol = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+    const safeOffset =
+      buffer.duration > 0 ? Math.max(0, offsetSec % buffer.duration) : Math.max(0, offsetSec);
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    source.loop = loop;
+    gain.gain.setValueAtTime(clampedVol, ctx.currentTime);
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    activeSource = source;
+    activeGain = gain;
+    activeBuffer = buffer;
+    activeLoop = loop;
+    activeVolume = clampedVol;
+    startedAtCtxTime = ctx.currentTime;
+    startedOffsetSec = safeOffset;
+    playing = true;
+    source.onended = () => {
+      if (activeSource === source) {
+        activeSource = null;
+        playing = false;
+        if (!loop) onEnded?.();
+      }
+    };
+    source.start(0, safeOffset);
+  };
+
+  return {
+    play: ({ url, offsetSec = 0, loop = false, volume = 0.85, onEnded, onFallback }) => {
+      stopInternal();
+      if (!isSameOriginMediaUrl(url)) {
+        onFallback();
+        return;
+      }
+      unlockInAppAudioSync();
+      const ctx = getOrCreateInAppAudioContext();
+      if (!ctx || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') {
+        onFallback();
+        return;
+      }
+
+      const seq = playSeq;
+      const cached = decodedBufferCache.get(url);
+      if (cached) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume().then(() => {
+            if (playSeq !== seq) return;
+            if (ctx.state === 'running') {
+              startBufferNow(ctx, cached, offsetSec, loop, volume, onEnded);
+            } else {
+              onFallback();
+            }
+          }).catch(() => {
+            if (playSeq === seq) onFallback();
+          });
+          return;
+        }
+        startBufferNow(ctx, cached, offsetSec, loop, volume, onEnded);
+        return;
+      }
+
+      void fetch(url)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((arr) => ctx.decodeAudioData(arr))
+        .then((decoded) => {
+          if (playSeq !== seq) return;
+          cacheDecodedBuffer(url, decoded);
+          if (ctx.state === 'suspended') {
+            return ctx.resume().then(() => {
+              if (playSeq !== seq) return;
+              if (ctx.state === 'running') {
+                startBufferNow(ctx, decoded, offsetSec, loop, volume, onEnded);
+              } else {
+                onFallback();
+              }
+            });
+          }
+          startBufferNow(ctx, decoded, offsetSec, loop, volume, onEnded);
+        })
+        .catch(() => {
+          if (playSeq === seq) onFallback();
+        });
+    },
+    stop: stopInternal,
+    setVolume: (volume: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+      activeVolume = clamped;
+      if (activeGain && sharedInAppAudioCtx) {
+        try {
+          activeGain.gain.setTargetAtTime(clamped, sharedInAppAudioCtx.currentTime, 0.015);
+        } catch {
+          activeGain.gain.value = clamped;
+        }
+      }
+    },
+    getCurrentTime: () => {
+      if (!playing || !sharedInAppAudioCtx) return startedOffsetSec;
+      const raw = startedOffsetSec + Math.max(0, sharedInAppAudioCtx.currentTime - startedAtCtxTime);
+      if (activeLoop && activeBuffer && activeBuffer.duration > 0) {
+        return raw % activeBuffer.duration;
+      }
+      return activeBuffer && activeBuffer.duration > 0 ? Math.min(activeBuffer.duration, raw) : raw;
+    },
+    getDuration: () => activeBuffer?.duration || 0,
+    isPlaying: () => playing,
+  };
+}
+
 

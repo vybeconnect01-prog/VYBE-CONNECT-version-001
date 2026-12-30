@@ -51,11 +51,14 @@ import {
 import {
   claimAudioFocus,
   clearMediaSession,
+  createInAppBufferPlayer,
   hardenInAppMediaElement,
+  isInAppAudioRunning,
+  isSameOriginMediaUrl,
   releaseAudioFocus,
   routeElementToInAppAudio,
   syncInAppAudioVolume,
-  unlockInAppAudio,
+  unlockInAppAudioSync,
 } from '../lib/mediaPlaybackManager';
 import { GiftTier, LiveChatMessage, LivePoll, StoredPlatformSound } from '../types/vybe';
 import { ConcreteVideoQualityTier, VideoRendition } from '../utils/videoQuality';
@@ -178,6 +181,7 @@ export function CameraCreateStudio({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const composerVideoRef = useRef<HTMLVideoElement | null>(null);
   const studioAudioRef = useRef<HTMLAudioElement | null>(null);
+  const studioBufferPlayerRef = useRef(createInAppBufferPlayer());
   const streamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -362,6 +366,7 @@ export function CameraCreateStudio({
   };
 
   const stopStudioAudio = () => {
+    studioBufferPlayerRef.current.stop();
     const audio = studioAudioRef.current;
     if (audio) {
       try {
@@ -394,21 +399,22 @@ export function CameraCreateStudio({
       },
       { preserveIds: ['studio-audio-preview'] }
     );
-    const startPlay = () => {
+    // Unlock AudioContext synchronously WITHOUT gating vid.play() behind an async .then()
+    // so mobile Chrome / Safari preserve the user gesture and produce sound immediately.
+    unlockInAppAudioSync();
+    if (isInAppAudioRunning() && isSameOriginMediaUrl(capturedPreviewUrl || vid.currentSrc || vid.src)) {
       routeElementToInAppAudio(vid, {
         volume: effectiveVol,
         muted: effectiveVol === 0,
         srcOverride: capturedPreviewUrl,
       });
-      void vid.play().catch(() => {});
-    };
-    void unlockInAppAudio()
-      .then(() => {
-        startPlay();
-      })
-      .catch(() => {
-        startPlay();
-      });
+    } else {
+      syncInAppAudioVolume(vid, effectiveVol, effectiveVol === 0);
+    }
+    void vid.play().catch(() => {
+      // Retry once muted only if browser strictly blocks autoplay
+      syncInAppAudioVolume(vid, effectiveVol, effectiveVol === 0);
+    });
   };
 
   const startSoundPlayback = (
@@ -421,53 +427,65 @@ export function CameraCreateStudio({
 
     if (sound?.audioUrl && audio) {
       vybeSoundEngine.stop();
+      studioBufferPlayerRef.current.stop();
       const targetUrl = sound.audioUrl;
-      const sameSrc =
-        audio.src === targetUrl ||
-        (!targetUrl.startsWith('blob:') && audio.src.endsWith(targetUrl));
-      if (!sameSrc) {
-        audio.src = targetUrl;
-      }
-      audio.volume = Math.max(0, Math.min(1, musicVolume));
+      const clampedVol = Math.max(0, Math.min(1, musicVolume));
       const rawOffset = Math.max(0, musicStartSec + offsetSec);
-      const boundedDur =
-        Number.isFinite(audio.duration) && audio.duration > 0
-          ? audio.duration
-          : sound.durationSec || 0;
-      const seekTime = boundedDur > 0 ? rawOffset % boundedDur : rawOffset;
-      try {
-        audio.currentTime = seekTime;
-      } catch {
-        // Metadata not ready yet; loadedmetadata handler will keep volume synced
-      }
       hardenInAppMediaElement(audio);
       clearMediaSession();
       claimAudioFocus(
         'studio-audio-preview',
         () => {
+          studioBufferPlayerRef.current.stop();
           if (studioAudioRef.current && !studioAudioRef.current.paused) {
             studioAudioRef.current.pause();
           }
         },
         { preserveIds: ['studio-video-preview'] }
       );
-      void unlockInAppAudio()
-        .then(() => {
-          routeElementToInAppAudio(audio, {
-            volume: musicVolume,
-            muted: musicVolume === 0,
-            srcOverride: targetUrl,
-          });
-          void audio.play().catch(() => {});
-        })
-        .catch(() => {
-          void audio.play().catch(() => {});
+
+      const fallbackToHtmlAudio = () => {
+        const sameSrc =
+          audio.src === targetUrl ||
+          (!targetUrl.startsWith('blob:') && audio.src.endsWith(targetUrl));
+        if (!sameSrc) {
+          audio.src = targetUrl;
+        }
+        audio.muted = clampedVol === 0;
+        audio.volume = clampedVol;
+        const boundedDur =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : sound.durationSec || 0;
+        const seekTime = boundedDur > 0 ? rawOffset % boundedDur : rawOffset;
+        try {
+          audio.currentTime = seekTime;
+        } catch {
+          // Metadata not ready yet; loadedmetadata handler will keep volume synced
+        }
+        void audio.play().catch(() => {});
+      };
+
+      // Play same-origin uploaded music via Web Audio buffer (no Chrome Media Output card,
+      // and NEVER captures the reusable <audio> element with createMediaElementSource).
+      if (isSameOriginMediaUrl(targetUrl)) {
+        audio.pause();
+        studioBufferPlayerRef.current.play({
+          url: targetUrl,
+          offsetSec: rawOffset,
+          loop: true,
+          volume: clampedVol,
+          onFallback: fallbackToHtmlAudio,
         });
+      } else {
+        fallbackToHtmlAudio();
+      }
       setStudioAudioPlaying(true);
       setPreviewingSoundKey(previewKey ?? null);
       return;
     }
 
+    studioBufferPlayerRef.current.stop();
     if (audio) {
       try {
         audio.pause();
@@ -487,6 +505,7 @@ export function CameraCreateStudio({
   };
 
   const pauseStudioAudioOnly = () => {
+    studioBufferPlayerRef.current.stop();
     const audio = studioAudioRef.current;
     if (audio) {
       try {
@@ -610,8 +629,10 @@ export function CameraCreateStudio({
 
   useEffect(() => {
     const clamped = Math.max(0, Math.min(1, musicVolume));
+    studioBufferPlayerRef.current.setVolume(clamped);
     if (studioAudioRef.current) {
-      syncInAppAudioVolume(studioAudioRef.current, clamped, clamped === 0);
+      studioAudioRef.current.muted = clamped === 0;
+      studioAudioRef.current.volume = clamped;
     }
     vybeSoundEngine.setVolume(clamped);
   }, [musicVolume]);
@@ -1175,9 +1196,7 @@ export function CameraCreateStudio({
       composerVideoRef.current
     ) {
       startSoundPlayback(initialMeta, composerVideoRef.current.currentTime || 0);
-      composerVideoRef.current.volume = videoVolume;
-      composerVideoRef.current.muted = videoVolume === 0;
-      void composerVideoRef.current.play().catch(() => {});
+      playComposerVideoInApp(composerVideoRef.current);
     } else {
       startSoundPlayback(initialMeta, 0);
     }
@@ -2556,11 +2575,7 @@ export function CameraCreateStudio({
                         },
                         { preserveIds: ['studio-audio-preview'] }
                       );
-                      routeElementToInAppAudio(vid, {
-                        volume: videoVolume,
-                        muted: videoVolume === 0,
-                        srcOverride: capturedPreviewUrl,
-                      });
+                      syncInAppAudioVolume(vid, videoVolume, videoVolume === 0);
                       setVideoPlaying(true);
                       if (activeStudioSound) {
                         startSoundPlayback(

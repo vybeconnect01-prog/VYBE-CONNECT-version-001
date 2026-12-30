@@ -520,8 +520,28 @@ async function runTests() {
     assert.ok(previewVideoTag.includes('disableRemotePlayback'));
     assert.ok(camSrc.includes('data-testid="studio-in-app-video-controls"'));
     assert.ok(camSrc.includes('routeElementToInAppAudio'));
-    assert.ok(camSrc.includes('unlockInAppAudio'));
+    assert.ok(camSrc.includes('unlockInAppAudioSync'));
+    assert.ok(camSrc.includes('createInAppBufferPlayer'));
+    assert.ok(
+      !camSrc.includes('unlockInAppAudio()\n      .then(() => {\n        startPlay();'),
+      'CameraCreateStudio must not delay vid.play() behind an async unlockInAppAudio().then()'
+    );
     assert.ok(camSrc.includes('clearMediaSession'));
+
+    const soundsSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/SoundsDiscoverView.tsx'),
+      'utf8'
+    );
+    assert.ok(soundsSrc.includes('createInAppBufferPlayer'));
+    const feedSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/FeedView.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      feedSrc.includes('(autoplayMuted || !soundEnabled)'),
+      'FeedView must show Tap for sound whenever video is muted'
+    );
+    assert.ok(feedSrc.includes('unlockInAppAudioSync'));
 
     for (const rel of [
       'src/components/FeedView.tsx',

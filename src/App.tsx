@@ -167,10 +167,12 @@ import { uploadMediaWithFallback } from './lib/mediaUpload';
 import {
   claimAudioFocus,
   clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
   getSectionActivePostId,
   getSectionScrollTop,
   hardenInAppMediaElement,
+  isSameOriginMediaUrl,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -1384,6 +1386,7 @@ export default function App() {
   const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
   const [activePhoneAudioUrl, setActivePhoneAudioUrl] = useState<string | null>(null);
   const phoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const homeBufferPlayerRef = useRef(createInAppBufferPlayer());
   const uploadedObjectUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
@@ -6683,6 +6686,7 @@ export default function App() {
     if (activeSection !== 'home') {
       stopAllPlayback();
       setActivePhoneAudioUrl(null);
+      homeBufferPlayerRef.current.stop();
       if (phoneAudioRef.current) {
         pauseAndReleaseMediaElement(phoneAudioRef.current, { releaseSource: true });
       }
@@ -6701,12 +6705,15 @@ export default function App() {
     const postSwitched = lastAudioPostIdRef.current !== scopedAudioPostKey;
     lastAudioPostIdRef.current = scopedAudioPostKey;
 
-    if (postSwitched && audioEl) {
-      pauseAndReleaseMediaElement(audioEl);
-      try {
-        audioEl.currentTime = 0;
-      } catch {
-        // ignore before metadata
+    if (postSwitched) {
+      homeBufferPlayerRef.current.stop();
+      if (audioEl) {
+        pauseAndReleaseMediaElement(audioEl);
+        try {
+          audioEl.currentTime = 0;
+        } catch {
+          // ignore before metadata
+        }
       }
       vybeSoundEngine.stop();
     }
@@ -6725,6 +6732,7 @@ export default function App() {
       isTabVisible;
 
     if (!shouldPlayOnHome) {
+      homeBufferPlayerRef.current.stop();
       if (audioEl) {
         pauseAndReleaseMediaElement(audioEl, { releaseSource: activeSection !== 'home' });
       }
@@ -6755,42 +6763,66 @@ export default function App() {
 
     if (resolvedAudioUrl && audioEl) {
       vybeSoundEngine.stop();
-      const switchedTrack =
-        audioEl.src !== resolvedAudioUrl &&
-        (!resolvedAudioUrl.startsWith('blob:') ? !audioEl.src.endsWith(resolvedAudioUrl) : true);
-      if (switchedTrack) {
-        audioEl.src = resolvedAudioUrl;
-      }
-      if ((switchedTrack || postSwitched) && typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0) {
-        try {
-          audioEl.currentTime = activePost.soundStartSec;
-        } catch {
-          // ignore before metadata
-        }
-      }
-      audioEl.muted = musicVol === 0;
-      audioEl.volume = musicVol;
       if (musicVol === 0) {
+        homeBufferPlayerRef.current.stop();
         pauseAndReleaseMediaElement(audioEl);
         releaseAudioFocus('home-bg-audio');
-      } else {
-        // When overlaid on a video post, preserve the active <video> element instead of pausing it
-        claimAudioFocus(
-          'home-bg-audio',
-          () => {
-            if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
-            vybeSoundEngine.stop();
-          },
-          { preserveFeedVideo: isVideoPost }
-        );
+        return;
+      }
+      const startOffset =
+        typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0
+          ? activePost.soundStartSec
+          : 0;
+      const fallbackToHtmlAudio = () => {
+        const switchedTrack =
+          audioEl.src !== resolvedAudioUrl &&
+          (!resolvedAudioUrl.startsWith('blob:') ? !audioEl.src.endsWith(resolvedAudioUrl) : true);
+        if (switchedTrack) {
+          audioEl.src = resolvedAudioUrl;
+        }
+        if ((switchedTrack || postSwitched) && startOffset > 0) {
+          try {
+            audioEl.currentTime = startOffset;
+          } catch {
+            // ignore before metadata
+          }
+        }
+        audioEl.muted = false;
+        audioEl.volume = musicVol;
         clearMediaSession();
         void audioEl.play().catch(() => {
           // Playback waiting for user gesture
         });
+      };
+
+      // When overlaid on a video post, preserve the active <video> element instead of pausing it
+      claimAudioFocus(
+        'home-bg-audio',
+        () => {
+          homeBufferPlayerRef.current.stop();
+          if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
+          vybeSoundEngine.stop();
+        },
+        { preserveFeedVideo: isVideoPost }
+      );
+      clearMediaSession();
+      if (isSameOriginMediaUrl(resolvedAudioUrl)) {
+        pauseAndReleaseMediaElement(audioEl);
+        homeBufferPlayerRef.current.play({
+          url: resolvedAudioUrl,
+          offsetSec: startOffset,
+          loop: true,
+          volume: musicVol,
+          onFallback: fallbackToHtmlAudio,
+        });
+      } else {
+        homeBufferPlayerRef.current.stop();
+        fallbackToHtmlAudio();
       }
       return;
     }
 
+    homeBufferPlayerRef.current.stop();
     if (audioEl) {
       pauseAndReleaseMediaElement(audioEl, { releaseSource: true });
     }
@@ -6844,6 +6876,7 @@ export default function App() {
   // Strict lifecycle cleanup on tab hide / close / unmount
   useEffect(() => {
     const stopAllHomeAudio = () => {
+      homeBufferPlayerRef.current.stop();
       if (phoneAudioRef.current) {
         pauseAndReleaseMediaElement(phoneAudioRef.current);
       }

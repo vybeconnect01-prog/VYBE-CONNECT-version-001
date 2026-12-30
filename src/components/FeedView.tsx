@@ -53,6 +53,7 @@ import {
   setSectionQualityPreference,
   setSectionScrollTop,
   stopAllPlayback,
+  unlockInAppAudioSync,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
 import {
@@ -1254,11 +1255,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           </button>
         </div>
       )}
-      {isActive && !videoError && !isPaused && autoplayMuted && (
+      {isActive && !videoError && !isPaused && (autoplayMuted || !soundEnabled) && (
         <button
           type="button"
+          data-testid="feed-tap-for-sound"
           onClick={(e) => {
             e.stopPropagation();
+            unlockInAppAudioSync();
             const el = videoRef.current;
             if (el) {
               const targetVol = Math.max(0.1, Math.min(1, Number.isFinite(videoVolume) && videoVolume > 0 ? videoVolume : 0.9));
@@ -1284,7 +1287,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           onDoubleClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           className={`absolute right-3 z-25 flex flex-col items-end ${
-            autoplayMuted && !isPaused
+            (autoplayMuted || !soundEnabled) && !isPaused
               ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
               : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
           }`}
@@ -1822,6 +1825,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
                     );
                     videoNode.muted = false;
                     videoNode.volume = targetVol;
+                    unlockInAppAudioSync();
                     if (!isPaused) {
                       void videoNode.play().catch(() => {});
                     }
