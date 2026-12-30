@@ -14,12 +14,11 @@ function readRepoFile(relPath: string): string {
 }
 
 async function runStaticUiChecks() {
-  // TASK 1 — Video Action Rail must contain EXACTLY 5 actions
+  // TASK 1 — Complete Right-Side Video Action Stack (Profile/Follow, Like, Comments, Save, Share, Audio Artwork)
   const feedSrc = readRepoFile('src/components/FeedView.tsx');
   const railStart = feedSrc.indexOf('data-testid="video-action-rail"');
   assert(railStart !== -1, 'FeedView must render data-testid="video-action-rail"');
-  // Find closing </div> of the rail block (before bottom-left info overlay)
-  const railSlice = feedSrc.slice(railStart, railStart + 5200);
+  const railSlice = feedSrc.slice(railStart, railStart + 8200);
   const railEndMarker = railSlice.indexOf('{/* Bottom-Left Creator Info');
   const railBlock = railEndMarker !== -1 ? railSlice.slice(0, railEndMarker) : railSlice;
 
@@ -28,16 +27,22 @@ async function runStaticUiChecks() {
   );
   assert.deepEqual(
     railActions,
-    ['profile', 'like', 'comments', 'share', 'save'],
-    `Expected exactly 5 rail actions in order, got: ${JSON.stringify(railActions)}`
+    ['profile', 'like', 'comments', 'save', 'share', 'audio'],
+    `Expected complete 6-item rail stack in order, got: ${JSON.stringify(railActions)}`
   );
   assert(!railBlock.includes('Repeat2'), 'Repost icon must NOT be in the right-side action rail');
   assert(!railBlock.includes('Volume2'), 'Sound On icon must NOT be in the right-side action rail');
   assert(!railBlock.includes('VolumeX'), 'Sound Off icon must NOT be in the right-side action rail');
   assert(!railBlock.includes('Music2'), 'Separate Music button must NOT be in the right-side action rail');
   assert(
-    feedSrc.includes('Music2') && feedSrc.includes('Volume2') && feedSrc.includes('VolumeX'),
-    'Music attribution and audio mute/unmute controls must remain preserved outside the rail'
+    feedSrc.includes('Music2') &&
+      feedSrc.includes('Volume2') &&
+      feedSrc.includes('VolumeX') &&
+      feedSrc.includes('feed-audio-info-button') &&
+      feedSrc.includes('feed-audio-volume-toggle') &&
+      feedSrc.includes('Original Sound') &&
+      feedSrc.includes('Vybe Studio'),
+    'Audio attribution, source labels, mute/unmute, and volume controls must remain preserved outside the rail'
   );
 
   // TASK 3 — Profile tabs vertical layout (Icon above Label above Count)

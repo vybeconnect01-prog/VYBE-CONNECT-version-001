@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Disc3,
   Eye,
   Flag,
   Heart,
@@ -48,11 +49,13 @@ import {
   releaseAudioFocus,
   resetSectionPlayback,
   setActiveFeedVideoId,
+  setPersistedVolume,
   setSectionPausedState,
   setSectionPlaybackTimestamp,
   setSectionQualityPreference,
   setSectionScrollTop,
   stopAllPlayback,
+  subscribeVolumeChange,
   unlockInAppAudioSync,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
@@ -72,6 +75,7 @@ import {
   FeedMode,
   GiftTier,
   LiveChatMessage,
+  StoredPlatformSound,
   UserSubscriptionState,
   VybePost,
 } from '../types/vybe';
@@ -88,6 +92,19 @@ interface HeartBurst {
   id: string;
   x: number;
   y: number;
+}
+
+export interface FeedAudioTarget {
+  soundName?: string;
+  soundId?: string;
+  soundUrl?: string;
+  sourceLabel: 'Original Sound' | 'Vybe Studio';
+  sourceName: string;
+  coverUrl?: string;
+  postId?: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isStudioAudio: boolean;
 }
 
 const EMPTY_BURSTS: HeartBurst[] = [];
@@ -153,8 +170,9 @@ interface FeedViewProps {
   onOpenHub: () => void;
   onToggleLiveFollow: () => void;
   onSendLiveChat: (text: string) => void;
+  storedSounds?: StoredPlatformSound[];
   onUploadPhoneMusic?: (file: File) => void;
-  onOpenMusicDiscover?: (soundName?: string) => void;
+  onOpenMusicDiscover?: (soundName?: string, target?: FeedAudioTarget) => void;
   onRegisterView?: (postId: string) => void;
   onPromoteVideo?: (postId: string) => void;
   premiumState?: UserSubscriptionState | null;
@@ -744,16 +762,20 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   }, [posterUrl, retryNonce]);
 
   useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-    const clampedVol = Math.max(0, Math.min(1, baseVol));
-    const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
-    el.volume = shouldMute ? 0 : clampedVol;
-    el.muted = shouldMute;
-    if (shouldMute || !el.muted) {
-      setAutoplayMuted(false);
-    }
+    const syncVideoAudio = (masterVol: number) => {
+      const el = videoRef.current;
+      if (!el) return;
+      const clipVol = Number.isFinite(videoVolume) ? Math.max(0, Math.min(1, videoVolume)) : 1;
+      const effectiveVol = Math.max(0, Math.min(1, masterVol * clipVol));
+      const shouldMute = !soundEnabled || !isActive || effectiveVol === 0;
+      el.volume = shouldMute ? 0 : effectiveVol;
+      el.muted = shouldMute;
+      if (shouldMute || !el.muted) {
+        setAutoplayMuted(false);
+      }
+    };
+    syncVideoAudio(getPersistedVolume());
+    return subscribeVolumeChange((nextVol) => syncVideoAudio(nextVol));
   }, [soundEnabled, isActive, videoVolume]);
 
   // Register this <video> element with the centralized playback controller using a section-scoped ID
@@ -817,8 +839,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         stopThisVideo,
         hasAttachedAudio ? { preserveIds: ['home-bg-audio'] } : undefined
       );
-      const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-      const clampedVol = Math.max(0, Math.min(1, baseVol));
+      const masterVol = getPersistedVolume();
+      const clipVol = Number.isFinite(videoVolume) ? Math.max(0, Math.min(1, videoVolume)) : 1;
+      const clampedVol = Math.max(0, Math.min(1, masterVol * clipVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
       el.muted = shouldMute;
       el.volume = shouldMute ? 0 : clampedVol;
@@ -1264,7 +1287,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             unlockInAppAudioSync();
             const el = videoRef.current;
             if (el) {
-              const targetVol = Math.max(0.1, Math.min(1, Number.isFinite(videoVolume) && videoVolume > 0 ? videoVolume : 0.9));
+              const currentMaster = getPersistedVolume();
+              const nextMaster = currentMaster > 0.02 ? currentMaster : 0.9;
+              if (currentMaster <= 0.02) {
+                setPersistedVolume(nextMaster);
+              }
+              const clipVol = Number.isFinite(videoVolume) && videoVolume > 0 ? Math.min(1, videoVolume) : 1;
+              const targetVol = Math.max(0.05, Math.min(1, nextMaster * clipVol));
               el.muted = false;
               el.volume = targetVol;
               void el.play().catch(() => {});
@@ -1405,7 +1434,10 @@ interface FeedPostSlideProps {
   onSharePost: (postId: string) => void;
   onToggleRepost?: (postId: string) => void;
   onToggleSave: (postId: string) => void;
-  onOpenMusic: (soundName?: string) => void;
+  matchedSound?: StoredPlatformSound;
+  masterVolume: number;
+  onMasterVolumeChange: (vol: number) => void;
+  onOpenMusic: (soundName?: string, target?: FeedAudioTarget) => void;
   onToggleSound: () => void;
   onReportVideo: (postId: string) => void;
   onNotInterestedPost?: (post: VybePost) => void;
@@ -1455,6 +1487,9 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onSharePost,
   onToggleRepost,
   onToggleSave,
+  matchedSound,
+  masterVolume,
+  onMasterVolumeChange,
   onOpenMusic,
   onToggleSound,
   onReportVideo,
@@ -1466,6 +1501,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onMarkVideoUnavailable,
   onRecoveredMediaUrl,
 }: FeedPostSlideProps) {
+  const [volumeSliderOpen, setVolumeSliderOpen] = useState(false);
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
@@ -1473,6 +1509,37 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
     ? currentUserAvatarUrl || post.authorAvatarUrl
     : post.authorAvatarUrl;
   const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
+
+  const audioMeta = useMemo<FeedAudioTarget>(() => {
+    const rawSound = (post.sound || '').trim();
+    const isStudio = Boolean(
+      matchedSound ||
+        post.soundId ||
+        post.soundUrl ||
+        (rawSound && !/^original sound/i.test(rawSound))
+    );
+    const title = matchedSound?.title || rawSound || `Original Sound — ${post.handle}`;
+    const sourceName =
+      matchedSound?.artist ||
+      matchedSound?.uploaderHandle ||
+      post.handle ||
+      post.authorName ||
+      'Vybe Creator';
+    const coverUrl = matchedSound?.coverUrl || resolvedCreatorAvatarUrl || undefined;
+    return {
+      soundName: title,
+      soundId: post.soundId || matchedSound?.id,
+      soundUrl: post.soundUrl || matchedSound?.audioUrl,
+      sourceLabel: isStudio ? 'Vybe Studio' : 'Original Sound',
+      sourceName,
+      coverUrl,
+      postId: post.id,
+      authorHandle: post.handle,
+      authorAvatarUrl: resolvedCreatorAvatarUrl,
+      isStudioAudio: isStudio,
+    };
+  }, [matchedSound, post.authorName, post.handle, post.id, post.sound, post.soundId, post.soundUrl, resolvedCreatorAvatarUrl]);
+  const isAudioActivelyPlaying = isActive && !isPaused && soundEnabled && masterVolume > 0;
 
   return (
     <article
@@ -1620,15 +1687,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
         </div>
       )}
 
-      {/* Compact Right Vertical Action Rail — Exactly 5 Actions */}
+      {/* Right Vertical Video Action Stack */}
       <div
         data-testid="video-action-rail"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
         onTouchStart={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute right-2.5 bottom-[max(14px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-2.5"
+        className="absolute right-2.5 bottom-[max(16px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-3"
       >
-        {/* 1. Profile / Follow */}
-        <div className="relative mb-1 flex flex-col items-center">
+        {/* 1. Creator Profile & Follow */}
+        <div className="relative mb-1.5 flex flex-col items-center">
           <button
             type="button"
             data-testid="rail-action-profile"
@@ -1640,7 +1709,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             onDoubleClick={(e) => e.stopPropagation()}
             aria-label={`Open ${post.handle} profile`}
             title={`View ${post.handle} profile`}
-            className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
+            className="w-11 h-11 rounded-full border-2 border-white bg-black/60 overflow-hidden shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
           >
             <UserAvatar
               key={post.authorUid || post.id}
@@ -1656,6 +1725,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           {!post.isMine && (
             <button
               type="button"
+              data-testid="rail-follow-button"
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleFollow(post.id);
@@ -1664,14 +1734,15 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               aria-label={
                 post.followed ? `Unfollow ${post.handle}` : `Follow ${post.handle}`
               }
-              className={`absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-4.5 h-4.5 rounded-full flex items-center justify-center shadow-md transition active:scale-90 cursor-pointer ${
-                post.followed ? 'bg-white text-obsidian' : 'bg-vybePurple text-white'
+              title={post.followed ? 'Following' : 'Follow'}
+              className={`absolute -bottom-2 left-1/2 -translate-x-1/2 w-5 h-5 rounded-full flex items-center justify-center shadow-md border border-black/60 transition active:scale-90 cursor-pointer ${
+                post.followed ? 'bg-white text-black' : 'bg-rose-500 text-white'
               }`}
             >
               {post.followed ? (
-                <Check className="w-2.5 h-2.5 stroke-[3]" />
+                <Check className="w-3 h-3 stroke-[3]" />
               ) : (
-                <Plus className="w-2.5 h-2.5 stroke-[3]" />
+                <Plus className="w-3 h-3 stroke-[3]" />
               )}
             </button>
           )}
@@ -1686,13 +1757,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
           <div
-            className={`w-10 h-10 rounded-full bg-black/45 flex items-center justify-center transition active:scale-75 ${
-              post.liked ? 'text-vybePink' : 'text-white group-hover:text-vybePink'
+            className={`w-10 h-10 flex items-center justify-center transition active:scale-75 ${
+              post.liked ? 'text-rose-500' : 'text-white group-hover:scale-105'
             }`}
           >
-            <Heart className={`w-5 h-5 drop-shadow ${post.liked ? 'fill-vybePink' : ''}`} />
+            <Heart
+              className={`w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)] ${
+                post.liked ? 'fill-rose-500' : ''
+              }`}
+            />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
             {post.likes.toLocaleString()}
           </span>
         </button>
@@ -1705,31 +1780,15 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           aria-label="Open comments"
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <div className="w-10 h-10 rounded-full bg-black/45 flex items-center justify-center text-white group-hover:text-vybeCyan active:scale-90 transition">
-            <MessageCircle className="w-5 h-5 drop-shadow" />
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
+            <MessageCircle className="w-7 h-7 fill-white/10 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]" />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
-            {post.comments.length}
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {post.comments.length.toLocaleString()}
           </span>
         </button>
 
-        {/* 4. Share */}
-        <button
-          type="button"
-          data-testid="rail-action-share"
-          onClick={() => onSharePost(post.id)}
-          aria-label="Share Vybe"
-          className="flex flex-col items-center gap-0.5 cursor-pointer group"
-        >
-          <div className="w-10 h-10 rounded-full bg-black/45 flex items-center justify-center text-white group-hover:text-vybeCyan active:scale-90 transition">
-            <Share2 className="w-5 h-5 drop-shadow" />
-          </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
-            {post.shares.toLocaleString()}
-          </span>
-        </button>
-
-        {/* 5. Save */}
+        {/* 4. Save / Bookmark */}
         <button
           type="button"
           data-testid="rail-action-save"
@@ -1737,22 +1796,69 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           aria-label={post.saved ? 'Unsave Vybe' : 'Save Vybe'}
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <div
-            className={`w-10 h-10 rounded-full bg-black/45 flex items-center justify-center transition active:scale-90 ${
-              post.saved ? 'text-vybeCyan' : 'text-white'
-            }`}
-          >
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
             <Bookmark
-              className={`w-5 h-5 drop-shadow ${post.saved ? 'fill-vybeCyan' : ''}`}
+              className={`w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)] ${
+                post.saved ? 'fill-white text-white' : ''
+              }`}
             />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow">
-            {post.saved ? 'Saved' : 'Save'}
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {typeof post.saves === 'number' && post.saves > 0
+              ? post.saves.toLocaleString()
+              : post.saved
+              ? 'Saved'
+              : 'Save'}
           </span>
+        </button>
+
+        {/* 5. Share */}
+        <button
+          type="button"
+          data-testid="rail-action-share"
+          onClick={() => onSharePost(post.id)}
+          aria-label="Share Vybe"
+          className="flex flex-col items-center gap-0.5 cursor-pointer group"
+        >
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
+            <Share2 className="w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]" />
+          </div>
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {post.shares.toLocaleString()}
+          </span>
+        </button>
+
+        {/* 6. Audio / Record Artwork */}
+        <button
+          type="button"
+          data-testid="rail-action-audio"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenMusic(audioMeta.soundName, audioMeta);
+          }}
+          aria-label={`Open audio: ${audioMeta.soundName}`}
+          title={`${audioMeta.soundName} (${audioMeta.sourceLabel})`}
+          className="mt-1 flex flex-col items-center cursor-pointer group"
+        >
+          <div
+            className={`w-10 h-10 rounded-full p-1 bg-gradient-to-tr from-zinc-900 via-zinc-700 to-zinc-900 border-2 border-white/75 shadow-[0_3px_12px_rgba(0,0,0,0.85)] flex items-center justify-center overflow-hidden transition group-hover:scale-105 active:scale-95 ${
+              isAudioActivelyPlaying ? 'animate-spin-slow' : ''
+            }`}
+          >
+            {audioMeta.coverUrl ? (
+              <img
+                src={audioMeta.coverUrl}
+                alt={audioMeta.soundName || 'Audio artwork'}
+                className="w-full h-full rounded-full object-cover"
+              />
+            ) : (
+              <Disc3 className="w-5 h-5 text-white" />
+            )}
+          </div>
         </button>
       </div>
 
-      {/* Unobtrusive Bottom-Left Creator Metadata, Caption & Discreet Sound Attribution */}
+      {/* Bottom-Left Creator Info, Caption, Audio Information & Hashtags */}
       <div className="relative z-10 pl-3.5 pr-16 pb-[max(14px,env(safe-area-inset-bottom))] pt-6">
         <div className="flex items-center gap-1.5 mb-0.5">
           <button
@@ -1775,7 +1881,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             <VybePremiumBadge active showBadge size="xs" />
           )}
           <span className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-300/90 tabular-nums drop-shadow">
-            <Eye className="w-3 h-3 text-vybeCyan" />
+            <Eye className="w-3 h-3 text-white/80" />
             {(post.views ?? 0).toLocaleString()}
           </span>
           <button
@@ -1783,49 +1889,110 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             onClick={() => onReportVideo(post.id)}
             aria-label={`Report ${post.handle} video`}
             title="Report content"
-            className="p-0.5 text-zinc-400/80 hover:text-vybePink transition cursor-pointer"
+            className="p-0.5 text-zinc-400/80 hover:text-rose-400 transition cursor-pointer"
           >
             <Flag className="w-3 h-3" />
           </button>
         </div>
 
-        <p className="text-[11px] text-zinc-100 leading-snug mb-1.5 line-clamp-2 max-w-[310px] drop-shadow">
+        <p className="text-[12px] text-zinc-100 leading-snug mb-1.5 line-clamp-2 max-w-[315px] drop-shadow">
           {post.caption}
         </p>
 
-        {/* Discreet Music Attribution, Audio Toggle & Hashtag Links */}
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 max-w-[310px]">
-          <div className="inline-flex items-center bg-black/45 rounded-full overflow-hidden max-w-[205px]">
+        {/* Hashtag Links */}
+        {post.hashtags.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 max-w-[315px] mb-1.5">
+            {post.hashtags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onHashtagClick(tag);
+                }}
+                className="text-[11px] font-semibold text-white/90 hover:text-vybeCyan transition cursor-pointer drop-shadow"
+              >
+                {tag}
+              </button>
+            ))}
+            {post.isMine && onPromoteVideo && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPromoteVideo(post.id);
+                }}
+                className="px-2 py-0.5 rounded-full bg-white/15 text-[10px] font-bold text-white hover:bg-white/25 transition cursor-pointer inline-flex items-center gap-1"
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                <span>Promote</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Clickable Audio Information Bar + In-App Mute/Volume Controls */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className="flex flex-wrap items-center gap-1.5 max-w-[320px]"
+        >
+          <div className="inline-flex items-center bg-black/55 backdrop-blur-sm border border-white/12 rounded-full overflow-hidden max-w-[260px]">
             <button
               type="button"
-              onClick={() => onOpenMusic(post.sound)}
-              title="Explore Trending Sounds & Music"
-              className="flex items-center gap-1 pl-2 pr-1.5 py-0.5 text-[10px] font-medium text-white hover:text-vybeCyan transition cursor-pointer min-w-0"
+              data-testid="feed-audio-info-button"
+              onClick={() => onOpenMusic(audioMeta.soundName, audioMeta)}
+              title={`Open ${audioMeta.soundName} (${audioMeta.sourceLabel})`}
+              className="flex items-center gap-1.5 pl-1.5 pr-2 py-1 text-left text-white hover:text-vybeCyan transition cursor-pointer min-w-0"
             >
-              <Music2 className="w-3 h-3 text-vybeCyan shrink-0" />
-              <span className="truncate">{post.sound}</span>
+              <span className="w-5 h-5 rounded-full overflow-hidden bg-zinc-800 border border-white/25 flex items-center justify-center shrink-0">
+                {audioMeta.coverUrl ? (
+                  <img
+                    src={audioMeta.coverUrl}
+                    alt=""
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Music2 className="w-3 h-3 text-white" />
+                )}
+              </span>
+              <span className="flex flex-col min-w-0 leading-tight">
+                <span className="text-[10px] font-bold text-white truncate max-w-[140px]">
+                  {audioMeta.soundName}
+                </span>
+                <span className="text-[9px] text-zinc-300 truncate max-w-[140px]">
+                  {audioMeta.sourceName} · {audioMeta.sourceLabel}
+                </span>
+              </span>
             </button>
+
             <button
               type="button"
+              data-testid="feed-audio-mute-toggle"
               onClick={(e) => {
                 e.stopPropagation();
+                unlockInAppAudioSync();
                 if (!soundEnabled && isActive) {
+                  if (masterVolume <= 0.02) {
+                    onMasterVolumeChange(0.9);
+                  }
                   const videoNode = document.querySelector<HTMLVideoElement>(
                     `video[data-feed-video="true"][data-playback-scope="${playbackScope}"][data-post-id="${post.id}"]`
                   );
                   if (videoNode) {
-                    const targetVol = Math.max(
+                    const effectiveVol = Math.max(
                       0.1,
                       Math.min(
                         1,
-                        typeof post.videoVolume === 'number' && post.videoVolume > 0
-                          ? post.videoVolume
-                          : 0.9
+                        (masterVolume > 0.02 ? masterVolume : 0.9) *
+                          (typeof post.videoVolume === 'number' && post.videoVolume > 0
+                            ? post.videoVolume
+                            : 1)
                       )
                     );
                     videoNode.muted = false;
-                    videoNode.volume = targetVol;
-                    unlockInAppAudioSync();
+                    videoNode.volume = effectiveVol;
                     if (!isPaused) {
                       void videoNode.play().catch(() => {});
                     }
@@ -1833,38 +2000,67 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
                 }
                 onToggleSound();
               }}
-              aria-label={soundEnabled ? 'Mute sound' : 'Turn sound on'}
-              title={soundEnabled ? 'Mute sound' : 'Turn sound on'}
-              className={`pr-2 pl-1 py-0.5 flex items-center justify-center border-l border-white/10 transition cursor-pointer shrink-0 ${
-                soundEnabled ? 'text-vybeCyan' : 'text-zinc-300 hover:text-vybeCyan'
-              }`}
+              aria-label={soundEnabled && masterVolume > 0 ? 'Mute sound' : 'Turn sound on'}
+              title={soundEnabled && masterVolume > 0 ? 'Mute sound' : 'Turn sound on'}
+              className="px-2 py-1.5 flex items-center justify-center border-l border-white/12 text-white hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
-              {soundEnabled ? (
-                <Volume2 className="w-3 h-3" />
+              {soundEnabled && masterVolume > 0 ? (
+                <Volume2 className="w-3.5 h-3.5" />
               ) : (
-                <VolumeX className="w-3 h-3" />
+                <VolumeX className="w-3.5 h-3.5 text-zinc-300" />
               )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="feed-audio-volume-toggle"
+              onClick={(e) => {
+                e.stopPropagation();
+                setVolumeSliderOpen((v) => !v);
+              }}
+              aria-label="Adjust in-app volume"
+              title="Volume"
+              className="pr-2 pl-1 py-1.5 flex items-center justify-center text-[10px] font-mono tabular-nums text-zinc-200 hover:text-white transition cursor-pointer shrink-0"
+            >
+              {Math.round((soundEnabled ? masterVolume : 0) * 100)}%
             </button>
           </div>
 
-          {post.hashtags.map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => onHashtagClick(tag)}
-              className="text-[11px] font-semibold text-zinc-200 hover:text-vybeCyan transition cursor-pointer drop-shadow"
+          {volumeSliderOpen && (
+            <div
+              data-testid="feed-audio-volume-slider-wrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 backdrop-blur-sm"
             >
-              {tag}
-            </button>
-          ))}
-          {post.isMine && onPromoteVideo && (
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={soundEnabled ? masterVolume : 0}
+                aria-label="In-app video volume"
+                onChange={(e) => {
+                  const next = Math.max(0, Math.min(1, Number(e.target.value)));
+                  unlockInAppAudioSync();
+                  onMasterVolumeChange(next);
+                  if (next > 0 && !soundEnabled) {
+                    onToggleSound();
+                  } else if (next === 0 && soundEnabled) {
+                    onToggleSound();
+                  }
+                }}
+                className="w-20 h-1 accent-white cursor-pointer"
+              />
+            </div>
+          )}
+
+          {post.hashtags.length === 0 && post.isMine && onPromoteVideo && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
                 onPromoteVideo(post.id);
               }}
-              className="px-2 py-0.5 rounded-full bg-vybeCyan/20 text-[10px] font-bold text-vybeCyan hover:bg-vybeCyan/30 transition cursor-pointer inline-flex items-center gap-1"
+              className="px-2 py-0.5 rounded-full bg-white/15 text-[10px] font-bold text-white hover:bg-white/25 transition cursor-pointer inline-flex items-center gap-1"
             >
               <Sparkles className="w-2.5 h-2.5" />
               <span>Promote</span>
@@ -1929,6 +2125,7 @@ export function FeedView({
   onOpenFriends,
   onToggleLiveFollow,
   onSendLiveChat,
+  storedSounds = [],
   onUploadPhoneMusic,
   onOpenMusicDiscover,
   onRegisterView,
@@ -1972,6 +2169,29 @@ export function FeedView({
   }, []);
   const [pullDistance, setPullDistance] = useState(0);
   const [qualityPrefsByScope, setQualityPrefsByScope] = useState<Record<string, VideoQualityPreference>>({});
+  const [masterVolume, setMasterVolume] = useState<number>(() => getPersistedVolume());
+
+  useEffect(() => {
+    return subscribeVolumeChange((nextVol) => setMasterVolume(nextVol));
+  }, []);
+
+  const handleMasterVolumeChange = useCallback((nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setPersistedVolume(clamped);
+    setMasterVolume(clamped);
+  }, []);
+
+  const soundLookup = useMemo(() => {
+    const byId = new Map<string, StoredPlatformSound>();
+    const byLabel = new Map<string, StoredPlatformSound>();
+    for (const s of storedSounds) {
+      if (s.moderationStatus === 'removed') continue;
+      if (s.id) byId.set(s.id, s);
+      if (s.label) byLabel.set(s.label.toLowerCase(), s);
+      if (s.title) byLabel.set(s.title.toLowerCase(), s);
+    }
+    return { byId, byLabel };
+  }, [storedSounds]);
 
   const activeQualityPreference: VideoQualityPreference =
     qualityPrefsByScope[resolvedScope] ?? getSectionQualityPreference(resolvedScope);
@@ -2430,9 +2650,9 @@ export function FeedView({
   }, []);
 
   const handleOpenMusic = useCallback(
-    (soundName?: string) => {
+    (soundName?: string, target?: FeedAudioTarget) => {
       if (onOpenMusicDiscover) {
-        onOpenMusicDiscover(soundName);
+        onOpenMusicDiscover(soundName, target);
       } else {
         handleTriggerPhoneMusicUpload();
       }
@@ -2779,6 +2999,12 @@ export function FeedView({
                   onSharePost={onSharePost}
                   onToggleRepost={onToggleRepost}
                   onToggleSave={onToggleSave}
+                  matchedSound={
+                    (post.soundId ? soundLookup.byId.get(post.soundId) : undefined) ||
+                    (post.sound ? soundLookup.byLabel.get(post.sound.toLowerCase()) : undefined)
+                  }
+                  masterVolume={masterVolume}
+                  onMasterVolumeChange={handleMasterVolumeChange}
                   onOpenMusic={handleOpenMusic}
                   onToggleSound={onToggleSound}
                   onReportVideo={handleReportVideo}

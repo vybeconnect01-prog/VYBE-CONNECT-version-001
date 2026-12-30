@@ -28,7 +28,7 @@ import {
   type SearchFilter,
   type SearchUserSelectionMeta,
 } from './components/GlobalSearchBar';
-import { FeedView } from './components/FeedView';
+import { FeedView, type FeedAudioTarget } from './components/FeedView';
 import { AppRefreshShell } from './components/AppRefreshShell';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
@@ -182,6 +182,7 @@ import {
   setSectionActivePostId,
   setSectionScrollTop,
   stopAllPlayback,
+  subscribeVolumeChange,
   unregisterMediaElement,
 } from './lib/mediaPlaybackManager';
 import {
@@ -718,6 +719,9 @@ export default function App() {
   const [videoOriginScope, setVideoOriginScope] = useState<'discover' | 'profile' | null>(null);
   const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
   const [discoverQuery, setDiscoverQuery] = useState(initialRoute.query ?? '');
+  const [requestedSoundTarget, setRequestedSoundTarget] = useState<
+    (FeedAudioTarget & { seq: number }) | null
+  >(null);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paypalConfigured, setPaypalConfigured] = useState(false);
@@ -6755,10 +6759,11 @@ export default function App() {
       (activePost?.soundId ? `/api/sounds/file/${activePost.soundId}` : null) ||
       null;
 
-    const musicVol = Math.max(
+    const clipMusicVol = Math.max(
       0,
       Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
     );
+    const musicVol = Math.max(0, Math.min(1, clipMusicVol * getPersistedVolume()));
     const isVideoPost = activePost?.mediaType === 'video';
 
     if (resolvedAudioUrl && audioEl) {
@@ -6872,6 +6877,23 @@ export default function App() {
     activePhoneAudioUrl,
     storedSounds,
   ]);
+
+  // Live master volume sync for Home Feed background audio
+  useEffect(() => {
+    return subscribeVolumeChange((nextMasterVol) => {
+      const clipVol = Math.max(
+        0,
+        Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
+      );
+      const effectiveVol = Math.max(0, Math.min(1, clipVol * nextMasterVol));
+      homeBufferPlayerRef.current.setVolume(effectiveVol);
+      if (phoneAudioRef.current) {
+        phoneAudioRef.current.volume = effectiveVol;
+        phoneAudioRef.current.muted = effectiveVol === 0;
+      }
+      vybeSoundEngine.setVolume(effectiveVol);
+    });
+  }, [activePost?.musicVolume]);
 
   // Strict lifecycle cleanup on tab hide / close / unmount
   useEffect(() => {
@@ -12802,7 +12824,23 @@ export default function App() {
                     setActiveSection('creator');
                   }}
                   onRecoveredMediaUrl={handleRecoveredMediaUrl}
-                  onOpenMusicDiscover={() => {
+                  storedSounds={storedSounds}
+                  onOpenMusicDiscover={(soundName, target) => {
+                    if (target) {
+                      setRequestedSoundTarget({ ...target, seq: Date.now() });
+                    } else if (soundName) {
+                      setRequestedSoundTarget({
+                        seq: Date.now(),
+                        soundName,
+                        sourceLabel: /^original sound/i.test(soundName)
+                          ? 'Original Sound'
+                          : 'Vybe Studio',
+                        sourceName: 'Vybe Creator',
+                        isStudioAudio: !/^original sound/i.test(soundName),
+                      });
+                    } else {
+                      setRequestedSoundTarget(null);
+                    }
                     setDiscoverQuery('');
                     setActiveSection('sounds');
                   }}
@@ -13010,6 +13048,8 @@ export default function App() {
                   prev.map((s) => (s.id === updated.id ? updated : s))
                 );
               }}
+              initialSoundTarget={requestedSoundTarget}
+              onConsumeInitialSoundTarget={() => setRequestedSoundTarget(null)}
               onShowToast={showToast}
             />
           )}
