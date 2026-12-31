@@ -414,6 +414,8 @@ export function HelpAndSafetyView({
   const [category, setCategory] = useState('Payment Assistance');
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [appealHandle, setAppealHandle] = useState('');
 
   useEffect(() => {
     setTab(initialTab);
@@ -422,13 +424,30 @@ export function HelpAndSafetyView({
   const handleTicketSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!subject.trim() || !message.trim()) return;
+    const extras: string[] = [];
+    if (
+      (category === 'Payment Assistance' || category === 'Withdrawal Support') &&
+      paymentRef.trim()
+    ) {
+      extras.push(`Payment/Payout Ref: ${paymentRef.trim()}`);
+    }
+    if (
+      (category === 'Moderation Appeal' || category === 'Account Recovery') &&
+      appealHandle.trim()
+    ) {
+      extras.push(`Account Handle: ${appealHandle.trim()}`);
+    }
+    const finalMessage =
+      extras.length > 0 ? `${extras.join(' · ')}\n\n${message.trim()}` : message.trim();
     onSubmitTicket({
       category,
       subject: subject.trim(),
-      message: message.trim(),
+      message: finalMessage,
     });
     setSubject('');
     setMessage('');
+    setPaymentRef('');
+    setAppealHandle('');
   };
 
   return (
@@ -599,6 +618,24 @@ export function HelpAndSafetyView({
                     </div>
                   );
                 })()}
+                {(category === 'Payment Assistance' || category === 'Withdrawal Support') && (
+                  <input
+                    type="text"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="Optional Paystack / M-Pesa / Payout reference..."
+                    className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                  />
+                )}
+                {(category === 'Moderation Appeal' || category === 'Account Recovery') && (
+                  <input
+                    type="text"
+                    value={appealHandle}
+                    onChange={(e) => setAppealHandle(e.target.value)}
+                    placeholder="Account @handle or email for human review..."
+                    className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                  />
+                )}
                 <input
                   type="text"
                   required

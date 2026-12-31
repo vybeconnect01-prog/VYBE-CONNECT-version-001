@@ -16,7 +16,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, ensureFirestoreAuthTokenReady, testFirestoreConnection } from './firebase';
+import { auth, db, ensureFirestoreAuthTokenReady, storage, testFirestoreConnection } from './firebase';
 import {
   handleFirestoreError,
   isFirestoreOfflineError,
@@ -1918,6 +1918,39 @@ function mapFirestoreVideoDoc(
   };
 }
 
+export async function loadLatestPublishedVideosWithStatus(
+  currentUid: string | null,
+  maxCount = 100
+): Promise<{ ok: true; posts: VybePost[] } | { ok: false; error: string }> {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
+  const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) {
+      return { ok: false, error: 'Authentication session is still initializing.' };
+    }
+    const vidQuery = query(
+      collection(db, 'videos'),
+      where('status', '==', 'published'),
+      limit(safeLimit)
+    );
+    const vidSnap = await getDocs(vidQuery);
+    recordFirestoreLatency(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs
+    );
+    const posts = vidSnap.docs
+      .map((d) => mapFirestoreVideoDoc(d, currentUid))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+    return { ok: true, posts };
+  } catch (err) {
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Unable to load latest videos from cloud database.';
+    return { ok: false, error: message };
+  }
+}
+
 export async function loadLatestPublishedVideosFromFirestore(
   currentUid: string | null,
   maxCount = 100
@@ -1925,25 +1958,8 @@ export async function loadLatestPublishedVideosFromFirestore(
   const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
   const cacheKey = `fs:videos:${currentUid || 'anon'}:${safeLimit}`;
   return cachedDedupeRequest(cacheKey, 12_000, async () => {
-    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    try {
-      const netReady = await ensureFirestoreAuthTokenReady();
-      if (!netReady) return [];
-      const vidQuery = query(
-        collection(db, 'videos'),
-        where('status', '==', 'published'),
-        limit(safeLimit)
-      );
-      const vidSnap = await getDocs(vidQuery);
-      recordFirestoreLatency(
-        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs
-      );
-      return vidSnap.docs
-        .map((d) => mapFirestoreVideoDoc(d, currentUid))
-        .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
-    } catch {
-      return [];
-    }
+    const res = await loadLatestPublishedVideosWithStatus(currentUid, safeLimit);
+    return res.ok ? res.posts : [];
   });
 }
 
@@ -2890,3 +2906,132 @@ export async function listSavedSoundIdsFromFirestore(uid: string): Promise<strin
   }
 }
 
+export interface RemoteStatusRecord {
+  id: string;
+  authorUid: string;
+  authorName: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isOfficialAccount?: boolean;
+  type: 'image' | 'video' | 'audio' | 'text';
+  mediaUrl?: string;
+  caption?: string;
+  bgColor?: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+export async function loadActiveStatusesFromFirestore(
+  maxCount = 80
+): Promise<RemoteStatusRecord[]> {
+  if (!auth.currentUser) return [];
+  const safeLimit = Math.max(1, Math.min(150, Math.floor(maxCount)));
+  try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) return [];
+    const q = query(
+      collection(db, 'statuses'),
+      orderBy('createdAt', 'desc'),
+      limit(safeLimit)
+    );
+    const snap = await getDocs(q);
+    const now = Date.now();
+    const items: RemoteStatusRecord[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      const createdAtMs =
+        typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : 0;
+      const expiresAtMs =
+        typeof data.expiresAt?.toMillis === 'function'
+          ? data.expiresAt.toMillis()
+          : createdAtMs + TWENTY_FOUR_HOURS_MS;
+      if (!createdAtMs || expiresAtMs <= now) continue;
+      const rawType = String(data.type || 'text');
+      const type: RemoteStatusRecord['type'] =
+        rawType === 'image' || rawType === 'video' || rawType === 'audio' ? rawType : 'text';
+      items.push({
+        id: d.id,
+        authorUid: String(data.authorUid || ''),
+        authorName: String(data.authorName || 'Creator'),
+        authorHandle: typeof data.authorHandle === 'string' ? data.authorHandle : undefined,
+        authorAvatarUrl:
+          typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : undefined,
+        isOfficialAccount: Boolean(data.isOfficialAccount),
+        type,
+        mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+        caption: typeof data.caption === 'string' ? data.caption : undefined,
+        bgColor: typeof data.bgColor === 'string' ? data.bgColor : undefined,
+        createdAtMs,
+        expiresAtMs,
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+export async function createStatusInFirestore(params: {
+  authorUid: string;
+  authorName: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isOfficialAccount?: boolean;
+  type: 'image' | 'video' | 'audio' | 'text';
+  file?: File;
+  caption?: string;
+  bgColor?: string;
+}): Promise<RemoteStatusRecord | null> {
+  if (!isLikelyFirebaseUid(params.authorUid) || auth.currentUser?.uid !== params.authorUid) {
+    return null;
+  }
+  const statusId = `st_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let mediaUrl = '';
+  if (params.file && params.type !== 'text') {
+    if (!storage) return null;
+    const { getDownloadURL, ref: storageRef, uploadBytes } = await import('firebase/storage');
+    const safeName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+    // Reuses existing authenticated owner Storage rule path: vybe-uploads/{folder}/{userId}/{fileName}
+    const path = `vybe-uploads/statuses/${params.authorUid}/${statusId}_${safeName}`;
+    const refObj = storageRef(storage, path);
+    await uploadBytes(refObj, params.file, {
+      contentType: params.file.type || 'application/octet-stream',
+    });
+    mediaUrl = await getDownloadURL(refObj);
+  }
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + TWENTY_FOUR_HOURS_MS;
+  const payload: Record<string, unknown> = {
+    authorUid: params.authorUid,
+    authorName: params.authorName.trim().slice(0, 60) || 'Creator',
+    type: params.type,
+    createdAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(expiresAtMs),
+  };
+  if (params.authorHandle) payload.authorHandle = params.authorHandle.slice(0, 40);
+  if (params.authorAvatarUrl && params.authorAvatarUrl.length <= 2000) {
+    payload.authorAvatarUrl = params.authorAvatarUrl;
+  }
+  if (params.isOfficialAccount) payload.isOfficialAccount = true;
+  if (mediaUrl) payload.mediaUrl = mediaUrl.slice(0, 2000);
+  if (params.caption) payload.caption = params.caption.trim().slice(0, 500);
+  if (params.bgColor) payload.bgColor = params.bgColor.slice(0, 80);
+
+  await setDoc(doc(db, 'statuses', statusId), payload);
+  return {
+    id: statusId,
+    authorUid: params.authorUid,
+    authorName: String(payload.authorName),
+    authorHandle: params.authorHandle,
+    authorAvatarUrl: params.authorAvatarUrl,
+    isOfficialAccount: params.isOfficialAccount,
+    type: params.type,
+    mediaUrl: mediaUrl || undefined,
+    caption: params.caption?.trim().slice(0, 500) || undefined,
+    bgColor: params.bgColor,
+    createdAtMs: nowMs,
+    expiresAtMs,
+  };
+}

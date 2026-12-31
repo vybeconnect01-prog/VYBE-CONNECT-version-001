@@ -2047,11 +2047,6 @@ export function CameraCreateStudio({
                     hostHandle={userHandle}
                     isHost={true}
                     onModerateUser={onModerateLiveUser}
-                    onOpenGiftTray={
-                      giftsVisible && liveAllowGifts
-                        ? () => onOpenGiftTray?.(userHandle, true)
-                        : undefined
-                    }
                   />
 
                   {/* Active Poll Results Summary for Host */}
@@ -2224,44 +2219,7 @@ export function CameraCreateStudio({
                     })}
                   </div>
 
-                  {/* Viewer Gifts Strip on Go Live */}
-                  {giftsVisible && liveAllowGifts && (
-                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                      <button
-                        type="button"
-                        onClick={onOpenTopUp}
-                        title="Top up Vybe Coins"
-                        className="px-2.5 py-1.5 min-h-[32px] rounded-full bg-amber-400/15 border border-amber-400/35 text-[11px] font-bold text-amber-300 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer font-mono tabular-nums"
-                      >
-                        <Coins className="w-3 h-3" />
-                        <span>{coins.toLocaleString()} VC</span>
-                      </button>
-
-                      {liveQuickGifts.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => onSendQuickGift?.(userHandle, g.id, true)}
-                          aria-label={`Send ${g.name} gift (${g.costVc} VC)`}
-                          className="px-2.5 py-1.5 min-h-[32px] rounded-full bg-black/55 hover:bg-vybePink/25 border border-white/15 hover:border-vybePink/60 text-[11px] font-bold text-white inline-flex items-center gap-1 whitespace-nowrap shrink-0 active:scale-95 transition cursor-pointer"
-                        >
-                          <span>{g.emoji}</span>
-                          <span className="text-amber-300 font-mono tabular-nums">
-                            {g.costVc}
-                          </span>
-                        </button>
-                      ))}
-
-                      <button
-                        type="button"
-                        onClick={() => onOpenGiftTray?.(userHandle, true)}
-                        className="px-2.5 py-1.5 min-h-[32px] rounded-full vybe-gradient-bg text-white text-[11px] font-extrabold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Gift className="w-3 h-3" />
-                        <span>All Gifts</span>
-                      </button>
-                    </div>
-                  )}
+                  {/* Hosts receive gifts; sending controls are viewer-only */}
 
                   {/* Host Reply Bar, Arcade, Live Poll & End Live */}
                   <div className="flex items-center gap-1.5">
@@ -2290,18 +2248,6 @@ export function CameraCreateStudio({
                         <Send className="w-3.5 h-3.5" />
                       </button>
                     </form>
-
-                    {giftsVisible && liveAllowGifts && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenGiftTray?.(userHandle, true)}
-                        aria-label="Send virtual gift on live stream"
-                        title="Send Gift"
-                        className="w-10 h-10 rounded-full vybe-gradient-bg flex items-center justify-center text-white shadow-lg active:scale-90 transition cursor-pointer shrink-0"
-                      >
-                        <Gift className="w-4.5 h-4.5" />
-                      </button>
-                    )}
 
                     <button
                       type="button"

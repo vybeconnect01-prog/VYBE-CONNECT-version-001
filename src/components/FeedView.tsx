@@ -182,6 +182,7 @@ interface FeedViewProps {
   newVybesCount?: number;
   onRefreshNewVybes?: () => void;
   isRefreshing?: boolean;
+  feedLoadState?: 'loading' | 'cached' | 'refreshing' | 'loaded' | 'empty' | 'error';
   refreshError?: string | null;
   onRefreshFeed?: () => void | Promise<unknown>;
   onDismissRefreshError?: () => void;
@@ -2151,6 +2152,7 @@ export function FeedView({
   newVybesCount = 0,
   onRefreshNewVybes,
   isRefreshing = false,
+  feedLoadState = 'loaded',
   refreshError = null,
   onRefreshFeed,
   onDismissRefreshError,
@@ -2952,34 +2954,66 @@ export function FeedView({
             className="feed-snap-container no-scrollbar"
           >
             {visiblePosts.length === 0 ? (
-              <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
-                <div className="text-4xl mb-3" aria-hidden="true">
-                  {feedMode === 'following' ? '👥' : feedMode === 'trending' ? '🔥' : '🔭'}
+              feedLoadState === 'loading' || isRefreshing ? (
+                <div
+                  className="h-full w-full flex flex-col justify-end p-6 gap-3 animate-pulse bg-obsidian"
+                  aria-label="Loading feed"
+                >
+                  <div className="h-5 w-40 rounded-full bg-white/10" />
+                  <div className="h-4 w-64 rounded-full bg-white/10" />
+                  <div className="h-3 w-48 rounded-full bg-white/5" />
                 </div>
-                <h3 className="font-display font-bold text-base text-white">
-                  {feedMode === 'following'
-                    ? 'No followed creator videos yet'
-                    : feedMode === 'trending'
-                    ? 'No trending videos right now'
-                    : 'No Vybes here yet'}
-                </h3>
-                <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                  {feedMode === 'following'
-                    ? 'Follow creators from For You or Search to see their videos appear here.'
-                    : feedMode === 'trending'
-                    ? 'Check back shortly or browse For You for fresh creator videos.'
-                    : 'Check back soon or create your own Vybe to get started.'}
-                </p>
-                {feedMode !== 'foryou' && (
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchFeedMode('foryou')}
-                    className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
-                  >
-                    Explore For You
-                  </button>
-                )}
-              </div>
+              ) : feedLoadState === 'error' || refreshError ? (
+                <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
+                  <div className="text-4xl mb-3" aria-hidden="true">
+                    ⚠️
+                  </div>
+                  <h3 className="font-display font-bold text-base text-white">
+                    Unable to load feed right now
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
+                    {refreshError || 'Check your connection and try refreshing.'}
+                  </p>
+                  {onRefreshFeed && (
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshFeed()}
+                      className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
+                    >
+                      Retry Feed
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
+                  <div className="text-4xl mb-3" aria-hidden="true">
+                    {feedMode === 'following' ? '👥' : feedMode === 'trending' ? '🔥' : '🔭'}
+                  </div>
+                  <h3 className="font-display font-bold text-base text-white">
+                    {feedMode === 'following'
+                      ? 'No followed creator videos yet'
+                      : feedMode === 'trending'
+                      ? 'No trending videos right now'
+                      : 'No Vybes here yet'}
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
+                    {feedMode === 'following'
+                      ? 'Follow creators from For You or Search to see their videos appear here.'
+                      : feedMode === 'trending'
+                      ? 'Check back shortly or browse For You for fresh creator videos.'
+                      : 'Check back soon or create your own Vybe to get started.'}
+                  </p>
+                  {feedMode !== 'foryou' && (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchFeedMode('foryou')}
+                      className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
+                    >
+                      Explore For You
+                    </button>
+                  )}
+                </div>
+              )
             ) : (
               visiblePosts.map((post, idx) => (
                 <FeedPostSlide

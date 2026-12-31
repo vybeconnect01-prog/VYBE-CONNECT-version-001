@@ -95,7 +95,11 @@ import {
   isQuarantinedE2eeMessage,
 } from '../lib/inboxUnread';
 import { VybePremiumBadge } from './VybePremiumBadge';
-import { WhatsAppStatusRow } from './WhatsAppStatusRow';
+import { StatusCreator, StatusSlide, WhatsAppStatusRow } from './WhatsAppStatusRow';
+import {
+  createStatusInFirestore,
+  loadActiveStatusesFromFirestore,
+} from '../lib/vybeFirestore';
 
 export interface ChatMessageAttachmentMeta {
   mediaUrl?: string;
@@ -1486,15 +1490,80 @@ export function InboxView({
       n.category === 'account'
   );
 
-  const latestActivity = socialActivity[0];
-  const hasUnreadActivity = socialActivity.some((n) => n.unread);
-  const unreadActivityCount = socialActivity.filter((n) => n.unread).length;
-  const latestProfileView = profileViewNotifs[0];
-  const hasUnreadProfileViews = profileViewNotifs.some((n) => n.unread);
-  const unreadProfileViewsCount = profileViewNotifs.filter((n) => n.unread).length;
-  const latestSystem = systemNotifs[0];
-  const hasUnreadSystem = systemNotifs.some((n) => n.unread);
-  const unreadSystemCount = systemNotifs.filter((n) => n.unread).length;
+  const seenActivityPopupIdsRef = useRef<Set<string | number>>(new Set());
+  const threadsRefForStatuses = useRef(threads);
+  threadsRefForStatuses.current = threads;
+  const [statusCreators, setStatusCreators] = useState<StatusCreator[]>([]);
+  const [myStatusSlides, setMyStatusSlides] = useState<StatusSlide[]>([]);
+
+  // Surface new Activity & New Follower alerts as lightweight non-blocking popups
+  useEffect(() => {
+    const unread = socialActivity.filter((n) => n.unread);
+    if (unread.length === 0) return;
+    if (seenActivityPopupIdsRef.current.size === 0) {
+      // Seed initially loaded unread alerts so mounting Chat doesn't spam old popups
+      for (const n of unread) seenActivityPopupIdsRef.current.add(n.id);
+      return;
+    }
+    const fresh = unread.find((n) => !seenActivityPopupIdsRef.current.has(n.id));
+    if (fresh) {
+      seenActivityPopupIdsRef.current.add(fresh.id);
+      const isFollowAlert = fresh.text.toLowerCase().includes('follow');
+      onShowToast?.(fresh.text, isFollowAlert ? '👤' : '✨');
+    }
+  }, [socialActivity, onShowToast]);
+
+  // Load active 24h statuses from Firestore once per signed-in user session
+  useEffect(() => {
+    if (!uid) return;
+    let cancelled = false;
+    void loadActiveStatusesFromFirestore(80).then((records) => {
+      if (cancelled) return;
+      const currentThreads = threadsRefForStatuses.current;
+      const mine: StatusSlide[] = [];
+      const byAuthor = new Map<string, StatusCreator>();
+      for (const rec of records) {
+        const slide: StatusSlide = {
+          id: rec.id,
+          url: rec.mediaUrl || '',
+          type: rec.type,
+          caption: rec.caption,
+          bgColor: rec.bgColor,
+          createdAt: rec.createdAtMs,
+          viewed: false,
+        };
+        if (rec.authorUid === uid) {
+          mine.push(slide);
+        } else {
+          const existing = byAuthor.get(rec.authorUid);
+          if (existing) {
+            existing.slides.push(slide);
+          } else {
+            const matchedThread = currentThreads.find(
+              (t) =>
+                (rec.authorHandle &&
+                  t.handle.toLowerCase() === rec.authorHandle.toLowerCase()) ||
+                (t.peerUid && t.peerUid === rec.authorUid)
+            );
+            byAuthor.set(rec.authorUid, {
+              id: rec.authorUid,
+              threadId: matchedThread?.id,
+              name: rec.authorName,
+              handle: rec.authorHandle,
+              avatar: rec.authorAvatarUrl || '',
+              isOfficialAccount: rec.isOfficialAccount,
+              slides: [slide],
+            });
+          }
+        }
+      }
+      setMyStatusSlides(mine);
+      setStatusCreators(Array.from(byAuthor.values()));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [uid]);
 
   const q = searchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
@@ -3896,7 +3965,67 @@ export function InboxView({
             initials: getInitials(user.name),
             avatarUrl: user.avatarUrl,
           }}
-          initialCreators={[]}
+          initialCreators={statusCreators}
+          initialMyStatuses={myStatusSlides}
+          onCreateMediaStatus={async (file, type) => {
+            if (!uid) {
+              onShowToast?.('Sign in to share a status update with everyone.', '🔐');
+              return null;
+            }
+            try {
+              const saved = await createStatusInFirestore({
+                authorUid: uid,
+                authorName: user.name,
+                authorHandle: user.handle,
+                authorAvatarUrl: user.avatarUrl,
+                type,
+                file,
+              });
+              if (!saved) return null;
+              return {
+                id: saved.id,
+                url: saved.mediaUrl || '',
+                type: saved.type,
+                caption: saved.caption,
+                bgColor: saved.bgColor,
+                createdAt: saved.createdAtMs,
+                viewed: false,
+              };
+            } catch {
+              onShowToast?.('Could not upload status right now. Please try again.', '⚠️');
+              return null;
+            }
+          }}
+          onCreateTextStatus={async (text, bgColor) => {
+            if (!uid) {
+              onShowToast?.('Sign in to share a status update with everyone.', '🔐');
+              return null;
+            }
+            try {
+              const saved = await createStatusInFirestore({
+                authorUid: uid,
+                authorName: user.name,
+                authorHandle: user.handle,
+                authorAvatarUrl: user.avatarUrl,
+                type: 'text',
+                caption: text,
+                bgColor,
+              });
+              if (!saved) return null;
+              return {
+                id: saved.id,
+                url: '',
+                type: 'text',
+                caption: saved.caption,
+                bgColor: saved.bgColor,
+                createdAt: saved.createdAtMs,
+                viewed: false,
+              };
+            } catch {
+              onShowToast?.('Could not post text status right now. Please try again.', '⚠️');
+              return null;
+            }
+          }}
           onSendReply={(creator, text) => {
             if (creator.threadId) {
               onSendDirectMessage(creator.threadId, text, 'text');
@@ -3904,110 +4033,6 @@ export function InboxView({
             }
           }}
         />
-
-        {/* Pinned Activity, Profile Views & System Notification Rows */}
-        <div className="px-4 space-y-1">
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('all');
-              setDrawerMode('activity');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full vybe-gradient-bg flex items-center justify-center text-white shrink-0 shadow-[0_0_16px_rgba(160,32,240,0.3)]">
-                <Zap className="w-6 h-6 fill-white" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  Activity &amp; new followers
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestActivity
-                    ? latestActivity.text
-                    : giftsVisible
-                    ? 'Likes, follows, mentions & virtual gifts'
-                    : 'Likes, follows, comments & mentions'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadActivity && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
-                  {unreadActivityCount > 99 ? '99+' : unreadActivityCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('profile_views');
-              setDrawerMode('profile_views');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full bg-card border border-fuchsia-500/35 flex items-center justify-center text-fuchsia-400 shrink-0">
-                <Footprints className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  Profile views
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestProfileView
-                    ? latestProfileView.text
-                    : 'See who viewed your profile'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadProfileViews && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-fuchsia-500 text-white text-[10px] font-black flex items-center justify-center">
-                  {unreadProfileViewsCount > 99 ? '99+' : unreadProfileViewsCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('all');
-              setDrawerMode('system');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full bg-card border border-vybeCyan/30 flex items-center justify-center text-vybeCyan shrink-0">
-                <Bell className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  System &amp; wallet alerts
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestSystem
-                    ? latestSystem.text
-                    : 'Payments, withdrawals, security & account updates'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadSystem && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
-                  {unreadSystemCount > 99 ? '99+' : unreadSystemCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-        </div>
         </>
         )}
 

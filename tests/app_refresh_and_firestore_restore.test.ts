@@ -23,8 +23,9 @@ function run() {
     'App.tsx must await Firestore videos on automatic hydration passes as well as manual refreshes'
   );
   assert(
-    appSrc.includes('loadLatestPublishedVideosFromFirestore(activeUid, 100)'),
-    'App.tsx must call loadLatestPublishedVideosFromFirestore'
+    appSrc.includes('loadLatestPublishedVideosWithStatus(activeUid, 100)') ||
+      appSrc.includes('loadLatestPublishedVideosFromFirestore(activeUid, 100)'),
+    'App.tsx must call loadLatestPublishedVideosWithStatus or loadLatestPublishedVideosFromFirestore'
   );
 
   // 2. mapFirestoreVideoDoc must preserve 4K resolution and maxQuality fields across app updates

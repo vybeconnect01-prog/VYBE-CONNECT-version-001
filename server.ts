@@ -20,6 +20,7 @@ import {
   verifyWebAuthnAssertionSignature,
 } from './server/crypto';
 import { closeSqlDb, getSqlDb, getSqlDbPath } from './server/sqlDb';
+import { resolvePrivateUploadsDir, resolveUploadsDir } from './server/dataDir';
 import {
   buildPasswordResetEmailContent,
   buildTestEmailContent,
@@ -823,14 +824,15 @@ export async function startServer(options?: StartServerOptions) {
     return Array.from(new Set(matches.map((m) => m.toLowerCase()))).slice(0, 8);
   }
 
-  const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
+  const roomHostUid = new Map<string, string>();
+  const uploadsDir = resolveUploadsDir();
   const uploadOriginalsDir = path.resolve(uploadsDir, 'originals');
   const uploadThumbsDir = path.resolve(uploadsDir, 'thumbs');
   fs.mkdirSync(uploadsDir, { recursive: true });
   fs.mkdirSync(uploadOriginalsDir, { recursive: true });
   fs.mkdirSync(uploadThumbsDir, { recursive: true });
 
-  const privateUploadsDir = path.resolve(process.cwd(), '.vybe-data/private-uploads');
+  const privateUploadsDir = resolvePrivateUploadsDir();
   fs.mkdirSync(privateUploadsDir, { recursive: true, mode: 0o700 });
 
   const ATTACHMENT_DOWNLOAD_EXTS = new Set([
@@ -4783,6 +4785,33 @@ export async function startServer(options?: StartServerOptions) {
       if (!giftId || !recipientHandle) {
         res.status(400).json({ error: 'giftId and recipientHandle are required.' });
         return;
+      }
+
+      const resolvedContextType =
+        contextType === 'live' || contextType === 'profile' || contextType === 'chat'
+          ? contextType
+          : 'video';
+      const resolvedContextId = String(contextId || 'feed');
+      if (resolvedContextType === 'live') {
+        const activeHostUid =
+          roomHostUid.get(resolvedContextId) || roomHostUid.get('global-live');
+        if (activeHostUid) {
+          if (uid === activeHostUid) {
+            res.status(403).json({
+              error: 'Hosts cannot send virtual gifts during their own Live stream.',
+            });
+            return;
+          }
+          const targetAcct =
+            (recipientUid ? getUserAccountByUid(recipientUid) : undefined) ||
+            getUserAccountByHandle(recipientHandle);
+          if (!targetAcct || targetAcct.uid !== activeHostUid) {
+            res.status(403).json({
+              error: 'In Live streams, virtual gifts can only be sent to the active host.',
+            });
+            return;
+          }
+        }
       }
 
       const result = sendAuthoritativeGift({
@@ -9236,7 +9265,6 @@ export async function startServer(options?: StartServerOptions) {
   const liveRooms = new Map<string, Set<WebSocket>>();
   const peerSockets = new Map<string, WebSocket>();
   const roomHostPeer = new Map<string, string>();
-  const roomHostUid = new Map<string, string>();
   const roomMutedHandles = new Map<string, Set<string>>();
   const roomKickedHandles = new Map<string, Set<string>>();
   const wsMessageRate = new Map<WebSocket, number[]>();
@@ -10878,10 +10906,30 @@ export async function startServer(options?: StartServerOptions) {
             if (!callerMeta?.uid) {
               return;
             }
+            const rawPayload = (msg.payload && typeof msg.payload === 'object'
+              ? msg.payload
+              : {}) as Record<string, unknown>;
+            const rawClientId = String(
+              rawPayload.clientCommentId || rawPayload.commentId || ''
+            )
+              .trim()
+              .slice(0, 120);
+            const canonicalCommentId =
+              rawClientId || `srv-cmt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+            const safeText = String(rawPayload.text || '').trim().slice(0, 500);
+            if (!safeText) {
+              return;
+            }
             broadcastToRoom(targetRoom, {
               type: msg.type,
               roomId: targetRoom,
-              payload: msg.payload ?? {},
+              payload: {
+                ...rawPayload,
+                commentId: canonicalCommentId,
+                clientCommentId: canonicalCommentId,
+                senderUid: callerMeta.uid,
+                text: safeText,
+              },
               serverTime: new Date().toISOString(),
             });
             return;
@@ -10918,40 +10966,9 @@ export async function startServer(options?: StartServerOptions) {
           }
 
           if (msg.type === 'live:gift' && msg.payload) {
-            const room = gameRooms.get(targetRoom);
-            const sender = String(msg.payload.user || '@supporter').trim();
-            const costVc = Math.max(0, Number(msg.payload.costVc ?? 0));
-            const bonus = Math.max(10, Math.round(costVc / 5));
-            if (room && room.active && costVc > 0) {
-              const key = sender.toLowerCase();
-              const existing = room.scores.get(key) ?? {
-                handle: sender,
-                score: 0,
-                team: 'A' as const,
-              };
-              existing.score += bonus;
-              room.scores.set(key, existing);
-              room.giftBoostsCount += 1;
-              if (room.gameType === 'pk') {
-                if (existing.team === 'B') room.pkTeams.teamBScore += bonus;
-                else room.pkTeams.teamAScore += bonus;
-              }
-              broadcastToRoom(targetRoom, {
-                type: 'game:state',
-                roomId: targetRoom,
-                payload: serializeGameRoom(room),
-              });
-              broadcastToRoom(targetRoom, {
-                type: 'game:gift-boost',
-                roomId: targetRoom,
-                payload: {
-                  sender,
-                  emoji: String(msg.payload.emoji || '🎁'),
-                  giftName: String(msg.payload.giftName || 'Gift'),
-                  bonusPoints: bonus,
-                },
-              });
-            }
+            // Do not allow unverified WS clients to inflate game/PK scores or spoof Live gifts.
+            // Authoritative Live gift broadcasts are emitted by /api/gifts/send via gift:delivered.
+            return;
           }
 
           broadcastToRoom(targetRoom, {

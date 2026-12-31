@@ -537,6 +537,25 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidStatus(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'type', 'createdAt', 'expiresAt']) &&
+        data.keys().hasOnly([
+          'authorUid', 'authorName', 'authorHandle', 'authorAvatarUrl', 'isOfficialAccount',
+          'type', 'mediaUrl', 'caption', 'bgColor', 'createdAt', 'expiresAt'
+        ]) &&
+        data.authorUid is string && data.authorUid == request.auth.uid &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+        (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 40)) &&
+        (!('authorAvatarUrl' in data) || (data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 2000)) &&
+        (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
+        data.type in ['image', 'video', 'audio', 'text'] &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2000)) &&
+        (!('caption' in data) || (data.caption is string && data.caption.size() <= 500)) &&
+        (!('bgColor' in data) || (data.bgColor is string && data.bgColor.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        data.expiresAt is timestamp;
+    }
+
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
       allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
@@ -1072,6 +1091,18 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(soundId) && isAdmin();
+    }
+
+    // 17. Ephemeral 24-hour Status Updates (signed-in reads, owner creates/deletes)
+    match /statuses/{statusId} {
+      allow get, list: if isSignedIn();
+      allow create: if isValidId(statusId) && isAccountActive() &&
+        isValidStatus(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(statusId) && isVerifiedUser() &&
+        (existing().authorUid == request.auth.uid || isAdmin());
     }
   }
 }

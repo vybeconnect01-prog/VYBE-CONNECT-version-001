@@ -1,11 +1,9 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import path from 'path';
+import { getVybeDataDir, resolveLocalKeyFile } from './dataDir';
 
 const FIELD_PREFIX = 'vbe1:';
 const MEDIA_MAGIC = Buffer.from('VBM1', 'ascii');
-const DATA_DIR = path.resolve(process.cwd(), '.vybe-data');
-const LOCAL_KEY_FILE = path.resolve(DATA_DIR, '.local-encryption.key');
 
 let cachedMasterKey: Buffer | null = null;
 let warnedEphemeralKey = false;
@@ -17,26 +15,29 @@ function getMasterKeyBytes(): Buffer {
   }
   if (cachedMasterKey) return cachedMasterKey;
 
+  const dataDir = getVybeDataDir();
+  const localKeyFile = resolveLocalKeyFile();
+
   if (!warnedEphemeralKey && process.env.NODE_ENV !== 'test') {
     warnedEphemeralKey = true;
     console.warn(
-      '[SECURITY] VYBE_ENCRYPTION_KEY is not set; using local persistent key in .vybe-data/.local-encryption.key. Set VYBE_ENCRYPTION_KEY in production secrets.'
+      `[SECURITY] VYBE_ENCRYPTION_KEY is not set; using local persistent key in ${localKeyFile}. Set VYBE_ENCRYPTION_KEY in production secrets.`
     );
   }
 
   try {
-    if (fs.existsSync(LOCAL_KEY_FILE)) {
-      const hex = fs.readFileSync(LOCAL_KEY_FILE, 'utf8').trim();
+    if (fs.existsSync(localKeyFile)) {
+      const hex = fs.readFileSync(localKeyFile, 'utf8').trim();
       if (/^[0-9a-f]{64}$/i.test(hex)) {
         cachedMasterKey = Buffer.from(hex, 'hex');
         return cachedMasterKey;
       }
     }
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
     }
     const generated = crypto.randomBytes(32);
-    fs.writeFileSync(LOCAL_KEY_FILE, generated.toString('hex'), { mode: 0o600 });
+    fs.writeFileSync(localKeyFile, generated.toString('hex'), { mode: 0o600 });
     cachedMasterKey = generated;
     return cachedMasterKey;
   } catch {

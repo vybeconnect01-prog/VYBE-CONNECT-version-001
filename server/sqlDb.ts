@@ -1,9 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
-
-const DATA_DIR = path.resolve(process.cwd(), '.vybe-data');
-const DEFAULT_DB_FILE = path.resolve(DATA_DIR, 'vybe.sqlite');
+import { getVybeDataDir, warnIfSplitDatabaseFiles } from './dataDir';
 
 let dbInstance: DatabaseSync | null = null;
 let dbInstancePath: string | null = null;
@@ -22,12 +20,16 @@ export function resolveAppEnvironment(): VybeAppEnvironment {
 let warnedMalformedDbPath = false;
 
 export function getSqlDbPath(): string {
+  const dataDir = getVybeDataDir();
+  const defaultDbFile = path.resolve(dataDir, 'vybe.sqlite');
   const override = process.env.VYBE_DB_PATH?.trim();
   if (override) {
     const looksMalformedAssignment =
       /\s/.test(override) && (override.includes('=') || override.includes('://'));
     if (!looksMalformedAssignment) {
-      return path.resolve(override);
+      const resolved = path.resolve(override);
+      warnIfSplitDatabaseFiles(resolved, dataDir);
+      return resolved;
     }
     if (!warnedMalformedDbPath) {
       warnedMalformedDbPath = true;
@@ -37,8 +39,13 @@ export function getSqlDbPath(): string {
     }
   }
   const env = resolveAppEnvironment();
-  if (env === 'staging') return path.resolve(DATA_DIR, 'vybe.staging.sqlite');
-  return DEFAULT_DB_FILE;
+  const stagingDbFile = path.resolve(dataDir, 'vybe.staging.sqlite');
+  const selected =
+    env === 'staging' && (!fs.existsSync(defaultDbFile) || fs.existsSync(stagingDbFile))
+      ? stagingDbFile
+      : defaultDbFile;
+  warnIfSplitDatabaseFiles(selected, dataDir);
+  return selected;
 }
 
 function ensureColumnExists(

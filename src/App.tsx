@@ -269,6 +269,7 @@ import {
   isSeedPostId,
   loadGiftCatalogAndEconomyConfig,
   loadLatestPublishedVideosFromFirestore,
+  loadLatestPublishedVideosWithStatus,
   loadReceivedGiftsForUser,
   loadUserAccountCollections,
   markFirestoreConversationRead,
@@ -558,6 +559,9 @@ export default function App() {
   const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
   const [feedRefreshing, setFeedRefreshing] = useState(false);
   const [feedRefreshError, setFeedRefreshError] = useState<string | null>(null);
+  const [feedLoadState, setFeedLoadState] = useState<
+    'loading' | 'cached' | 'refreshing' | 'loaded' | 'empty' | 'error'
+  >('loading');
   const feedRefreshingRef = useRef(false);
   const [sectionRefreshing, setSectionRefreshing] = useState(false);
   const [sectionRefreshError, setSectionRefreshError] = useState<string | null>(null);
@@ -681,7 +685,30 @@ export default function App() {
     { id: string; action: string; targetId: string; time: string }[]
   >([]);
 
-  const [posts, setPosts] = useState<VybePost[]>(INITIAL_POSTS);
+  const [posts, setPosts] = useState<VybePost[]>(() => {
+    try {
+      const raw = localStorage.getItem('vybe_feed_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as VybePost[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const valid = parsed.filter(
+            (p) =>
+              p &&
+              typeof p.id === 'string' &&
+              !p.isPrivate &&
+              !p.mediaUrl?.startsWith('blob:')
+          );
+          if (valid.length > 0) {
+            const seen = new Set(valid.map((p) => p.id));
+            return [...valid, ...INITIAL_POSTS.filter((s) => !seen.has(s.id))];
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache and fall back cleanly
+    }
+    return INITIAL_POSTS;
+  });
   const [humanChallenge, setHumanChallenge] = useState<HumanChallengeData | null>(null);
   const [humanChallengeReason, setHumanChallengeReason] = useState<string>('');
   const pendingChallengeRetryRef = useRef<(() => void) | null>(null);
@@ -3666,10 +3693,13 @@ export default function App() {
         const controller = new AbortController();
         const timeoutId = window.setTimeout(() => controller.abort(), 12000);
         let postsRes: Response;
-        const firestoreVideosPromise: Promise<VybePost[]> = Promise.race([
-          loadLatestPublishedVideosFromFirestore(activeUid, 100),
-          new Promise<VybePost[]>((resolve) => {
-            window.setTimeout(() => resolve([]), 6000);
+        setFeedLoadState((prev) => (prev === 'loaded' || prev === 'cached' ? 'refreshing' : 'loading'));
+        const firestoreVideosPromise: Promise<
+          { ok: true; posts: VybePost[] } | { ok: false; error: string }
+        > = Promise.race([
+          loadLatestPublishedVideosWithStatus(activeUid, 100),
+          new Promise<{ ok: false; error: string }>((resolve) => {
+            window.setTimeout(() => resolve({ ok: false, error: 'Cloud feed request timed out.' }), 6000);
           }),
         ]);
         const feedFetchStartedAt = performance.now();
@@ -3697,6 +3727,7 @@ export default function App() {
           if (showErrors) {
             setFeedRefreshError(msg);
           }
+          setFeedLoadState('error');
           return { ok: false, addedCount: 0, error: msg };
         }
 
@@ -3713,9 +3744,13 @@ export default function App() {
           .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
           .map((sp) => mapServerSocialPost(sp, activeUid));
 
-        const firestoreVideos = await firestoreVideosPromise;
+        const firestoreResult = await firestoreVideosPromise;
         if (seq !== feedHydrationSeqRef.current) {
           return { ok: true, addedCount: 0 };
+        }
+        const firestoreVideos = firestoreResult.ok ? firestoreResult.posts : [];
+        if (!firestoreResult.ok && serverRows.length === 0 && showErrors) {
+          setFeedRefreshError(firestoreResult.error);
         }
 
         const mergedById = new Map<string, VybePost>();
@@ -3805,6 +3840,17 @@ export default function App() {
         });
 
         setFeedRefreshError(null);
+        setFeedLoadState(currentPool.length > 0 ? 'loaded' : 'empty');
+        try {
+          const cacheable = uniqueServer
+            .filter((p) => !p.isPrivate && !p.mediaUrl?.startsWith('blob:'))
+            .slice(0, 40);
+          if (cacheable.length > 0) {
+            localStorage.setItem('vybe_feed_cache_v1', JSON.stringify(cacheable));
+          }
+        } catch {
+          // Ignore storage quota errors
+        }
         if (isManual) {
           setPendingNewPosts([]);
           feedScrollTopRef.current = 0;
@@ -3825,6 +3871,7 @@ export default function App() {
         if (showErrors) {
           setFeedRefreshError(msg);
         }
+        setFeedLoadState('error');
         return { ok: false, addedCount: 0, error: msg };
       } finally {
         if (isManual) {
@@ -6002,18 +6049,40 @@ export default function App() {
             const sender = String(msg.payload.user || '@viewer');
             const text = String(msg.payload.text || '');
             if (!text) return;
-            setLiveMessages((prev) => [
-              ...prev.slice(-30),
-              {
-                id: `ws-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                user: sender,
-                text,
-              },
-            ]);
+            const incomingId = String(
+              msg.payload.commentId ||
+                msg.payload.clientCommentId ||
+                `ws-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+            );
+            setLiveMessages((prev) => {
+              if (prev.some((m) => m.id === incomingId)) {
+                return prev;
+              }
+              return [
+                ...prev.slice(-30),
+                {
+                  id: incomingId,
+                  user: sender,
+                  text,
+                },
+              ];
+            });
           } else if (msg.type === 'gift:delivered' && msg.payload) {
             if (!giftsVisibleRef.current) return;
-            const eventId = String(msg.payload.id || '');
-            const clientReqId = String(msg.payload.clientRequestId || '');
+            const rawPayload = msg.payload as Record<string, unknown>;
+            const giftEvent = (
+              rawPayload.giftEvent && typeof rawPayload.giftEvent === 'object'
+                ? rawPayload.giftEvent
+                : rawPayload
+            ) as Record<string, unknown>;
+            const giftMeta = (
+              rawPayload.gift && typeof rawPayload.gift === 'object'
+                ? rawPayload.gift
+                : rawPayload
+            ) as Record<string, unknown>;
+
+            const eventId = String(giftEvent.id || '');
+            const clientReqId = String(giftEvent.clientRequestId || '');
             if (
               (eventId && processedGiftIdsRef.current.has(eventId)) ||
               (clientReqId && processedGiftIdsRef.current.has(clientReqId))
@@ -6023,26 +6092,31 @@ export default function App() {
             if (eventId) processedGiftIdsRef.current.add(eventId);
             if (clientReqId) processedGiftIdsRef.current.add(clientReqId);
 
-            const sender = String(msg.payload.senderHandle || '@supporter');
-            const recipientHandle = String(msg.payload.recipientHandle || '@creator');
-            const giftId = String(msg.payload.giftId || '');
-            const giftName = String(msg.payload.giftName || '3D Virtual Gift');
-            const emoji = String(msg.payload.emoji || '🎁');
-            const costVc = Number(msg.payload.totalVc ?? 0);
-            const quantity = Math.max(1, Number(msg.payload.quantity ?? 1));
-            const contextType = String(msg.payload.contextType || 'video');
+            const sender = String(giftEvent.senderHandle || '@supporter');
+            const recipientHandle = String(giftEvent.recipientHandle || '@creator');
+            const giftId = String(giftEvent.giftId || giftMeta.id || '');
+            const giftName = String(giftEvent.giftName || giftMeta.name || '3D Virtual Gift');
+            const emoji = String(giftEvent.emoji || giftMeta.emoji || '🎁');
+            const costVc = Number(giftEvent.totalVc ?? 0);
+            const quantity = Math.max(1, Number(giftEvent.quantity ?? 1));
+            const contextType = String(giftEvent.contextType || 'video');
 
             if (contextType === 'live' && costVc > 0) {
               setLiveDiamonds((d) => d + costVc);
-              setLiveMessages((prev) => [
-                ...prev.slice(-30),
-                {
-                  id: `ws-gift-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                  user: sender,
-                  text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
-                  highlight: true,
-                },
-              ]);
+              const giftMsgId = `ws-gift-${eventId || clientReqId || Date.now()}`;
+              setLiveMessages((prev) =>
+                prev.some((m) => m.id === giftMsgId)
+                  ? prev
+                  : [
+                      ...prev.slice(-30),
+                      {
+                        id: giftMsgId,
+                        user: sender,
+                        text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                        highlight: true,
+                      },
+                    ]
+              );
             }
 
             if (
@@ -6055,7 +6129,7 @@ export default function App() {
             const matchedGift = giftCatalogRef.current.find((g) => g.id === giftId);
             const animLevel =
               matchedGift?.animationLevel ??
-              ((Number(msg.payload.animationLevel) ||
+              ((Number(giftMeta.animationLevel) ||
                 (costVc >= 50000 ? 5 : costVc >= 5000 ? 4 : costVc >= 1000 ? 3 : 2)) as
                 | 1
                 | 2
@@ -6064,8 +6138,8 @@ export default function App() {
                 | 5);
             const animType =
               matchedGift?.animationType ??
-              ((typeof msg.payload.animationType === 'string'
-                ? msg.payload.animationType
+              ((typeof giftMeta.animationType === 'string'
+                ? giftMeta.animationType
                 : animLevel >= 5
                 ? 'ultra_fullscreen'
                 : animLevel >= 4
@@ -6073,11 +6147,11 @@ export default function App() {
                 : 'vip_effects') as GiftTier['animationType']);
             const soundEff =
               matchedGift?.soundEffect ??
-              ((typeof msg.payload.soundEffect === 'string'
-                ? msg.payload.soundEffect
+              ((typeof giftMeta.soundEffect === 'string'
+                ? giftMeta.soundEffect
                 : 'fanfare') as GiftTier['soundEffect']);
             const model3dUrl =
-              (typeof msg.payload.model3dUrl === 'string' && msg.payload.model3dUrl) ||
+              (typeof giftMeta.model3dUrl === 'string' && giftMeta.model3dUrl) ||
               matchedGift?.model3dUrl;
             const duration = animLevel >= 4 ? 4600 : 3600;
 
@@ -6092,18 +6166,18 @@ export default function App() {
               rarity:
                 matchedGift?.rarity ??
                 normalizeGiftRarity(
-                  typeof msg.payload.rarity === 'string' ? msg.payload.rarity : undefined
+                  typeof giftMeta.rarity === 'string' ? giftMeta.rarity : undefined
                 ),
               animationType: animType,
               animationLevel: animLevel,
               quantity,
               artworkUrl:
-                (typeof msg.payload.artworkUrl === 'string' && msg.payload.artworkUrl) ||
+                (typeof giftMeta.artworkUrl === 'string' && giftMeta.artworkUrl) ||
                 matchedGift?.artworkUrl,
               model3dUrl,
               category:
                 matchedGift?.category ||
-                String(msg.payload.category || 'Love & Romance'),
+                String(giftMeta.category || 'Love & Romance'),
               durationMs: duration,
             });
           } else if (msg.type === 'live:gift' && msg.payload) {
@@ -9611,12 +9685,15 @@ export default function App() {
     setTransactions((prev) => [newTx, ...prev]);
 
     if (isLive) {
+      if (clientRequestId) {
+        processedGiftIdsRef.current.add(clientRequestId);
+      }
       const nextDiamonds = liveDiamonds + totalCostVc;
       setLiveDiamonds(nextDiamonds);
       setLiveMessages((prev) => [
         ...prev.slice(-30),
         {
-          id: `gift-${Date.now()}`,
+          id: `gift-${clientRequestId || Date.now()}`,
           user: user.handle,
           text: `sent ${quantity}x ${gift.emoji} ${gift.name}! (${totalCostVc.toLocaleString()} VC)`,
           highlight: true,
@@ -12845,10 +12922,11 @@ export default function App() {
                     setActiveSection('sounds');
                   }}
                   onSendLiveChat={(text) => {
+                    const clientCommentId = `live-me-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                     setLiveMessages((prev) => [
                       ...prev.slice(-30),
                       {
-                        id: `live-me-${Date.now()}`,
+                        id: clientCommentId,
                         user: user.handle,
                         text,
                       },
@@ -12858,7 +12936,7 @@ export default function App() {
                         JSON.stringify({
                           type: 'live:comment',
                           roomId: 'global-live',
-                          payload: { user: user.handle, text },
+                          payload: { user: user.handle, text, clientCommentId },
                         })
                       );
                     }
@@ -12869,6 +12947,7 @@ export default function App() {
                   onNavigateSection={setActiveSection}
                   newVybesCount={pendingNewPosts.length}
                   isRefreshing={feedRefreshing}
+                  feedLoadState={feedLoadState}
                   refreshError={feedRefreshError}
                   onRefreshFeed={handleRefreshFeed}
                   onDismissRefreshError={() => setFeedRefreshError(null)}
@@ -14001,10 +14080,11 @@ export default function App() {
         preselectedSound={preselectedStudioSound}
         storedSounds={storedSounds}
         onSendLiveChat={(text) => {
+          const clientCommentId = `live-host-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           setLiveMessages((prev) => [
             ...prev.slice(-30),
             {
-              id: `live-host-${Date.now()}`,
+              id: clientCommentId,
               user: user.handle,
               text,
             },
@@ -14014,7 +14094,7 @@ export default function App() {
               JSON.stringify({
                 type: 'live:comment',
                 roomId: 'global-live',
-                payload: { user: user.handle, text },
+                payload: { user: user.handle, text, clientCommentId },
               })
             );
           }

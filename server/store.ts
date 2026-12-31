@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import { getVybeDataDir, resolveSoundsDir } from './dataDir';
 import {
   COIN_PACKAGES,
   DEFAULT_ECONOMY_CONFIG,
@@ -491,7 +492,7 @@ export interface ServerStateSnapshot {
 
 type SqlRow = Record<string, SQLOutputValue>;
 
-const DATA_DIR = path.resolve(process.cwd(), '.vybe-data');
+const DATA_DIR = getVybeDataDir();
 const LEGACY_JSON_FILE = path.resolve(DATA_DIR, 'server-state.json');
 
 function getUtcDayKey(d = new Date()): string {
@@ -1789,10 +1790,7 @@ export function ensureOfficialVybeAccountSeeded(): void {
        WHERE uid = ?`
     ).run(OFFICIAL_VYBE_HANDLE, OFFICIAL_VYBE_NAME, now, OFFICIAL_VYBE_UID);
   }
-  // Ensure no personal account keeps a legacy verified badge in SQLite
-  db.prepare('UPDATE user_accounts SET verified = 0 WHERE verified != 0 AND uid != ?').run(
-    OFFICIAL_VYBE_UID
-  );
+  // Preserve manually granted verification flags on non-official accounts across restarts.
 
   setPlatformSetting(OFFICIAL_ACCOUNT_UID_SETTING_KEY, {
     uid: OFFICIAL_VYBE_UID,
@@ -11481,14 +11479,15 @@ const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, string> = {
 const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.wav', '.ogg', '.webm', '.flac']);
 
 function ensureSoundsDir() {
-  if (!fs.existsSync(SOUNDS_DIR)) {
-    fs.mkdirSync(SOUNDS_DIR, { recursive: true });
+  const dir = resolveSoundsDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
+  return dir;
 }
 
 export function getSoundsDirectory(): string {
-  ensureSoundsDir();
-  return SOUNDS_DIR;
+  return ensureSoundsDir();
 }
 
 function parseTagsJson(raw: SQLOutputValue | undefined): string[] {
@@ -11587,15 +11586,17 @@ export function saveUploadedPhoneSound(params: {
       (k) => ALLOWED_AUDIO_MIME_TO_EXT[k] === resolvedExt
     ) || 'audio/mpeg';
 
-  ensureSoundsDir();
+  const soundsDir = ensureSoundsDir();
   const id = `snd_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const diskFilename = `${id}${resolvedExt}`;
-  const diskPath = path.resolve(SOUNDS_DIR, diskFilename);
-  if (!diskPath.startsWith(SOUNDS_DIR + path.sep)) {
+  const diskPath = path.resolve(soundsDir, diskFilename);
+  if (!diskPath.startsWith(soundsDir + path.sep)) {
     return { error: 'Invalid sound storage path.' };
   }
 
   fs.writeFileSync(diskPath, params.buffer);
+  // Mirror audio into SQLite media_blobs durability store (<= MAX_MEDIA_BLOB_MIRROR_BYTES)
+  saveMediaBlobMirror(`sounds/${diskFilename}`, params.buffer, resolvedMime);
 
   const cleanBase =
     (params.title || path.basename(params.fileName, rawExt))
@@ -12024,11 +12025,23 @@ export function getStoredSoundFileInfo(soundId: string): {
     .prepare('SELECT id, mime_type, file_path, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
     .get(soundId) as SqlRow | undefined;
   if (!row || asStr(row.moderation_status, 'active') === 'removed') return null;
-  ensureSoundsDir();
+  const soundsDir = ensureSoundsDir();
   const rel = path.basename(asStr(row.file_path));
-  const resolvedPath = path.resolve(SOUNDS_DIR, rel);
-  if (!resolvedPath.startsWith(SOUNDS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+  const resolvedPath = path.resolve(soundsDir, rel);
+  if (!resolvedPath.startsWith(soundsDir + path.sep)) {
     return null;
+  }
+  if (!fs.existsSync(resolvedPath)) {
+    const mirror = readMediaBlobMirror(`sounds/${rel}`);
+    if (mirror && mirror.data.length > 0) {
+      try {
+        fs.writeFileSync(resolvedPath, mirror.data);
+      } catch {
+        return null;
+      }
+    } else {
+      return null;
+    }
   }
   return {
     id: asStr(row.id),

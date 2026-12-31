@@ -1,16 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Type } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { clearMediaSession, hardenInAppMediaElement } from '../lib/mediaPlaybackManager';
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
+const VIEWED_STORAGE_KEY = 'vybe_viewed_status_ids_v1';
+
+const TEXT_STATUS_GRADIENTS = [
+  'linear-gradient(135deg, #6d28d9, #db2777)',
+  'linear-gradient(135deg, #0ea5e9, #4f46e5)',
+  'linear-gradient(135deg, #059669, #0891b2)',
+  'linear-gradient(135deg, #18181b, #581c87)',
+];
+
+function readViewedStatusIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(VIEWED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as string[];
+    return new Set(Array.isArray(parsed) ? parsed.slice(-300) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveViewedStatusIds(ids: Set<string>): void {
+  try {
+    localStorage.setItem(VIEWED_STORAGE_KEY, JSON.stringify(Array.from(ids).slice(-300)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export interface StatusSlide {
   id: string;
   url: string;
-  type: 'image' | 'video' | 'audio';
+  type: 'image' | 'video' | 'audio' | 'text';
   caption?: string;
+  bgColor?: string;
   createdAt: number;
   viewed: boolean;
 }
@@ -96,21 +125,55 @@ function WaveformBadge() {
 export interface WhatsAppStatusRowProps {
   currentUser?: { name: string; initials: string; avatarUrl?: string };
   initialCreators?: StatusCreator[];
+  initialMyStatuses?: StatusSlide[];
   onSendReply?: (creator: StatusCreator, replyText: string) => void;
+  onCreateMediaStatus?: (file: File, type: 'image' | 'video' | 'audio') => Promise<StatusSlide | null>;
+  onCreateTextStatus?: (text: string, bgColor: string) => Promise<StatusSlide | null>;
 }
 
 export function WhatsAppStatusRow({
   currentUser = { name: 'You', initials: 'YO' },
   initialCreators = [],
+  initialMyStatuses = [],
   onSendReply,
+  onCreateMediaStatus,
+  onCreateTextStatus,
 }: WhatsAppStatusRowProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [myStatuses, setMyStatuses] = useState<StatusSlide[]>([]);
+  const [viewedIds, setViewedIds] = useState<Set<string>>(() => readViewedStatusIds());
+  const [myStatuses, setMyStatuses] = useState<StatusSlide[]>(initialMyStatuses);
   const [creators, setCreators] = useState<StatusCreator[]>(initialCreators);
   const [activeStory, setActiveStory] = useState<ActiveStoryState | null>(null);
   const [progress, setProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [replyText, setReplyText] = useState('');
+  const [isUploading, setIsUploading] = useState(false);
+  const [textModalOpen, setTextModalOpen] = useState(false);
+  const [textDraft, setTextDraft] = useState('');
+  const [textBgIndex, setTextBgIndex] = useState(0);
+
+  // Sync incoming remote creators & preserve persisted viewed flags
+  useEffect(() => {
+    setCreators(
+      initialCreators.map((c) => ({
+        ...c,
+        slides: c.slides.map((s) => ({
+          ...s,
+          viewed: s.viewed || viewedIds.has(s.id),
+        })),
+      }))
+    );
+  }, [initialCreators, viewedIds]);
+
+  useEffect(() => {
+    if (initialMyStatuses.length > 0) {
+      setMyStatuses((prev) => {
+        const seen = new Set(initialMyStatuses.map((s) => s.id));
+        const localOnly = prev.filter((s) => !seen.has(s.id));
+        return [...initialMyStatuses, ...localOnly];
+      });
+    }
+  }, [initialMyStatuses]);
 
   const now = Date.now();
   const activeMyStatuses = useMemo(
@@ -123,33 +186,82 @@ export function WhatsAppStatusRow({
       creators
         .map((c) => ({
           ...c,
-          slides: c.slides.filter((s) => now - s.createdAt < TWENTY_FOUR_HOURS),
+          slides: c.slides
+            .filter((s) => now - s.createdAt < TWENTY_FOUR_HOURS)
+            .map((s) => ({ ...s, viewed: s.viewed || viewedIds.has(s.id) })),
         }))
         .filter((c) => c.slides.length > 0),
-    [creators, now]
+    [creators, now, viewedIds]
   );
 
-  const handleAddStatus = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAddStatus = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const url = URL.createObjectURL(file);
-    let type: StatusSlide['type'] = 'image';
+    let type: 'image' | 'video' | 'audio' = 'image';
     if (file.type.startsWith('video')) type = 'video';
     else if (file.type.startsWith('audio')) type = 'audio';
 
+    if (onCreateMediaStatus) {
+      setIsUploading(true);
+      try {
+        const saved = await onCreateMediaStatus(file, type);
+        if (saved) {
+          setMyStatuses((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+          return;
+        }
+      } finally {
+        setIsUploading(false);
+      }
+    }
+
+    const url = URL.createObjectURL(file);
     setMyStatuses((prev) => [
-      ...prev,
       {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         url,
         type,
         createdAt: Date.now(),
         viewed: false,
       },
+      ...prev,
     ]);
+  };
 
-    e.target.value = '';
+  const handleSubmitTextStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = textDraft.trim();
+    if (!clean) return;
+    const bgColor = TEXT_STATUS_GRADIENTS[textBgIndex % TEXT_STATUS_GRADIENTS.length];
+    setIsUploading(true);
+    try {
+      if (onCreateTextStatus) {
+        const saved = await onCreateTextStatus(clean, bgColor);
+        if (saved) {
+          setMyStatuses((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+          setTextDraft('');
+          setTextModalOpen(false);
+          return;
+        }
+      }
+      setMyStatuses((prev) => [
+        {
+          id: `local-txt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          url: '',
+          type: 'text',
+          caption: clean,
+          bgColor,
+          createdAt: Date.now(),
+          viewed: false,
+        },
+        ...prev,
+      ]);
+      setTextDraft('');
+      setTextModalOpen(false);
+    } finally {
+      setIsUploading(false);
+    }
   };
 
   const goNext = useCallback(() => {
@@ -225,6 +337,13 @@ export function WhatsAppStatusRow({
     }
 
     if (!activeStory.isMine) {
+      const slide = currentGroup.slides[activeStory.slideIndex];
+      if (slide && !viewedIds.has(slide.id)) {
+        const nextSet = new Set(viewedIds);
+        nextSet.add(slide.id);
+        setViewedIds(nextSet);
+        saveViewedStatusIds(nextSet);
+      }
       setCreators((prev) =>
         prev.map((c) =>
           c.id === currentGroup.id
@@ -282,10 +401,21 @@ export function WhatsAppStatusRow({
 
   return (
     <div className="px-4 py-2">
-      <div className="text-xs font-medium text-gray-400 mb-2">What&apos;s up?</div>
+      <div className="flex items-center justify-between mb-2">
+        <div className="text-xs font-medium text-gray-400">Status updates</div>
+        <button
+          type="button"
+          onClick={() => setTextModalOpen(true)}
+          className="inline-flex items-center gap-1 text-[11px] font-semibold text-vybeCyan hover:text-white cursor-pointer"
+        >
+          <Type className="w-3 h-3" />
+          <span>Text</span>
+        </button>
+      </div>
 
-      <div className="flex items-center gap-4 overflow-x-auto pb-1 no-scrollbar">
-        {/* My Status / Create */}
+      {/* Pinned left "Your status" avatar + separate horizontal snap-scroll carousel */}
+      <div className="flex items-start gap-3">
+        {/* Pinned My Status / Create */}
         <div className="flex flex-col items-center shrink-0">
           <div className="relative h-[68px] w-[68px] flex items-center justify-center">
             {activeMyStatuses.length > 0 && (
@@ -296,6 +426,7 @@ export function WhatsAppStatusRow({
             )}
             <button
               type="button"
+              disabled={isUploading}
               onClick={() => {
                 if (activeMyStatuses.length > 0) {
                   setProgress(0);
@@ -311,12 +442,19 @@ export function WhatsAppStatusRow({
               aria-label={activeMyStatuses.length > 0 ? 'View my status' : 'Create status'}
               className="h-14 w-14 rounded-full bg-[#24202e] flex items-center justify-center text-white font-bold text-lg overflow-hidden cursor-pointer border border-white/10"
             >
-              {activeMyStatuses[0]?.type === 'image' ? (
+              {activeMyStatuses[0]?.type === 'image' && activeMyStatuses[0]?.url ? (
                 <img
                   src={activeMyStatuses[0].url}
                   alt="My status"
                   className="h-full w-full object-cover"
                 />
+              ) : activeMyStatuses[0]?.type === 'text' ? (
+                <span
+                  className="h-full w-full flex items-center justify-center text-[9px] font-bold px-1 text-center leading-tight"
+                  style={{ background: activeMyStatuses[0].bgColor || TEXT_STATUS_GRADIENTS[0] }}
+                >
+                  {(activeMyStatuses[0].caption || '').slice(0, 14)}
+                </span>
               ) : currentUser.avatarUrl ? (
                 <img
                   src={currentUser.avatarUrl}
@@ -330,67 +468,119 @@ export function WhatsAppStatusRow({
 
             <button
               type="button"
+              disabled={isUploading}
               onClick={() => fileInputRef.current?.click()}
               aria-label="Add status"
-              className="absolute bottom-0 right-0 h-6 w-6 rounded-full bg-fuchsia-600 text-white flex items-center justify-center text-base font-bold border-2 border-[#120d1d] cursor-pointer"
+              className="absolute bottom-0 right-0 h-6 w-6 rounded-full bg-fuchsia-600 text-white flex items-center justify-center text-base font-bold border-2 border-[#120d1d] cursor-pointer disabled:opacity-50"
             >
               +
             </button>
           </div>
           <span className="mt-1.5 text-xs text-gray-300">
-            {activeMyStatuses.length > 0 ? 'My Status' : 'Create'}
+            {isUploading ? 'Posting…' : activeMyStatuses.length > 0 ? 'Your status' : 'Create'}
           </span>
           <input
             ref={fileInputRef}
             type="file"
             accept="image/*,video/*,audio/*"
-            onChange={handleAddStatus}
+            onChange={(e) => void handleAddStatus(e)}
             className="hidden"
           />
         </div>
 
-        {/* Creators / Friends Statuses */}
-        {activeCreators.map((creator, idx) => {
-          const viewedCount = creator.slides.filter((s) => s.viewed).length;
-          const hasAudio = creator.slides.some((s) => s.type === 'audio');
+        {/* Separate Horizontal Snap-Scrolling Container for Friends / Creators */}
+        <div className="flex-1 min-w-0 flex items-center gap-3 overflow-x-auto snap-x snap-mandatory scroll-smooth pb-1 no-scrollbar">
+          {activeCreators.map((creator, idx) => {
+            const viewedCount = creator.slides.filter((s) => s.viewed).length;
+            const hasAudio = creator.slides.some((s) => s.type === 'audio');
 
-          return (
-            <button
-              key={creator.id}
-              type="button"
-              onClick={() => {
-                setProgress(0);
-                setActiveStory({
-                  isMine: false,
-                  userIndex: idx,
-                  slideIndex: 0,
-                });
-              }}
-              className="flex flex-col items-center shrink-0 cursor-pointer"
-            >
-              <div className="relative h-[68px] w-[68px] flex items-center justify-center">
-                <SegmentedRing
-                  total={creator.slides.length}
-                  viewedCount={viewedCount}
-                />
-                <UserAvatar
-                  handle={creator.handle}
-                  name={creator.name}
-                  src={creator.avatar}
-                  sizeClass="h-14 w-14"
-                />
-                {hasAudio && <WaveformBadge />}
-              </div>
-              <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
-                <span className="truncate">{creator.name}</span>
-                {isOfficialVybeAccount({ uid: creator.id, handle: creator.handle }) && (
-                  <VerifiedBadge size="xs" isOfficial />
-                )}
-              </span>
-            </button>
-          );
-        })}
+            return (
+              <button
+                key={creator.id}
+                type="button"
+                onClick={() => {
+                  setProgress(0);
+                  setActiveStory({
+                    isMine: false,
+                    userIndex: idx,
+                    slideIndex: 0,
+                  });
+                }}
+                className="flex flex-col items-center shrink-0 snap-start cursor-pointer"
+              >
+                <div className="relative h-[68px] w-[68px] flex items-center justify-center">
+                  <SegmentedRing
+                    total={creator.slides.length}
+                    viewedCount={viewedCount}
+                  />
+                  <UserAvatar
+                    handle={creator.handle}
+                    name={creator.name}
+                    src={creator.avatar}
+                    sizeClass="h-14 w-14"
+                  />
+                  {hasAudio && <WaveformBadge />}
+                </div>
+                <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
+                  <span className="truncate">{creator.name}</span>
+                  {isOfficialVybeAccount({ uid: creator.id, handle: creator.handle }) && (
+                    <VerifiedBadge size="xs" isOfficial />
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {/* Text Status Composer Modal */}
+      {textModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSubmitTextStatus(e)}
+            className="w-full max-w-sm rounded-3xl overflow-hidden border border-white/15 shadow-2xl"
+            style={{ background: TEXT_STATUS_GRADIENTS[textBgIndex % TEXT_STATUS_GRADIENTS.length] }}
+          >
+            <div className="flex items-center justify-between p-3 bg-black/25">
+              <button
+                type="button"
+                onClick={() => setTextBgIndex((i) => (i + 1) % TEXT_STATUS_GRADIENTS.length)}
+                className="px-3 py-1 rounded-full bg-white/20 text-xs font-bold text-white cursor-pointer"
+              >
+                Color
+              </button>
+              <button
+                type="button"
+                onClick={() => setTextModalOpen(false)}
+                aria-label="Close text status composer"
+                className="px-2 py-1 text-sm text-white/80 hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-6">
+              <textarea
+                rows={4}
+                maxLength={500}
+                value={textDraft}
+                onChange={(e) => setTextDraft(e.target.value)}
+                placeholder="Type a status update..."
+                className="w-full bg-transparent text-white text-center text-lg font-bold placeholder-white/60 focus:outline-none resize-none"
+                autoFocus
+              />
+            </div>
+            <div className="p-3 bg-black/25 flex justify-end">
+              <button
+                type="submit"
+                disabled={!textDraft.trim() || isUploading}
+                className="rounded-full bg-white text-obsidian px-5 py-2 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {isUploading ? 'Posting...' : 'Post Status'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Full-Screen Status Viewer */}
       {activeStory && currentViewerGroup && currentSlide && (
@@ -473,6 +663,17 @@ export function WhatsAppStatusRow({
                 alt="Status media"
                 className="max-h-full w-full object-contain"
               />
+            )}
+
+            {currentSlide.type === 'text' && (
+              <div
+                className="w-full max-w-md min-h-[260px] rounded-3xl p-8 flex items-center justify-center text-center shadow-2xl"
+                style={{ background: currentSlide.bgColor || TEXT_STATUS_GRADIENTS[0] }}
+              >
+                <p className="text-xl font-bold text-white leading-relaxed break-words">
+                  {currentSlide.caption}
+                </p>
+              </div>
             )}
 
             {currentSlide.type === 'audio' && (
