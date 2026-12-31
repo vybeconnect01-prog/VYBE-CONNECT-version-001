@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import type { Request } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { COIN_PACKAGES, roundCurrency2, usdToVc } from '../src/data/giftCatalogue';
+import { buildGlobalMembershipPlans } from '../src/data/premiumConfig';
+import type { SubscriptionPlanId } from '../src/types/vybe';
 import {
   appendWebhookLog,
   cancelUserSubscription,
@@ -28,24 +30,18 @@ export const PAYSTACK_CURRENCY = 'KES' as const;
 export function getPaystackSubscriptionCatalog() {
   const cfg = getPremiumPlanConfig();
   const kesPerUsd = Math.max(1, getEconomyConfig().kesPerUsd || 130);
-  const monthlyKes = cfg.monthlyPriceKes;
-  const annualKes = cfg.annualPriceKes;
-  return [
-    {
-      id: 'vybe_plus_monthly' as const,
-      name: 'VYBE PREMIUM Monthly',
-      priceKes: monthlyKes,
-      priceUsd: Math.max(0.5, Math.round((monthlyKes / kesPerUsd) * 100) / 100),
-      paystackPlanCode: cfg.paystackMonthlyPlanCode,
-    },
-    {
-      id: 'vybe_plus_annual' as const,
-      name: 'VYBE PREMIUM Annual',
-      priceKes: annualKes,
-      priceUsd: Math.max(0.5, Math.round((annualKes / kesPerUsd) * 100) / 100),
-      paystackPlanCode: cfg.paystackAnnualPlanCode,
-    },
-  ];
+  return buildGlobalMembershipPlans(cfg, kesPerUsd).map((plan) => ({
+    id: plan.id as SubscriptionPlanId,
+    name: plan.name,
+    priceKes: plan.priceKes,
+    priceUsd: plan.priceUsd,
+    paystackPlanCode:
+      plan.id === 'vybe_plus_monthly'
+        ? cfg.paystackMonthlyPlanCode
+        : plan.id === 'vybe_plus_annual'
+        ? cfg.paystackAnnualPlanCode
+        : undefined,
+  }));
 }
 
 export type PaystackKeyMode = 'test' | 'live' | 'unconfigured';

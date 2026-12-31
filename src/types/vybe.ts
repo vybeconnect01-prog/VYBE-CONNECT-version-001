@@ -334,7 +334,27 @@ export interface GiftLeaderboardEntry {
   period: 'live' | 'weekly' | 'monthly';
 }
 
-export type SubscriptionPlanId = 'vybe_plus_monthly' | 'vybe_plus_annual';
+export type MembershipTierId = 'free' | 'plus' | 'vip' | 'elite' | 'ultra';
+
+export type SupportedDisplayCurrency =
+  | 'USD'
+  | 'KES'
+  | 'NGN'
+  | 'UGX'
+  | 'TZS'
+  | 'ZAR'
+  | 'GBP'
+  | 'EUR';
+
+export type SubscriptionPlanId =
+  | 'vybe_plus_monthly'
+  | 'vybe_plus_annual'
+  | 'vybe_vip_monthly'
+  | 'vybe_vip_annual'
+  | 'vybe_elite_monthly'
+  | 'vybe_elite_annual'
+  | 'vybe_ultra_monthly'
+  | 'vybe_ultra_annual';
 
 export type SubscriptionStatus =
   | 'free'
@@ -350,9 +370,18 @@ export type PremiumProfileThemeId =
   | 'obsidian_noir'
   | 'royal_amethyst'
   | 'platinum_monolith'
-  | 'velvet_eclipse';
+  | 'velvet_eclipse'
+  | 'cyan_pulse'
+  | 'obsidian_platinum'
+  | 'sovereign_gold';
 
-export type PremiumProfileEffectId = 'none' | 'pulse_ring' | 'amethyst_shimmer' | 'obsidian_aura';
+export type PremiumProfileEffectId =
+  | 'none'
+  | 'pulse_ring'
+  | 'amethyst_shimmer'
+  | 'obsidian_aura'
+  | 'platinum_edge'
+  | 'gold_shimmer';
 
 export interface PremiumBenefitsConfig {
   adFree: boolean;
@@ -380,14 +409,24 @@ export interface PremiumPlanConfig {
 }
 
 export interface PremiumEntitlements {
+  tier?: MembershipTierId;
   isActive: boolean;
   adFree: boolean;
+  adExperience?: 'standard' | 'ad_light' | 'minimal' | 'ad_free';
   discoverPremium: boolean;
+  dailyBoostLimit?: number;
   profilePremium: boolean;
   creatorAnalytics: boolean;
+  analyticsLevel?: 'basic' | 'standard' | 'additional' | 'advanced' | 'ultra';
   connectionPremium: boolean;
   communityPremium: boolean;
   createPremiumTools: boolean;
+  prioritySupport?: boolean;
+  dedicatedSupport?: boolean;
+  ultraCommunityAccess?: boolean;
+  earlyAccess?: boolean;
+  animatedProfileEffects?: boolean;
+  promotionalToolsLimit?: number;
 }
 
 export interface DiscoverBoostHistoryEntry {
@@ -464,9 +503,12 @@ export interface SubscriptionNotification {
 export interface UserSubscriptionState {
   uid: string;
   subscriptionId: string;
+  tier?: MembershipTierId;
   planId: SubscriptionPlanId | null;
+  scheduledPlanId?: SubscriptionPlanId | null;
   billingCycle: 'monthly' | 'annual' | null;
   priceKes: number;
+  priceUsd?: number;
   currency: string;
   provider: 'paystack' | 'paypal' | 'google_play' | null;
   providerReference?: string;
@@ -575,12 +617,16 @@ export interface AdminPremiumOverview {
 }
 
 export interface SubscriptionPlan {
-  id: 'vybe_plus_monthly' | 'vybe_plus_annual' | 'basic' | 'pro' | 'ultimate';
+  id: SubscriptionPlanId | 'basic' | 'pro' | 'ultimate';
+  tier?: MembershipTierId;
   name: string;
   billingCycle?: 'monthly' | 'annual';
   priceKes: number;
   priceUsd: number;
   savingsKes?: number;
+  savingsUsd?: number;
+  discountPercent?: number;
+  dailyBoosts?: number;
   audience: string;
   renewalText?: string;
   features: string[];
@@ -1301,8 +1347,7 @@ export interface UserProfile {
   accountStatus?: 'active' | 'suspended';
   subscriptionTier:
     | 'free'
-    | 'vybe_plus_monthly'
-    | 'vybe_plus_annual'
+    | SubscriptionPlanId
     | 'vybe_plus'
     | 'basic'
     | 'pro'

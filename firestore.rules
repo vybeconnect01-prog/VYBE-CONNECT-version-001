@@ -112,7 +112,14 @@ service cloud.firestore {
         (!('verified' in data) || data.verified is bool) &&
         (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
         (!('ageVerified' in data) || data.ageVerified is bool) &&
-        data.subscriptionTier in ['free', 'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus', 'basic', 'pro', 'ultimate'] &&
+        data.subscriptionTier in [
+          'free',
+          'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus',
+          'vybe_vip_monthly', 'vybe_vip_annual',
+          'vybe_elite_monthly', 'vybe_elite_annual',
+          'vybe_ultra_monthly', 'vybe_ultra_annual',
+          'basic', 'pro', 'ultimate'
+        ] &&
         data.accountStatus in ['active', 'suspended'] &&
         data.createdAt is timestamp;
     }

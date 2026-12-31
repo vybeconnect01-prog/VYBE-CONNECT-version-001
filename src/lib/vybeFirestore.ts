@@ -60,7 +60,14 @@ import {
   normalizeHandleValue,
 } from '../utils/conversation';
 import { isOfficialVybeAccount } from '../utils/verification';
+import {
+  hasExplicitBotFlag,
+  isFakeOrSeededChatMessage,
+  isKnownSeededHandle,
+  isKnownSeededUid,
+} from '../utils/chatIntegrity';
 import { getInitials } from '../utils/formatters';
+import { comparePostsNewestFirst } from '../utils/postTimestamp';
 
 function cleanId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8).replace(/[^a-zA-Z0-9]/g, '')}`;
@@ -1478,6 +1485,8 @@ export interface FirestoreDirectMessageRecord {
   e2eeSenderPubJwk?: string;
   e2eeIv?: string;
   e2eeMac?: string;
+  isBot?: boolean;
+  senderType?: string;
   createdAt: string;
   createdAtMs: number;
 }
@@ -1536,6 +1545,18 @@ function mapDocToFirestoreDm(docId: string, data: Record<string, unknown>): Fire
     e2eeSenderPubJwk: typeof data.e2eeSenderPubJwk === 'string' ? data.e2eeSenderPubJwk : undefined,
     e2eeIv: typeof data.e2eeIv === 'string' ? data.e2eeIv : undefined,
     e2eeMac: typeof data.e2eeMac === 'string' ? data.e2eeMac : undefined,
+    isBot: hasExplicitBotFlag({
+      isBot: data.isBot,
+      is_bot: data.is_bot,
+      senderType: data.senderType,
+      sender_type: data.sender_type,
+    }),
+    senderType:
+      typeof data.senderType === 'string'
+        ? data.senderType
+        : typeof data.sender_type === 'string'
+        ? data.sender_type
+        : undefined,
     createdAt,
     createdAtMs,
   };
@@ -1675,7 +1696,9 @@ export function subscribeToUserMessagesInFirestore(
     (snap) => {
       receivedMap.clear();
       for (const d of snap.docs) {
-        receivedMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+        const mapped = mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>);
+        if (isFakeOrSeededChatMessage(mapped)) continue;
+        receivedMap.set(d.id, mapped);
       }
       emitMerged();
     },
@@ -1691,7 +1714,9 @@ export function subscribeToUserMessagesInFirestore(
     (snap) => {
       sentMap.clear();
       for (const d of snap.docs) {
-        sentMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+        const mapped = mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>);
+        if (isFakeOrSeededChatMessage(mapped)) continue;
+        sentMap.set(d.id, mapped);
       }
       emitMerged();
     },
@@ -1940,7 +1965,7 @@ export async function loadLatestPublishedVideosWithStatus(
     );
     const posts = vidSnap.docs
       .map((d) => mapFirestoreVideoDoc(d, currentUid))
-      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+      .sort(comparePostsNewestFirst);
     return { ok: true, posts };
   } catch (err) {
     const message =
@@ -2097,7 +2122,7 @@ export async function loadUserAccountCollections(
 
     const remoteVideos: VybePost[] = vidSnap.docs
       .map((d) => mapFirestoreVideoDoc(d, uid))
-      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+      .sort(comparePostsNewestFirst);
 
     const remoteCommunities: CommunityItem[] = commSnap.docs.map((d) => {
       const data = d.data();
@@ -2951,11 +2976,20 @@ export async function loadActiveStatusesFromFirestore(
       const rawType = String(data.type || 'text');
       const type: RemoteStatusRecord['type'] =
         rawType === 'image' || rawType === 'video' || rawType === 'audio' ? rawType : 'text';
+      const authorUid = String(data.authorUid || '');
+      const authorHandle = typeof data.authorHandle === 'string' ? data.authorHandle : undefined;
+      if (
+        hasExplicitBotFlag({ isBot: data.isBot, is_bot: data.is_bot }) ||
+        isKnownSeededUid(authorUid) ||
+        isKnownSeededHandle(authorHandle)
+      ) {
+        continue;
+      }
       items.push({
         id: d.id,
-        authorUid: String(data.authorUid || ''),
+        authorUid,
         authorName: String(data.authorName || 'Creator'),
-        authorHandle: typeof data.authorHandle === 'string' ? data.authorHandle : undefined,
+        authorHandle,
         authorAvatarUrl:
           typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : undefined,
         isOfficialAccount: Boolean(data.isOfficialAccount),

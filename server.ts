@@ -204,7 +204,9 @@ import {
   resetAllVolatileOnlinePresence,
   resolvePublicVybeUser,
   respondToFriendRequest,
+  normalizeSubscriptionPlanId,
   restoreUserSubscription,
+  scheduleMembershipDowngrade,
   reverseGiftTransactionsForWithdrawal,
   reviewPendingDepositTransaction,
   reviewVipLimitRequest,
@@ -313,7 +315,12 @@ import {
   updateDiscoveryPreferences,
 } from './server/recommendationEngine';
 import { COIN_PACKAGES } from './src/data/giftCatalogue';
-import { buildOfficialVybePlusPlans } from './src/data/premiumConfig';
+import {
+  MEMBERSHIP_TIER_DEFINITIONS,
+  REGIONAL_DISPLAY_PRICES,
+  SUPPORTED_DISPLAY_CURRENCIES,
+  buildOfficialVybePlusPlans,
+} from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
 import {
   AdminFinancialRangePreset,
@@ -11042,6 +11049,9 @@ export async function startServer(options?: StartServerOptions) {
     res.json({
       planConfig,
       plans,
+      tiers: MEMBERSHIP_TIER_DEFINITIONS,
+      displayCurrencies: SUPPORTED_DISPLAY_CURRENCIES,
+      regionalPrices: REGIONAL_DISPLAY_PRICES,
       annualSavingsKes,
       kesPerUsd,
       preferredGateway: 'paypal',
@@ -11189,6 +11199,31 @@ export async function startServer(options?: StartServerOptions) {
         message: result.message,
         subscription: result.state,
       });
+    }
+  );
+
+  app.post(
+    '/api/premium/schedule-downgrade',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const rawPlanId = typeof req.body?.planId === 'string' ? req.body.planId : '';
+      if (!rawPlanId.trim()) {
+        res.status(400).json({ error: 'Target planId is required.' });
+        return;
+      }
+      const targetPlanId = normalizeSubscriptionPlanId(rawPlanId);
+      const result = scheduleMembershipDowngrade({ uid, targetPlanId });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error, subscription: result.state });
+        return;
+      }
+      res.json({ ok: true, subscription: result.state });
     }
   );
 

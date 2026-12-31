@@ -304,6 +304,8 @@ import {
   type FirestoreNotificationDoc,
 } from './lib/vybeFirestore';
 import { createWalletSyncController } from './lib/walletSync';
+import { isFakeOrSeededChatMessage } from './utils/chatIntegrity';
+import { comparePostsNewestFirst } from './utils/postTimestamp';
 import {
   ActiveLiveBroadcast,
   AppSection,
@@ -1116,7 +1118,8 @@ export default function App() {
     visible: boolean;
     text: string;
     icon: string;
-  }>({ visible: false, text: '', icon: '✨' });
+    tone?: 'info' | 'progress' | 'warning' | 'error';
+  }>({ visible: false, text: '', icon: '✨', tone: 'info' });
   const toastTimerRef = useRef<number | null>(null);
 
   const [celebration, setCelebration] = useState<GiftCelebrationState | null>(null);
@@ -1431,13 +1434,23 @@ export default function App() {
     Boolean(fbUser?.emailVerified) &&
     fbUser?.email?.toLowerCase() === ADMIN_EMAIL;
 
-  const showToast = useCallback((text: string, icon = '✨') => {
-    setToast({ visible: true, text, icon });
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast((prev) => ({ ...prev, visible: false }));
-    }, 3200);
-  }, []);
+  const showToast = useCallback(
+    (text: string, icon = '✨', tone?: 'info' | 'progress' | 'warning' | 'error') => {
+      const inferredTone: 'info' | 'progress' | 'warning' | 'error' =
+        tone ??
+        (icon === '⚠️' || icon === '🔐'
+          ? 'warning'
+          : icon === '❌' || icon === '🚨'
+          ? 'error'
+          : 'info');
+      setToast({ visible: true, text, icon, tone: inferredTone });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((prev) => ({ ...prev, visible: false }));
+      }, 3200);
+    },
+    []
+  );
 
   const requestBiometricProof = useCallback(
     (purpose: BiometricPurpose, title: string, description: string): Promise<string | null> => {
@@ -1880,6 +1893,7 @@ export default function App() {
         }));
 
         for (const r of records) {
+          if (isFakeOrSeededChatMessage(r)) continue;
           const rawThreadId = String(r.conversationId || r.threadId || '').trim();
           if (!rawThreadId) continue;
           const isGroup = isGroupConversationId(rawThreadId);
@@ -2368,7 +2382,10 @@ export default function App() {
         };
         if (!Array.isArray(mData.messages) || mData.messages.length === 0) return;
 
-        const ordered = [...mData.messages].reverse();
+        const ordered = [...mData.messages]
+          .reverse()
+          .filter((m) => !isFakeOrSeededChatMessage(m));
+        if (ordered.length === 0) return;
         const resolvedTexts = new Map<
           string,
           {
@@ -2603,14 +2620,33 @@ export default function App() {
     [handleOpenChatInbox, resolvePublicUserAccount]
   );
 
-  const getAuthToken = useCallback(async (): Promise<string | null> => {
-    if (!fbUser) return null;
-    try {
-      return await fbUser.getIdToken();
-    } catch {
-      return null;
-    }
-  }, [fbUser]);
+  const getAuthToken = useCallback(
+    async (options?: { forceRefresh?: boolean }): Promise<string | null> => {
+      let activeUser: FirebaseUser | null = auth.currentUser || fbUser;
+      if (!activeUser && typeof auth.authStateReady === 'function') {
+        try {
+          await auth.authStateReady();
+        } catch {
+          // ignore transient auth readiness error
+        }
+        activeUser = auth.currentUser || fbUser;
+      }
+      if (!activeUser) return null;
+      try {
+        return await activeUser.getIdToken(Boolean(options?.forceRefresh));
+      } catch {
+        if (!options?.forceRefresh) {
+          try {
+            return await activeUser.getIdToken(true);
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+    },
+    [fbUser]
+  );
 
   const refreshPremiumStatus = useCallback(
     async (authUser: FirebaseUser | null = fbUser) => {
@@ -3767,11 +3803,7 @@ export default function App() {
           }
         }
 
-        const uniqueServer = Array.from(mergedById.values()).sort((a, b) => {
-          const dateDiff = (b.publishedAt || '').localeCompare(a.publishedAt || '');
-          if (dateDiff !== 0) return dateDiff;
-          return b.id.localeCompare(a.id);
-        });
+        const uniqueServer = Array.from(mergedById.values()).sort(comparePostsNewestFirst);
         latestPostId = uniqueServer[0]?.id;
         currentPool = [...uniqueServer, ...INITIAL_POSTS];
 
@@ -3934,7 +3966,7 @@ export default function App() {
             const aRank = order.get(a.id) ?? (aIsFreshUpload ? -1 : 999);
             const bRank = order.get(b.id) ?? (bIsFreshUpload ? -1 : 999);
             if (aRank !== bRank) return aRank - bRank;
-            return (b.publishedAt || '').localeCompare(a.publishedAt || '');
+            return comparePostsNewestFirst(a, b);
           })
         );
       } catch {
@@ -4163,6 +4195,17 @@ export default function App() {
 
     const authInitSafetyTimer = window.setTimeout(() => {
       if (cancelled || authDidEmit) return;
+      if (hasCachedSessionHint() && typeof auth.authStateReady === 'function') {
+        void auth
+          .authStateReady()
+          .catch(() => {})
+          .finally(() => {
+            if (cancelled || authDidEmit) return;
+            markAppBootedInSession();
+            setAuthInitialized(true);
+          });
+        return;
+      }
       markAppBootedInSession();
       setAuthInitialized(true);
     }, 6000);
@@ -4785,6 +4828,8 @@ export default function App() {
         fbUser.uid,
         (fsMessages: FirestoreDirectMessageRecord[]) => {
           if (!active || fsMessages.length === 0) return;
+          const realFsMessages = fsMessages.filter((m) => !isFakeOrSeededChatMessage(m));
+          if (realFsMessages.length === 0) return;
           void (async () => {
             const resolvedTexts = new Map<
               string,
@@ -4797,7 +4842,7 @@ export default function App() {
               }
             >();
             await Promise.all(
-              fsMessages.map(async (m) => {
+              realFsMessages.map(async (m) => {
                 const isEnc = Boolean(m.e2eeVersion && m.text.startsWith('vybe:e2ee:'));
                 if (!isEnc) return;
                 const isMe = m.senderUid === fbUser.uid;
@@ -4849,7 +4894,7 @@ export default function App() {
             );
 
             if (!active) return;
-            const normalized: IncomingSyncDirectMessage[] = fsMessages.map((m) => {
+            const normalized: IncomingSyncDirectMessage[] = realFsMessages.map((m) => {
               const decInfo = resolvedTexts.get(m.id);
               return {
                 id: m.id,
@@ -7575,7 +7620,9 @@ export default function App() {
       if (mapped.length > 0) {
         setPosts((prev) => {
           const existingIds = new Set(prev.map((p) => p.id));
-          const uniqueAdditions = mapped.filter((p) => !existingIds.has(p.id));
+          const uniqueAdditions = mapped
+            .filter((p) => !existingIds.has(p.id))
+            .sort(comparePostsNewestFirst);
           if (uniqueAdditions.length === 0) return prev;
           return [...prev, ...uniqueAdditions];
         });
@@ -9848,21 +9895,36 @@ export default function App() {
       return { ok: false, error: msg };
     }
 
-    if (!fbUser) {
+    let activeAuthUser: FirebaseUser | null = auth.currentUser || fbUser;
+    if (!activeAuthUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // ignore transient readiness failure
+      }
+      activeAuthUser = auth.currentUser || fbUser;
+    }
+
+    if (!activeAuthUser) {
       setAuthModalOpen(true);
       const msg = 'Please sign in to publish posts permanently to VYBE CONNECT.';
-      showToast(msg, '🔐');
+      showToast(msg, '🔐', 'warning');
       return { ok: false, error: msg };
     }
 
     let token: string;
     try {
-      token = await fbUser.getIdToken();
+      token = await activeAuthUser.getIdToken();
       if (!token) throw new Error('Missing auth token');
     } catch {
-      const msg = 'Session expired. Please sign in again before publishing.';
-      showToast(msg, '🔐');
-      return { ok: false, error: msg };
+      try {
+        token = await activeAuthUser.getIdToken(true);
+        if (!token) throw new Error('Missing refreshed auth token');
+      } catch {
+        const msg = 'Session expired. Please sign in again before publishing.';
+        showToast(msg, '🔐', 'warning');
+        return { ok: false, error: msg };
+      }
     }
 
     const postId = `v_${Date.now()}`;
@@ -10003,16 +10065,16 @@ export default function App() {
 
     const newPost: VybePost = {
       id: savedServerPost.id,
-      authorUid: fbUser.uid,
+      authorUid: activeAuthUser.uid,
       authorName: savedServerPost.authorName || user.name,
       handle: savedServerPost.authorHandle || user.handle,
       avatarInitials: getInitials(savedServerPost.authorName || user.name),
       authorAvatarUrl: savedServerPost.authorAvatarUrl || user.avatarUrl,
       verified: isOfficialVybeAccount({
-        uid: fbUser.uid,
+        uid: activeAuthUser.uid,
         handle: savedServerPost.authorHandle || user.handle,
-        email: fbUser.email,
-        emailVerified: fbUser.emailVerified,
+        email: activeAuthUser.email,
+        emailVerified: activeAuthUser.emailVerified,
       }),
       followed: false,
       isMine: true,
@@ -10060,10 +10122,10 @@ export default function App() {
     };
 
     // Mirror public posts only to Firestore (never leak private videos into public Firestore docs)
-    if (fbUser.emailVerified && !newPost.isPrivate) {
-      void publishVideoToFirestore(fbUser.uid, newPost).catch(() => {});
-    } else if (!fbUser.emailVerified && !newPost.isPrivate) {
-      showToast('Verify your email to back up posts to cloud across updates', '☁️');
+    if (activeAuthUser.emailVerified && !newPost.isPrivate) {
+      void publishVideoToFirestore(activeAuthUser.uid, newPost).catch(() => {});
+    } else if (!activeAuthUser.emailVerified && !newPost.isPrivate) {
+      showToast('Verify your email to back up posts to cloud across updates', '☁️', 'info');
     }
 
     setPosts((prev) => [newPost, ...prev.filter((p) => p.id !== newPost.id)]);
@@ -12444,7 +12506,15 @@ export default function App() {
               : 'opacity-0 -translate-y-3'
           }`}
         >
-          <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+          <div
+            className={`glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border max-w-[90vw] ${
+              toast.tone === 'error'
+                ? 'bg-rose-950/85 border-rose-400/45 text-rose-100'
+                : toast.tone === 'warning'
+                ? 'bg-amber-950/65 border-amber-400/35 text-amber-100'
+                : 'border-vybeCyan/35'
+            }`}
+          >
             <span aria-hidden="true" className="text-base shrink-0">
               {toast.icon}
             </span>
@@ -12537,7 +12607,15 @@ export default function App() {
             : 'opacity-0 -translate-y-3'
         }`}
       >
-        <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+        <div
+          className={`glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border max-w-[90vw] ${
+            toast.tone === 'error'
+              ? 'bg-rose-950/85 border-rose-400/45 text-rose-100'
+              : toast.tone === 'warning'
+              ? 'bg-amber-950/65 border-amber-400/35 text-amber-100'
+              : 'border-vybeCyan/35'
+          }`}
+        >
           <span aria-hidden="true" className="text-base shrink-0">
             {toast.icon}
           </span>
@@ -12958,10 +13036,14 @@ export default function App() {
                       feedScrollTopRef.current = 0;
                       setPosts((prev) => {
                         const existingIds = new Set(prev.map((p) => p.id));
-                        return [...incoming.filter((p) => !existingIds.has(p.id)), ...prev];
+                        const freshSorted = incoming
+                          .filter((p) => !existingIds.has(p.id))
+                          .sort(comparePostsNewestFirst);
+                        return [...freshSorted, ...prev];
                       });
-                      if (incoming[0]?.id) {
-                        setActivePostId(incoming[0].id);
+                      const newestIncoming = [...incoming].sort(comparePostsNewestFirst)[0];
+                      if (newestIncoming?.id) {
+                        setActivePostId(newestIncoming.id);
                       }
                     }
                     void handleRefreshFeed();
@@ -13526,6 +13608,34 @@ export default function App() {
               onSubscribe={(planId: SubscriptionPlanId, provider: 'paystack' | 'paypal') =>
                 void handleStartCheckout(planId, 'subscription', provider)
               }
+              onScheduleDowngrade={async (planId: SubscriptionPlanId) => {
+                const token = await getAuthToken();
+                if (!token) {
+                  return { ok: false, error: 'Please sign in again to schedule a plan change.' };
+                }
+                try {
+                  const res = await fetch('/api/premium/schedule-downgrade', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ planId }),
+                  });
+                  const data = (await res.json()) as {
+                    ok?: boolean;
+                    error?: string;
+                    subscription?: UserSubscriptionState;
+                  };
+                  if (data.subscription) setPremiumState(data.subscription);
+                  if (!res.ok || !data.ok) {
+                    return { ok: false, error: data.error || 'Could not schedule plan change.' };
+                  }
+                  return { ok: true };
+                } catch {
+                  return { ok: false, error: 'Network error while scheduling plan change.' };
+                }
+              }}
               onCancelSubscription={handleCancelPremium}
               onRestoreSubscription={handleRestorePremium}
               onUpdatePreferences={handleUpdatePremiumPreferences}
@@ -13759,7 +13869,7 @@ export default function App() {
             <AdminDashboardView
               isAdmin={isAdmin}
               uid={fbUser?.uid ?? null}
-              getAuthToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+              getAuthToken={getAuthToken}
               posts={posts}
               reports={reports}
               withdrawals={withdrawals}

@@ -1006,7 +1006,7 @@ export function CreatorInsightsView({
                 type="button"
                 onClick={() => void handleGenerateWeeklyGiftReport()}
                 disabled={generatingGiftReport}
-                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-surface border border-white/15 hover:border-vybeCyan/60 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-60"
+                className="min-h-[36px] px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-white/15 backdrop-blur-md hover:border-vybeCyan/50 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition disabled:opacity-60"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 text-vybeCyan ${

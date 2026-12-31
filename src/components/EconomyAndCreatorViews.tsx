@@ -86,6 +86,7 @@ import {
   WalletLedgerEntry,
   WalletState,
   WithdrawalRecord,
+  SubscriptionPlanId,
 } from '../types/vybe';
 import {
   CreatorEarningsWithdrawalPanel,
@@ -1058,7 +1059,7 @@ export function WalletAndGiftStoreView({
               </div>
 
               {customTopUpError && (
-                <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/35 text-[11px] text-red-200">
+                <div className="p-2.5 rounded-xl bg-rose-950/75 border border-rose-400/40 text-[11px] text-rose-100">
                   {customTopUpError}
                 </div>
               )}
@@ -2257,7 +2258,7 @@ export function WalletAndGiftStoreView({
                 ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-100'
                 : paymentStatusBanner.status === 'pending' || paymentStatusBanner.status === 'verifying'
                 ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
-                : 'bg-rose-500/10 border-rose-500/40 text-rose-100'
+                : 'bg-rose-950/75 border-rose-400/45 text-rose-100'
             }`}
           >
             <div className="flex items-start gap-3 min-w-0">
@@ -2307,7 +2308,7 @@ export function WalletAndGiftStoreView({
                     onClick={() => onRetryPaymentVerification(paymentStatusBanner.reference!)}
                     className="px-3 py-1.5 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3.5 h-3.5 text-obsidian" />
                     <span>Retry Verification</span>
                   </button>
                 )}
@@ -3867,7 +3868,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
 interface PremiumViewProps {
   currentTier: UserProfile['subscriptionTier'];
   onSubscribe: (
-    planId: 'vybe_plus_monthly' | 'vybe_plus_annual' | 'basic' | 'pro' | 'ultimate',
+    planId: SubscriptionPlanId | 'basic' | 'pro' | 'ultimate',
     provider: 'paystack' | 'paypal'
   ) => void;
 }

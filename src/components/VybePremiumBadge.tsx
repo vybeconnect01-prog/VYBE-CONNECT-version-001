@@ -1,22 +1,73 @@
 import React from 'react';
-import { Crown } from 'lucide-react';
+import { Crown, Diamond, Shield, Sparkles } from 'lucide-react';
+import type { MembershipTierId } from '../types/vybe';
 
 interface VybePremiumBadgeProps {
   active?: boolean;
   showBadge?: boolean;
+  tier?: MembershipTierId;
   size?: 'xs' | 'sm' | 'md';
   label?: string;
   className?: string;
 }
 
+const TIER_STYLES: Record<
+  Exclude<MembershipTierId, 'free'>,
+  {
+    label: string;
+    title: string;
+    wrapClass: string;
+    iconClass: string;
+    Icon: typeof Crown;
+  }
+> = {
+  plus: {
+    label: 'PLUS',
+    title: 'VYBE PLUS Member',
+    wrapClass:
+      'bg-[#06151C] text-vybeCyan border-vybeCyan/60 shadow-[0_0_12px_rgba(0,240,255,0.22)]',
+    iconClass: 'text-vybeCyan',
+    Icon: Sparkles,
+  },
+  vip: {
+    label: 'VIP',
+    title: 'VYBE VIP Member',
+    wrapClass:
+      'bg-[#170928] text-[#E9D5FF] border-purple-400/65 shadow-[0_0_12px_rgba(168,85,247,0.3)]',
+    iconClass: 'text-purple-300',
+    Icon: Crown,
+  },
+  elite: {
+    label: 'ELITE',
+    title: 'VYBE ELITE Member',
+    wrapClass:
+      'bg-gradient-to-r from-[#111216] via-[#22242C] to-[#111216] text-zinc-100 border-zinc-300/60 shadow-[0_0_12px_rgba(228,228,231,0.18)]',
+    iconClass: 'text-zinc-200',
+    Icon: Shield,
+  },
+  ultra: {
+    label: 'ULTRA',
+    title: 'VYBE PREMIUM ULTRA Member',
+    wrapClass:
+      'bg-gradient-to-r from-[#0A0803] via-[#1E1606] to-[#0A0803] text-[#F5D76E] border-[#D4AF37]/80 shadow-[0_0_14px_rgba(212,175,55,0.34)]',
+    iconClass: 'text-[#F5D76E]',
+    Icon: Diamond,
+  },
+};
+
 export function VybePremiumBadge({
   active = false,
   showBadge = true,
+  tier = 'vip',
   size = 'sm',
-  label = 'VYBE+',
+  label,
   className = '',
 }: VybePremiumBadgeProps) {
-  if (!active || showBadge === false) return null;
+  if (!active || showBadge === false || tier === 'free') return null;
+
+  const spec = TIER_STYLES[tier] || TIER_STYLES.vip;
+  const BadgeIcon = spec.Icon;
+  const displayLabel = label || spec.label;
 
   const sizing =
     size === 'xs'
@@ -30,12 +81,12 @@ export function VybePremiumBadge({
 
   return (
     <span
-      title="VYBE PREMIUM Member"
-      aria-label="VYBE PREMIUM Member"
-      className={`inline-flex items-center font-display font-extrabold tracking-wider uppercase bg-black text-white border border-[#A020F0]/70 shadow-[0_0_12px_rgba(160,32,240,0.28)] shrink-0 whitespace-nowrap select-none ${sizing} ${className}`}
+      title={spec.title}
+      aria-label={spec.title}
+      className={`inline-flex items-center font-display font-extrabold tracking-wider uppercase border shrink-0 whitespace-nowrap select-none ${spec.wrapClass} ${sizing} ${className}`}
     >
-      <Crown className={`${iconSizing} text-[#C084FC] shrink-0`} aria-hidden="true" />
-      <span>{label}</span>
+      <BadgeIcon className={`${iconSizing} ${spec.iconClass} shrink-0`} aria-hidden="true" />
+      <span>{displayLabel}</span>
     </span>
   );
 }

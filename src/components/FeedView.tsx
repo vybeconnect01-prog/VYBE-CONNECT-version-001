@@ -23,6 +23,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { AppRefreshPill, VYBE_STATUS_TONES } from './AppRefreshShell';
 import {
   recoverPostMediaUrl,
   requestPrivateMediaStreamUrl,
@@ -34,6 +35,10 @@ import {
   recordVideoBufferEvent,
 } from '../lib/perfMonitor';
 import { recordDiagnosticEvent } from '../lib/selfHealing';
+import {
+  comparePostsNewestFirst,
+  comparePostsTrendingTop,
+} from '../utils/postTimestamp';
 import {
   buildScopedMediaId,
   claimAudioFocus,
@@ -2170,11 +2175,14 @@ export function FeedView({
   const tapTimerRef = useRef<number | null>(null);
   const restoredScrollRef = useRef(false);
   const pullStartYRef = useRef<number | null>(null);
+  const pullStartXRef = useRef<number | null>(null);
   const pullActiveRef = useRef(false);
 
   const resolvedScope = normalizePlaybackScope(playbackScope || feedMode);
   const prevScopeRef = useRef<string>(resolvedScope);
 
+  const [trendingSort, setTrendingSort] = useState<'latest' | 'top'>('latest');
+  const prevTrendingSortRef = useRef<'latest' | 'top'>('latest');
   const [bursts, setBursts] = useState<Record<string, HeartBurst[]>>({});
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
@@ -2248,12 +2256,14 @@ export function FeedView({
       const el = containerRef.current;
       if (!el || el.scrollTop > 2) {
         pullStartYRef.current = null;
+        pullStartXRef.current = null;
         pullActiveRef.current = false;
         return;
       }
       const touch = e.touches[0];
       if (!touch) return;
       pullStartYRef.current = touch.clientY;
+      pullStartXRef.current = touch.clientX;
       pullActiveRef.current = false;
     },
     [feedMode, isRefreshing, onRefreshFeed]
@@ -2265,6 +2275,7 @@ export function FeedView({
       const el = containerRef.current;
       if (!el || el.scrollTop > 2) {
         pullStartYRef.current = null;
+        pullStartXRef.current = null;
         pullActiveRef.current = false;
         setPullDistance(0);
         return;
@@ -2272,6 +2283,15 @@ export function FeedView({
       const touch = e.touches[0];
       if (!touch) return;
       const dy = touch.clientY - pullStartYRef.current;
+      const dx =
+        pullStartXRef.current !== null ? touch.clientX - pullStartXRef.current : 0;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        if (pullActiveRef.current) {
+          pullActiveRef.current = false;
+          setPullDistance(0);
+        }
+        return;
+      }
       if (dy > 8) {
         pullActiveRef.current = true;
         const damped = Math.min(PULL_MAX_PX, Math.round(dy * 0.55));
@@ -2286,6 +2306,7 @@ export function FeedView({
   const handleFeedTouchEnd = useCallback(() => {
     const shouldRefresh = pullActiveRef.current && pullDistance >= PULL_TRIGGER_PX;
     pullStartYRef.current = null;
+    pullStartXRef.current = null;
     pullActiveRef.current = false;
     setPullDistance(0);
     if (shouldRefresh && !isRefreshing && onRefreshFeed) {
@@ -2355,37 +2376,25 @@ export function FeedView({
     });
 
     if (feedMode === 'following') {
-      return deduped.filter((p) => {
-        if (p.isMine) return false;
-        const cleanHandle = p.handle.trim().toLowerCase().replace(/^@+/, '');
-        return Boolean(p.followed || normalizedFollowedSet.has(cleanHandle));
-      });
+      return deduped
+        .filter((p) => {
+          if (p.isMine) return false;
+          const cleanHandle = p.handle.trim().toLowerCase().replace(/^@+/, '');
+          return Boolean(p.followed || normalizedFollowedSet.has(cleanHandle));
+        })
+        .sort(comparePostsNewestFirst);
     }
 
     if (feedMode === 'trending') {
+      if (trendingSort === 'latest') {
+        return [...deduped].sort(comparePostsNewestFirst);
+      }
       const now = Date.now();
-      const scoreTrending = (p: VybePost): number => {
-        const baseEngagement =
-          (p.views ?? 0) * 0.15 +
-          p.likes * 3 +
-          p.shares * 5 +
-          p.comments.length * 4 +
-          (p.reposts ?? 0) * 4 +
-          p.saves * 2;
-        let recencyMultiplier = 1;
-        if (p.publishedAt) {
-          const ageHours = Math.max(0, (now - new Date(p.publishedAt).getTime()) / 3_600_000);
-          if (Number.isFinite(ageHours)) {
-            recencyMultiplier = 1 + 0.5 / (1 + ageHours / 48);
-          }
-        }
-        return baseEngagement * recencyMultiplier;
-      };
-      return [...deduped].sort((a, b) => scoreTrending(b) - scoreTrending(a));
+      return [...deduped].sort((a, b) => comparePostsTrendingTop(a, b, now));
     }
 
     return deduped;
-  }, [posts, feedMode, normalizedFollowedSet]);
+  }, [posts, feedMode, trendingSort, normalizedFollowedSet]);
 
   const activeIndex = useMemo(() => {
     const idx = visiblePosts.findIndex((p) => p.id === activePostId);
@@ -2416,10 +2425,13 @@ export function FeedView({
   // Reset scroll cleanly ONLY when switching feed modes (outside retained Feed position) or when active post leaves view
   useEffect(() => {
     const modeChanged = prevFeedModeRef.current !== feedMode;
+    const trendingSortChanged =
+      feedMode === 'trending' && prevTrendingSortRef.current !== trendingSort;
     prevFeedModeRef.current = feedMode;
+    prevTrendingSortRef.current = trendingSort;
     if (feedMode === 'live' || visiblePosts.length === 0) return;
     const stillVisible = visiblePosts.some((p) => p.id === activePostId);
-    if ((modeChanged && feedMode !== 'foryou') || !stillVisible) {
+    if ((modeChanged && feedMode !== 'foryou') || trendingSortChanged || !stillVisible) {
       const firstId = visiblePosts[0].id;
       lastObservedPostIdRef.current = firstId;
       if (activePostId !== firstId) {
@@ -2427,7 +2439,7 @@ export function FeedView({
       }
       containerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
     }
-  }, [feedMode, visiblePosts, activePostId, onActivePostChange]);
+  }, [feedMode, trendingSort, visiblePosts, activePostId, onActivePostChange]);
 
   // Auto-load next For You recommendation page as viewer nears bottom
   useEffect(() => {
@@ -2806,44 +2818,60 @@ export function FeedView({
             );
           })}
         </div>
+
+        {/* Trending ranking mode toggle: Latest (newest-first default) | Top (engagement score) */}
+        {feedMode === 'trending' && (
+          <div className="flex justify-center pt-1 pb-0.5 pointer-events-auto">
+            <div
+              role="group"
+              aria-label="Trending sort order"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/55 border border-white/15 backdrop-blur-md shadow-[0_4px_14px_rgba(0,0,0,0.45)]"
+            >
+              <button
+                type="button"
+                aria-pressed={trendingSort === 'latest'}
+                onClick={() => setTrendingSort('latest')}
+                className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                  trendingSort === 'latest'
+                    ? 'bg-vybeCyan text-obsidian'
+                    : 'text-zinc-200 hover:text-white'
+                }`}
+              >
+                Latest
+              </button>
+              <button
+                type="button"
+                aria-pressed={trendingSort === 'top'}
+                onClick={() => setTrendingSort('top')}
+                className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                  trendingSort === 'top'
+                    ? 'bg-vybeCyan text-obsidian'
+                    : 'text-zinc-200 hover:text-white'
+                }`}
+              >
+                Top Engaged
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Full-Screen Stage Area */}
       <div className="relative w-full h-full overflow-hidden">
-        {feedMode !== 'live' && (pullDistance > 6 || isRefreshing) && (
-          <div
-            className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] left-1/2 -translate-x-1/2 z-30 pointer-events-none transition-transform duration-150"
-            style={{ transform: `translate(-50%, ${isRefreshing ? 4 : Math.min(28, pullDistance * 0.35)}px)` }}
-          >
-            <div
-              role="status"
-              aria-live="polite"
-              className="px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-white/15 backdrop-blur-md text-white text-[11px] font-bold shadow-[0_6px_20px_rgba(0,0,0,0.45)] inline-flex items-center gap-2"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 text-vybeCyan ${isRefreshing ? 'animate-spin' : ''}`}
-                style={
-                  !isRefreshing
-                    ? { transform: `rotate(${Math.min(180, pullDistance * 2.5)}deg)` }
-                    : undefined
-                }
-              />
-              <span>
-                {isRefreshing
-                  ? 'Refreshing feed...'
-                  : pullDistance >= PULL_TRIGGER_PX
-                  ? 'Release to refresh'
-                  : 'Pull to refresh'}
-              </span>
-            </div>
-          </div>
+        {feedMode !== 'live' && (
+          <AppRefreshPill
+            pullDistance={pullDistance}
+            isRefreshing={isRefreshing}
+            label="feed"
+            className="!top-[max(84px,calc(env(safe-area-inset-top)+78px))] !z-30"
+          />
         )}
 
         {feedMode !== 'live' && refreshError && (
           <div className="absolute top-[max(86px,calc(env(safe-area-inset-top)+80px))] inset-x-3 z-30 flex justify-center">
             <div
               role="alert"
-              className="max-w-sm w-full px-3.5 py-2.5 rounded-2xl bg-rose-950/92 border border-rose-500/40 backdrop-blur-md text-rose-100 text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)]"
+              className={`max-w-sm w-full px-3.5 py-2.5 rounded-2xl border backdrop-blur-md text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)] ${VYBE_STATUS_TONES.error}`}
             >
               <span className="leading-snug flex-1">{refreshError}</span>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -2951,7 +2979,7 @@ export function FeedView({
             onTouchMove={handleFeedTouchMove}
             onTouchEnd={handleFeedTouchEnd}
             onTouchCancel={handleFeedTouchEnd}
-            className="feed-snap-container no-scrollbar"
+            className="feed-snap-container no-scrollbar overflow-x-hidden overscroll-x-none touch-pan-y"
           >
             {visiblePosts.length === 0 ? (
               feedLoadState === 'loading' || isRefreshing ? (

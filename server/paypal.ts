@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { COIN_PACKAGES, roundCurrency2, usdToVc } from '../src/data/giftCatalogue';
+import { buildGlobalMembershipPlans } from '../src/data/premiumConfig';
+import type { SubscriptionPlanId } from '../src/types/vybe';
 import { getSafeAppOrigin, isPaystackAnyKeyValue } from './paystack';
 import {
   appendWebhookLog,
@@ -27,22 +29,12 @@ export const PAYPAL_CURRENCY = 'USD' as const;
 export function getPayPalSubscriptionCatalog() {
   const cfg = getPremiumPlanConfig();
   const kesPerUsd = Math.max(1, getEconomyConfig().kesPerUsd || 130);
-  const monthlyKes = cfg.monthlyPriceKes;
-  const annualKes = cfg.annualPriceKes;
-  return [
-    {
-      id: 'vybe_plus_monthly' as const,
-      name: 'VYBE PREMIUM Monthly',
-      priceKes: monthlyKes,
-      priceUsd: Math.max(0.5, Math.round((monthlyKes / kesPerUsd) * 100) / 100),
-    },
-    {
-      id: 'vybe_plus_annual' as const,
-      name: 'VYBE PREMIUM Annual',
-      priceKes: annualKes,
-      priceUsd: Math.max(0.5, Math.round((annualKes / kesPerUsd) * 100) / 100),
-    },
-  ];
+  return buildGlobalMembershipPlans(cfg, kesPerUsd).map((plan) => ({
+    id: plan.id as SubscriptionPlanId,
+    name: plan.name,
+    priceKes: plan.priceKes,
+    priceUsd: plan.priceUsd,
+  }));
 }
 
 export type PayPalMode = 'sandbox' | 'live' | 'unconfigured';

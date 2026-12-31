@@ -946,7 +946,7 @@ export async function uploadMediaWithFallback(params: {
   uid: string | null;
   fileName?: string;
   authToken?: string | null;
-  getAuthToken?: () => Promise<string | null>;
+  getAuthToken?: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   preferServerUpload?: boolean;
   requirePersistent?: boolean;
   throwOnServerError?: boolean;
@@ -1066,8 +1066,11 @@ export async function uploadMediaWithFallback(params: {
     EXT_FALLBACK_MIMES[getFileExtension(workingName)] ||
     (isVideo ? 'video/mp4' : isImage ? 'image/jpeg' : isAudio ? 'audio/mpeg' : 'application/octet-stream');
 
-  const resolvedToken =
+  let resolvedToken =
     authToken || (getAuthToken ? await getAuthToken().catch(() => null) : null);
+  if (!resolvedToken && uid && getAuthToken) {
+    resolvedToken = await getAuthToken({ forceRefresh: true }).catch(() => null);
+  }
 
   // 1) Primary enterprise durable storage: Firebase Storage Resumable Upload for public cloud media
   const useCloudPrimary =
@@ -1209,7 +1212,7 @@ export async function uploadMediaWithFallback(params: {
         `Cloud upload failed and this video exceeds the ${serverLimitMb} MB server fallback limit. Check your connection and retry direct upload (supports up to 500 MB).`
       );
     }
-    const serverResult = await uploadToServerMediaEndpoint({
+    let serverResult = await uploadToServerMediaEndpoint({
       file: workingFile,
       fileName: workingName,
       token: resolvedToken,
@@ -1221,6 +1224,25 @@ export async function uploadMediaWithFallback(params: {
       onProgress,
       onStage,
     });
+
+    if (!serverResult.ok && serverResult.status === 401 && getAuthToken) {
+      const refreshedToken = await getAuthToken({ forceRefresh: true }).catch(() => null);
+      if (refreshedToken && refreshedToken !== resolvedToken) {
+        resolvedToken = refreshedToken;
+        serverResult = await uploadToServerMediaEndpoint({
+          file: workingFile,
+          fileName: workingName,
+          token: refreshedToken,
+          visibility,
+          threadId,
+          recipientHandle,
+          e2eeEncrypted,
+          isVideo,
+          onProgress,
+          onStage,
+        });
+      }
+    }
 
     if (serverResult.ok && serverResult.url && serverResult.storageBacked) {
       let verifiedPlayableUrl = serverResult.verifiedPlaybackUrl || serverResult.url;
@@ -1293,7 +1315,11 @@ export async function uploadMediaWithFallback(params: {
     }
   } else if (requirePersistent || visibility === 'private') {
     onStage?.('error');
-    throw new Error('Please sign in so your media can be uploaded to persistent storage.');
+    throw new Error(
+      uid
+        ? 'Your session token could not be refreshed right now. Please check your connection and retry upload.'
+        : 'Please sign in so your media can be uploaded to persistent storage.'
+    );
   }
 
   if (requirePersistent) {

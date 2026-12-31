@@ -182,7 +182,10 @@ export function useLiveWebRTC(params: {
   const hostPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const viewerPeerRef = useRef<RTCPeerConnection | null>(null);
   const hostPeerIdRef = useRef<string | null>(null);
-  const iceConfigRef = useRef<RTCConfiguration>({ iceServers: DEFAULT_STUN_SERVERS });
+  const iceConfigRef = useRef<RTCConfiguration>({
+    iceServers: DEFAULT_STUN_SERVERS,
+    iceCandidatePoolSize: 10,
+  });
 
   const closeAllPeers = useCallback(() => {
     for (const pc of hostPeersRef.current.values()) {
@@ -201,7 +204,10 @@ export function useLiveWebRTC(params: {
     let active = true;
     void fetchRtcIceConfiguration(getAuthToken).then((cfg) => {
       if (!active) return;
-      iceConfigRef.current = { iceServers: cfg.iceServers };
+      iceConfigRef.current = {
+        iceServers: cfg.iceServers,
+        iceCandidatePoolSize: 10,
+      };
     });
     return () => {
       active = false;
@@ -1114,7 +1120,7 @@ export function usePeerCallWebRTC(params: UsePeerCallWebRTCParams) {
 
       const pc = new RTCPeerConnection({
         iceServers: iceCfg.iceServers,
-        iceCandidatePoolSize: 4,
+        iceCandidatePoolSize: 10,
       });
       pcRef.current = pc;
 

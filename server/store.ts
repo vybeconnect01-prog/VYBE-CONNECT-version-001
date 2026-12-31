@@ -22,7 +22,13 @@ import {
   roundVc,
   vcToUsd,
 } from '../src/data/giftCatalogue';
-import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/premiumConfig';
+import {
+  DEFAULT_PREMIUM_PLAN_CONFIG,
+  TIER_ORDER_MAP,
+  getBillingCycleFromPlanId,
+  getTierDefinition,
+  resolveMembershipTierFromPlanId,
+} from '../src/data/premiumConfig';
 import {
   STORAGE_TARGET_FUTURE_PB,
   STORAGE_TARGET_INITIAL_TB,
@@ -46,6 +52,15 @@ import {
   isLikelyFirebaseUid,
   normalizeHandleValue,
 } from '../src/utils/conversation';
+import {
+  KNOWN_SEEDED_DUMMY_UIDS,
+  KNOWN_SEEDED_HANDLES,
+  KNOWN_SEEDED_THREAD_IDS,
+  isFakeOrSeededChatMessage,
+  isKnownSeededHandle,
+  isKnownSeededUid,
+  isPlaceholderTestEmail,
+} from '../src/utils/chatIntegrity';
 import {
   AdminAuditLogRecord,
   AdminFinancialRangePreset,
@@ -1798,49 +1813,77 @@ export function ensureOfficialVybeAccountSeeded(): void {
   });
 }
 
-const KNOWN_SEEDED_DUMMY_UIDS = [
-  'creator-zuri',
-  'creator-nbo',
-  'creator-tobi',
-  'creator-mila',
-  'creator-amina',
-  'creator-kofi',
-  'creator_zuri',
-  'creator_mila',
-  'creator_zuri_decks',
-  'creator_dj_kairo',
-  'creator_amina_ke',
-  'creator_tobiwaves',
-  'creator_milasolaire',
-  'creator_tasha_v',
-  'creator_dev_sam',
-  'creator_nia_glow',
-  'creator_kofi_builds',
-  'guest-preview',
-];
-
-const KNOWN_SEEDED_HANDLES = [
-  '@zuri_decks',
-  '@dj_kairo_nbo',
-  '@tobiwaves',
-  '@milasolaire',
-  '@amina_ke',
-  '@tasha_v',
-  '@dev_sam',
-  '@nia_glow',
-  '@kofi_builds',
-];
-
-const KNOWN_SEEDED_THREAD_IDS = [
-  'dm-zuri',
-  'dm-kairo',
-  'dm-tobi',
-  'dm-mila',
-  'grp-builders',
-];
-
 const KNOWN_SEEDED_POST_IDS = ['v1', 'v2', 'v3', 'v4'];
 const KNOWN_SEEDED_SHOP_IDS = ['shop_lut_pack', 'shop_ringlight_kit'];
+
+function getProtectedSeededOverrideSets(): {
+  protectedUids: Set<string>;
+  protectedHandles: Set<string>;
+} {
+  const db = getSqlDb();
+  const uidPlaceholders = KNOWN_SEEDED_DUMMY_UIDS.map(() => '?').join(',');
+  const handlePlaceholders = KNOWN_SEEDED_HANDLES.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT u.uid, u.handle, u.email,
+              COALESCE(w.purchased_coins, 0) AS purchased_coins,
+              COALESCE(w.total_earnings_kes, 0) AS total_earnings_kes
+       FROM user_accounts u
+       LEFT JOIN wallets w ON w.uid = u.uid
+       WHERE u.uid = ?
+          OR u.uid IN (${uidPlaceholders})
+          OR lower(u.handle) IN (${handlePlaceholders})`
+    )
+    .all(OFFICIAL_VYBE_UID, ...KNOWN_SEEDED_DUMMY_UIDS, ...KNOWN_SEEDED_HANDLES) as SqlRow[];
+
+  const protectedUids = new Set<string>([OFFICIAL_VYBE_UID]);
+  const protectedHandles = new Set<string>([OFFICIAL_VYBE_HANDLE.toLowerCase()]);
+  for (const row of rows) {
+    const uid = asStr(row.uid);
+    const email = asStr(row.email).trim().toLowerCase();
+    const hasRealEmail = Boolean(email && !isPlaceholderTestEmail(email));
+    const hasValue = asNum(row.purchased_coins) > 0 || asNum(row.total_earnings_kes) > 0;
+    if (uid === OFFICIAL_VYBE_UID || hasRealEmail || hasValue) {
+      if (uid) protectedUids.add(uid);
+      const h = asStr(row.handle).trim().toLowerCase();
+      if (h) protectedHandles.add(h);
+    }
+  }
+  return { protectedUids, protectedHandles };
+}
+
+function isUnprotectedSeededAccount(
+  uid: string,
+  handle: string,
+  protectedSets?: { protectedUids: Set<string>; protectedHandles: Set<string> }
+): boolean {
+  const cleanUid = String(uid || '').trim();
+  const normHandle = normalizeHandleValue(handle);
+  if (isUidOfficialVybeAccount(cleanUid)) return false;
+  const sets = protectedSets ?? getProtectedSeededOverrideSets();
+  if (cleanUid && sets.protectedUids.has(cleanUid)) return false;
+  if (normHandle && sets.protectedHandles.has(normHandle)) return false;
+  return isKnownSeededUid(cleanUid) || isKnownSeededHandle(normHandle);
+}
+
+function isUnprotectedSeededDirectMessage(
+  msg: ServerDirectMessageRecord,
+  protectedSets: { protectedUids: Set<string>; protectedHandles: Set<string> }
+): boolean {
+  if (!isFakeOrSeededChatMessage(msg)) return false;
+  // Preserve message if both sender and recipient are explicitly protected genuine accounts
+  const senderProtected =
+    Boolean(msg.senderUid && protectedSets.protectedUids.has(msg.senderUid)) ||
+    Boolean(msg.senderHandle && protectedSets.protectedHandles.has(normalizeHandleValue(msg.senderHandle)));
+  const recipientProtected =
+    Boolean(msg.recipientUid && protectedSets.protectedUids.has(msg.recipientUid)) ||
+    Boolean(
+      msg.recipientHandle &&
+        protectedSets.protectedHandles.has(normalizeHandleValue(msg.recipientHandle))
+    );
+  if (senderProtected && recipientProtected) return false;
+  return true;
+}
 
 /**
  * Idempotent, non-destructive purge of legacy seeded/dummy records.
@@ -10187,6 +10230,9 @@ export function resolvePublicVybeUser(input: {
   if (!row) return null;
   const resolvedUid = asStr(row.uid);
   const resolvedHandle = asStr(row.handle);
+  if (isUnprotectedSeededAccount(resolvedUid, resolvedHandle)) {
+    return null;
+  }
   const isOfficial = isUidOfficialVybeAccount(resolvedUid);
   return {
     uid: resolvedUid,
@@ -10380,7 +10426,10 @@ export function listServerDirectMessages(threadId: string): ServerDirectMessageR
       'SELECT * FROM direct_messages WHERE thread_id = ? OR conversation_id = ? ORDER BY created_at DESC LIMIT 2000'
     )
     .all(threadId, threadId) as SqlRow[];
-  return rows.map(rowToDirectMessage);
+  const protectedSets = getProtectedSeededOverrideSets();
+  return rows
+    .map(rowToDirectMessage)
+    .filter((m) => !isUnprotectedSeededDirectMessage(m, protectedSets));
 }
 
 export function listAllServerDirectMessagesForUser(
@@ -10413,7 +10462,10 @@ export function listAllServerDirectMessagesForUser(
            ORDER BY created_at DESC LIMIT 2000`
         )
         .all(uid, uid, uid) as SqlRow[]);
-  return rows.map(rowToDirectMessage);
+  const protectedSets = getProtectedSeededOverrideSets();
+  return rows
+    .map(rowToDirectMessage)
+    .filter((m) => !isUnprotectedSeededDirectMessage(m, protectedSets));
 }
 
 export function isUserParticipantInThread(
@@ -12957,10 +13009,12 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
     )
     .all() as SqlRow[];
 
+  const protectedSets = getProtectedSeededOverrideSets();
   for (const row of accountRows) {
     const rUid = asStr(row.uid);
     const rHandle = normalizeHandle(asStr(row.handle));
     if (!rUid || rUid === excludeUid || rHandle === excludeNormHandle) continue;
+    if (isUnprotectedSeededAccount(rUid, rHandle, protectedSets)) continue;
     const rIsOfficial = isUidOfficialVybeAccount(rUid);
     const existing = byHandle.get(rHandle);
     const matchesExistingUid = Boolean(existing && (existing.uid === rUid || (existing.isOfficialAccount && rIsOfficial)));
@@ -13184,10 +13238,12 @@ export function searchPublicVybeUsers(params: {
       )
       .all(likePattern, likePattern) as SqlRow[];
 
+    const protectedSets = getProtectedSeededOverrideSets();
     for (const row of matchedRows) {
       const rUid = asStr(row.uid);
       const rHandle = normalizeHandle(asStr(row.handle));
       if (!rUid || (viewerUid && rUid === viewerUid)) continue;
+      if (isUnprotectedSeededAccount(rUid, rHandle, protectedSets)) continue;
       if (!byHandle.has(rHandle)) {
         const displayName = asStr(row.display_name) || rHandle.replace(/^@/, '');
         const followersCount = asNum(row.followers_count, 0);
@@ -13708,10 +13764,13 @@ export function clearHashedContactRegistration(uid: string): void {
 
 const ALLOWED_PROFILE_THEMES = new Set<PremiumProfileThemeId>([
   'default',
+  'cyan_pulse',
   'obsidian_noir',
   'royal_amethyst',
   'platinum_monolith',
   'velvet_eclipse',
+  'obsidian_platinum',
+  'sovereign_gold',
 ]);
 
 const ALLOWED_PROFILE_EFFECTS = new Set<PremiumProfileEffectId>([
@@ -13719,10 +13778,18 @@ const ALLOWED_PROFILE_EFFECTS = new Set<PremiumProfileEffectId>([
   'pulse_ring',
   'amethyst_shimmer',
   'obsidian_aura',
+  'platinum_edge',
+  'gold_shimmer',
 ]);
 
 export function normalizeSubscriptionPlanId(raw?: string | null): SubscriptionPlanId {
   const s = String(raw || '').toLowerCase().trim();
+  if (s === 'vybe_ultra_annual') return 'vybe_ultra_annual';
+  if (s === 'vybe_ultra_monthly' || s === 'ultra') return 'vybe_ultra_monthly';
+  if (s === 'vybe_elite_annual') return 'vybe_elite_annual';
+  if (s === 'vybe_elite_monthly' || s === 'elite') return 'vybe_elite_monthly';
+  if (s === 'vybe_vip_annual') return 'vybe_vip_annual';
+  if (s === 'vybe_vip_monthly' || s === 'vip') return 'vybe_vip_monthly';
   if (s === 'vybe_plus_annual' || s === 'annual' || s === 'yearly' || s === 'ultimate') {
     return 'vybe_plus_annual';
   }
@@ -14063,16 +14130,29 @@ function computeEntitlementsFromRow(row: SqlRow, planConfig: PremiumPlanConfig):
   const expMs = expStr ? Date.parse(expStr) : 0;
   const withinPeriod = Boolean(expStr && Number.isFinite(expMs) && expMs > Date.now());
   const isActive = status === 'active' || (status === 'canceled' && withinPeriod);
+  const rawPlanId = row.plan_id ? asStr(row.plan_id) : '';
+  const tier = isActive ? resolveMembershipTierFromPlanId(rawPlanId) : 'free';
+  const def = getTierDefinition(tier);
 
   return {
+    tier,
     isActive,
-    adFree: isActive && planConfig.benefits.adFree,
+    adFree: isActive && planConfig.benefits.adFree && def.adExperience !== 'standard',
+    adExperience: isActive ? def.adExperience : 'standard',
     discoverPremium: isActive && planConfig.benefits.discoverBoosts,
+    dailyBoostLimit: isActive ? def.dailyBoosts : Math.max(1, planConfig.freeDailyBoosts ?? 1),
     profilePremium: isActive && planConfig.benefits.profileCustomization,
     creatorAnalytics: isActive && planConfig.benefits.creatorAnalytics,
+    analyticsLevel: isActive ? def.analyticsLevel : 'basic',
     connectionPremium: isActive && planConfig.benefits.connectionPreferences,
     communityPremium: isActive && planConfig.benefits.communityFeatures,
     createPremiumTools: isActive && planConfig.benefits.createStudioTools,
+    prioritySupport: isActive && def.prioritySupport,
+    dedicatedSupport: isActive && def.dedicatedSupport,
+    ultraCommunityAccess: isActive && def.ultraCommunityAccess,
+    earlyAccess: isActive && def.earlyAccess,
+    animatedProfileEffects: isActive && def.animatedProfileEffects,
+    promotionalToolsLimit: isActive ? def.promotionalToolsLimit : 0,
   };
 }
 
@@ -14100,10 +14180,11 @@ export function getDiscoverBoostQuotaForUid(
     )
     .all(uid) as SqlRow[];
 
-  const freeDailyLimit = Math.max(0, planConfig.freeDailyBoosts ?? 1);
-  const premiumAdditionalDaily =
-    entitlements.discoverPremium ? Math.max(0, planConfig.additionalDailyBoosts ?? 5) : 0;
-  const totalDailyLimit = freeDailyLimit + premiumAdditionalDaily;
+  const freeDailyLimit = Math.max(1, planConfig.freeDailyBoosts ?? 1);
+  const totalDailyLimit = entitlements.discoverPremium
+    ? Math.max(freeDailyLimit, entitlements.dailyBoostLimit ?? freeDailyLimit + (planConfig.additionalDailyBoosts ?? 4))
+    : freeDailyLimit;
+  const premiumAdditionalDaily = Math.max(0, totalDailyLimit - freeDailyLimit);
   const usedToday = rows.length;
   const remainingToday = Math.max(0, totalDailyLimit - usedToday);
 
@@ -14178,14 +14259,27 @@ export function getUserPremiumState(uid: string): UserSubscriptionState {
   }));
 
   const status = asStr(row.status, 'free') as SubscriptionStatus;
+  const resolvedPlanId = row.plan_id ? normalizeSubscriptionPlanId(asStr(row.plan_id)) : null;
+  const resolvedTier = entitlements.tier ?? (resolvedPlanId && entitlements.isActive ? resolveMembershipTierFromPlanId(resolvedPlanId) : 'free');
+  const resolvedTierDef = getTierDefinition(resolvedTier);
+  const scheduledPlanRaw = getPlatformSetting<string | null>(`sub_scheduled_plan_${uid}`, null);
+  const scheduledPlanId = scheduledPlanRaw ? normalizeSubscriptionPlanId(scheduledPlanRaw) : null;
 
   return {
     uid,
     subscriptionId: asStr(row.subscription_id),
-    planId: row.plan_id ? normalizeSubscriptionPlanId(asStr(row.plan_id)) : null,
+    tier: resolvedTier,
+    planId: resolvedPlanId,
+    scheduledPlanId,
     billingCycle:
       row.billing_cycle === 'annual' ? 'annual' : row.billing_cycle === 'monthly' ? 'monthly' : null,
     priceKes: asNum(row.price_kes, 0),
+    priceUsd:
+      resolvedTier !== 'free'
+        ? row.billing_cycle === 'annual'
+          ? resolvedTierDef.annualPriceUsd
+          : resolvedTierDef.monthlyPriceUsd
+        : 0,
     currency: asStr(row.currency, 'KES'),
     provider: row.provider ? (asStr(row.provider) as UserSubscriptionState['provider']) : null,
     providerReference: row.provider_reference ? asStr(row.provider_reference) : undefined,
@@ -14231,7 +14325,7 @@ export function recordPendingSubscriptionAttempt(params: {
       (currentStatus === 'active' || currentStatus === 'canceled') &&
       Boolean(expStr && Date.parse(expStr) > Date.now());
     const nowIso = new Date().toISOString();
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
     const subId = asStr(row.subscription_id);
 
     if (!hasActiveUnexpired) {
@@ -14295,7 +14389,7 @@ export function recordSubscriptionPaymentFailure(params: {
       (currentStatus === 'active' || currentStatus === 'canceled') &&
       Boolean(expStr && Date.parse(expStr) > Date.now());
     const nowIso = new Date().toISOString();
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
     const subId = asStr(row.subscription_id);
 
     if (!hasActiveUnexpired) {
@@ -14386,7 +14480,9 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
       return true;
     }
 
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
+    const nextTier = resolveMembershipTierFromPlanId(params.planId);
+    const nextTierDef = getTierDefinition(nextTier);
     const durationDays = billingCycle === 'annual' ? 365 : 30;
     const prevExpStr = row.expiration_date ? asStr(row.expiration_date) : '';
     const prevExpMs = prevExpStr ? Date.parse(prevExpStr) : 0;
@@ -14486,10 +14582,14 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
       );
     }
 
+    setPlatformSetting(`sub_scheduled_plan_${params.uid}`, null);
+
     appendSubscriptionNotification({
       uid: params.uid,
       kind: isRenewal ? 'renewal' : 'activation',
-      title: isRenewal ? 'VYBE+ Membership Renewed' : 'Welcome to VYBE PREMIUM (VYBE+)',
+      title: isRenewal
+        ? `${nextTierDef.name} Membership Renewed`
+        : `Welcome to ${nextTierDef.name}`,
       message: `${
         billingCycle === 'annual' ? 'Annual Plan' : 'Monthly Plan'
       } verified via ${params.provider.toUpperCase()}. Next renewal date: ${new Date(
@@ -14515,6 +14615,46 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
   });
 
   return { duplicate, state: getUserPremiumState(params.uid) };
+}
+
+export function scheduleMembershipDowngrade(params: {
+  uid: string;
+  targetPlanId: SubscriptionPlanId;
+}): { ok: boolean; error?: string; state: UserSubscriptionState } {
+  const row = validateAndNormalizeSubscriptionExpiration(params.uid);
+  const status = asStr(row.status, 'free') as SubscriptionStatus;
+  if (status !== 'active' && status !== 'canceled') {
+    return {
+      ok: false,
+      error: 'No active paid membership to schedule a plan change for.',
+      state: getUserPremiumState(params.uid),
+    };
+  }
+  const currentPlanId = normalizeSubscriptionPlanId(asStr(row.plan_id));
+  const currentTier = resolveMembershipTierFromPlanId(currentPlanId);
+  const targetTier = resolveMembershipTierFromPlanId(params.targetPlanId);
+  if (TIER_ORDER_MAP[targetTier] >= TIER_ORDER_MAP[currentTier] && params.targetPlanId !== currentPlanId) {
+    return {
+      ok: false,
+      error: 'Use verified checkout to upgrade to a higher tier immediately.',
+      state: getUserPremiumState(params.uid),
+    };
+  }
+  setPlatformSetting(`sub_scheduled_plan_${params.uid}`, params.targetPlanId);
+  appendSubscriptionNotification({
+    uid: params.uid,
+    kind: 'renewal',
+    title: 'Plan Change Scheduled',
+    message: `Your membership will move to ${getTierDefinition(targetTier).name} (${getBillingCycleFromPlanId(params.targetPlanId)}) at the end of your current paid period.`,
+  });
+  appendSubscriptionAuditLog({
+    actorUid: params.uid,
+    actorRole: 'user',
+    targetUid: params.uid,
+    action: 'subscription_downgrade_scheduled',
+    details: { fromPlanId: currentPlanId, targetPlanId: params.targetPlanId },
+  });
+  return { ok: true, state: getUserPremiumState(params.uid) };
 }
 
 export function cancelUserSubscription(params: {

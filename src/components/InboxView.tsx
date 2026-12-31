@@ -55,6 +55,11 @@ import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
+import {
+  isFakeOrSeededChatThread,
+  isKnownSeededHandle,
+  isKnownSeededUid,
+} from '../utils/chatIntegrity';
 import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
   AppSection,
@@ -1523,6 +1528,9 @@ export function InboxView({
       const mine: StatusSlide[] = [];
       const byAuthor = new Map<string, StatusCreator>();
       for (const rec of records) {
+        if (isKnownSeededUid(rec.authorUid) || isKnownSeededHandle(rec.authorHandle)) {
+          continue;
+        }
         const slide: StatusSlide = {
           id: rec.id,
           url: rec.mediaUrl || '',
@@ -1567,6 +1575,7 @@ export function InboxView({
 
   const q = searchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
+    if (isFakeOrSeededChatThread(t)) return false;
     const matchesTab =
       threadFilter === 'groups'
         ? Boolean(t.isGroup)

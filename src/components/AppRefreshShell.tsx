@@ -11,6 +11,13 @@ import { RefreshCw } from 'lucide-react';
 export const APP_REFRESH_PULL_TRIGGER_PX = 68;
 export const APP_REFRESH_PULL_MAX_PX = 96;
 
+export const VYBE_STATUS_TONES = {
+  info: 'bg-obsidian/90 border-vybeCyan/40 text-white',
+  progress: 'bg-gradient-to-r from-[#0E1A2B]/95 to-[#1D0B33]/95 border-vybeCyan/35 text-white',
+  warning: 'bg-amber-950/60 border-amber-400/35 text-amber-100',
+  error: 'bg-rose-950/80 border-rose-400/45 text-rose-100',
+} as const;
+
 interface AppRefreshContextValue {
   isRefreshing: boolean;
   refreshError: string | null;
@@ -119,7 +126,7 @@ export function AppRefreshErrorBanner({
     <div className="absolute top-[max(16px,calc(env(safe-area-inset-top)+12px))] inset-x-3 z-40 flex justify-center">
       <div
         role="alert"
-        className="max-w-sm w-full px-3.5 py-2.5 rounded-2xl bg-rose-950/92 border border-rose-500/40 backdrop-blur-md text-rose-100 text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)]"
+        className={`max-w-sm w-full px-3.5 py-2.5 rounded-2xl border backdrop-blur-md text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)] ${VYBE_STATUS_TONES.error}`}
       >
         <span className="leading-snug flex-1">{error}</span>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -128,7 +135,7 @@ export function AppRefreshErrorBanner({
               type="button"
               disabled={isRefreshing}
               onClick={onRetry}
-              className="px-2.5 py-1 rounded-full bg-rose-500/30 hover:bg-rose-500/45 text-white font-bold text-[11px] cursor-pointer transition disabled:opacity-50"
+              className="px-2.5 py-1 rounded-full bg-rose-400/20 hover:bg-rose-400/35 border border-rose-300/30 text-white font-bold text-[11px] cursor-pointer transition disabled:opacity-50"
             >
               Retry
             </button>

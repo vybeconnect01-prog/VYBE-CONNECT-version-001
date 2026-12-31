@@ -4,8 +4,8 @@
  * Database: ai-studio-vybeconnect-0f1ebdcb-9084-441c-b173-e24a4d541e79
  *
  * Targets ONLY:
- *   - Legacy seeded bot handles: @zuri_decks, @dj_kairo_nbo, @tobiwaves, @milasolaire
- *   - Legacy seeded bot IDs: creator-zuri, creator-nbo, creator-tobi, creator-mila, etc.
+ *   - Legacy seeded bot handles (all 9 in src/utils/chatIntegrity.ts)
+ *   - Legacy seeded bot IDs (all 18 in src/utils/chatIntegrity.ts)
  *   - Documents explicitly flagged with is_bot === true or isBot === true
  *   - Messages explicitly flagged with sender_type === 'bot' or tied to bot UIDs/handles
  *
@@ -28,31 +28,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { initializeApp, applicationDefault, getApps } from 'firebase-admin/app';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import {
+  KNOWN_SEEDED_DUMMY_UIDS,
+  KNOWN_SEEDED_HANDLES,
+  KNOWN_SEEDED_THREAD_IDS,
+  isPlaceholderTestEmail,
+} from '../src/utils/chatIntegrity';
 
 const DEFAULT_PROJECT_ID = 'gen-lang-client-0003053036';
 const DEFAULT_DATABASE_ID = 'ai-studio-vybeconnect-0f1ebdcb-9084-441c-b173-e24a4d541e79';
 
-const BOT_HANDLES = new Set([
-  '@zuri_decks',
-  '@dj_kairo_nbo',
-  '@tobiwaves',
-  '@milasolaire',
-]);
+const BOT_HANDLES = new Set<string>(KNOWN_SEEDED_HANDLES);
 
-const BOT_UIDS = new Set([
-  'creator-zuri',
-  'creator-nbo',
-  'creator-tobi',
-  'creator-mila',
-  'creator_zuri',
-  'creator_mila',
-  'creator_zuri_decks',
-  'creator_dj_kairo',
-  'creator_tobiwaves',
-  'creator_milasolaire',
-]);
+const BOT_UIDS = new Set<string>(KNOWN_SEEDED_DUMMY_UIDS);
 
-const BOT_THREAD_IDS = new Set(['dm-zuri', 'dm-kairo', 'dm-tobi', 'dm-mila']);
+const BOT_THREAD_IDS = new Set<string>(KNOWN_SEEDED_THREAD_IDS);
 
 function getArgValue(prefix: string): string | null {
   const match = process.argv.find((arg) => arg.startsWith(prefix));
@@ -136,12 +126,7 @@ async function main() {
     const email = String(data.email || '').trim().toLowerCase();
     const isFlaggedBot = data.is_bot === true || data.isBot === true;
     const isLegacyPersona = BOT_UIDS.has(uid) || BOT_HANDLES.has(handle);
-    const hasRealEmail = Boolean(
-      email &&
-        !email.endsWith('@example.com') &&
-        !email.endsWith('@test.local') &&
-        !email.endsWith('@vybe.test')
-    );
+    const hasRealEmail = Boolean(email && !isPlaceholderTestEmail(email));
 
     if (uid === 'official-vybeconnect01') {
       protectedUids.add(uid);
@@ -247,6 +232,22 @@ async function main() {
     }
   }
 
+  const statusesSnap = await db.collection('statuses').get();
+  const matchedStatuses: Array<{ path: string; data: Record<string, unknown> }> = [];
+  for (const doc of statusesSnap.docs) {
+    const data = doc.data();
+    const authorUid = String(data.authorUid || data.author_uid || '');
+    if (protectedUids.has(authorUid)) continue;
+    if (
+      data.is_bot === true ||
+      data.isBot === true ||
+      matchedBotUids.has(authorUid) ||
+      safeBotHandles.has(normHandle(data.authorHandle || data.author_handle))
+    ) {
+      matchedStatuses.push({ path: doc.ref.path, data });
+    }
+  }
+
   const backup = {
     exportedAt: new Date().toISOString(),
     projectId,
@@ -258,6 +259,7 @@ async function main() {
       matches: matchedMatches,
       presence: matchedPresence,
       videos: matchedVideos,
+      statuses: matchedStatuses,
     },
   };
 
@@ -279,6 +281,7 @@ async function main() {
           matches: matchedMatches.length,
           presence: matchedPresence.length,
           videos: matchedVideos.length,
+          statuses: matchedStatuses.length,
         },
         sampleUsers: matchedUsers.slice(0, 10).map((u) => ({
           uid: u.id,
@@ -301,6 +304,7 @@ async function main() {
     ...matchedMatches.map((d) => d.path),
     ...matchedPresence.map((d) => d.path),
     ...matchedVideos.map((d) => d.path),
+    ...matchedStatuses.map((d) => d.path),
     ...matchedUsers.map((d) => d.path),
   ];
 
