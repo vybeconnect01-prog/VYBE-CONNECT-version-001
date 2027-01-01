@@ -51,7 +51,6 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
-import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -3888,7 +3887,6 @@ export function InboxView({
           </button>
 
           <div className="flex items-center gap-0.5 shrink-0">
-            <FeedStyleRefreshButton size="sm" label="inbox" />
             <button
               type="button"
               onClick={() => {

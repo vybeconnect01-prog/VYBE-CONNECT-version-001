@@ -29,7 +29,6 @@ import {
   type SearchUserSelectionMeta,
 } from './components/GlobalSearchBar';
 import { FeedView, type FeedAudioTarget } from './components/FeedView';
-import { AppRefreshShell } from './components/AppRefreshShell';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
 import type { SelectedStudioSound } from './components/CameraCreateStudio';
@@ -565,9 +564,6 @@ export default function App() {
     'loading' | 'cached' | 'refreshing' | 'loaded' | 'empty' | 'error'
   >('loading');
   const feedRefreshingRef = useRef(false);
-  const [sectionRefreshing, setSectionRefreshing] = useState(false);
-  const [sectionRefreshError, setSectionRefreshError] = useState<string | null>(null);
-  const sectionRefreshingRef = useRef(false);
   const prevActiveSectionRef = useRef<AppSection>(activeSection);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
@@ -3998,181 +3994,6 @@ export default function App() {
     }
     return false;
   }, [fbUser, hydrateServerFeed]);
-
-  const getSectionRefreshLabel = useCallback((section: AppSection): string => {
-    switch (section) {
-      case 'home':
-        return 'feed';
-      case 'discover':
-        return 'discover';
-      case 'recommendations':
-        return 'picks';
-      case 'friends':
-        return 'friends';
-      case 'sounds':
-        return 'music';
-      case 'match':
-        return 'matches';
-      case 'communities':
-        return 'communities';
-      case 'inbox':
-        return 'inbox';
-      case 'profile':
-        return 'profile';
-      case 'creator_profile':
-        return 'creator profile';
-      case 'wallet':
-        return 'wallet';
-      case 'giftstore':
-        return 'gift store';
-      case 'creator':
-        return 'studio';
-      case 'insights':
-        return 'insights';
-      case 'leaderboard':
-        return 'leaderboard';
-      case 'premium':
-        return 'premium';
-      case 'settings':
-        return 'settings';
-      case 'help':
-        return 'help';
-      case 'legal':
-        return 'legal';
-      case 'admin':
-        return 'admin';
-      default:
-        return 'page';
-    }
-  }, []);
-
-  const handleRefreshAppSection = useCallback(
-    async (section: AppSection = activeSection): Promise<boolean> => {
-      if (section === 'home') {
-        return handleRefreshFeed();
-      }
-      if (sectionRefreshingRef.current) {
-        return false;
-      }
-      sectionRefreshingRef.current = true;
-      setSectionRefreshing(true);
-      setSectionRefreshError(null);
-      const activeUser = auth.currentUser || fbUser;
-      const tasks: Promise<unknown>[] = [];
-
-      try {
-        if (section === 'discover' || section === 'recommendations') {
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: true }));
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
-        } else if (section === 'sounds') {
-          tasks.push(
-            fetch('/api/sounds', { cache: 'no-store' })
-              .then((r) => (r.ok ? r.json() : null))
-              .then((data: { sounds?: StoredPlatformSound[] } | null) => {
-                if (data && Array.isArray(data.sounds)) {
-                  setStoredSounds(data.sounds);
-                  const labels = data.sounds.map((s) => s.label).filter(Boolean);
-                  if (labels.length > 0) {
-                    setCustomSounds((prev) => Array.from(new Set([...labels, ...prev])));
-                  }
-                }
-              })
-          );
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-        } else if (section === 'friends') {
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-        } else if (section === 'inbox') {
-          if (activeUser) {
-            tasks.push(syncMessagesFromServer(activeUser));
-            tasks.push(hydrateUserNotifications(activeUser));
-            tasks.push(hydrateThreadsPresence(activeUser));
-          }
-        } else if (section === 'profile' || section === 'creator_profile') {
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
-        } else if (section === 'wallet' || section === 'giftstore') {
-          if (activeUser) {
-            tasks.push(refreshServerWallet(activeUser));
-            tasks.push(refreshEarningsDashboard(activeUser));
-            tasks.push(refreshCreatorGiftDashboard(activeUser));
-          }
-          tasks.push(refreshMonetizationOverview(activeUser));
-        } else if (section === 'creator' || section === 'insights') {
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-          if (activeUser) {
-            tasks.push(refreshServerWallet(activeUser));
-            tasks.push(refreshEarningsDashboard(activeUser));
-            tasks.push(refreshCreatorGiftDashboard(activeUser));
-          }
-          tasks.push(refreshMonetizationOverview(activeUser));
-        } else if (section === 'premium') {
-          if (activeUser) {
-            tasks.push(refreshPremiumStatus(activeUser));
-          }
-        } else if (section === 'match' || section === 'communities' || section === 'leaderboard') {
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-        } else {
-          tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-          if (activeUser) {
-            tasks.push(refreshPremiumStatus(activeUser));
-            tasks.push(hydrateUserNotifications(activeUser));
-          }
-        }
-
-        if (tasks.length === 0) {
-          await new Promise((r) => window.setTimeout(r, 250));
-        } else {
-          const results = await Promise.allSettled(tasks);
-          const allFailed =
-            results.length > 0 && results.every((res) => res.status === 'rejected');
-          if (allFailed) {
-            const label = getSectionRefreshLabel(section);
-            const msg = `Could not refresh ${label}. Check your connection and try again.`;
-            setSectionRefreshError(msg);
-            showToast(msg, '⚠️');
-            return false;
-          }
-        }
-        return true;
-      } catch {
-        const label = getSectionRefreshLabel(section);
-        const msg = `Could not refresh ${label}. Check your connection and try again.`;
-        setSectionRefreshError(msg);
-        showToast(msg, '⚠️');
-        return false;
-      } finally {
-        sectionRefreshingRef.current = false;
-        setSectionRefreshing(false);
-      }
-    },
-    [
-      activeSection,
-      fbUser,
-      getSectionRefreshLabel,
-      handleRefreshFeed,
-      hydrateServerFeed,
-      hydrateThreadsPresence,
-      hydrateUserNotifications,
-      refreshCreatorGiftDashboard,
-      refreshEarningsDashboard,
-      refreshMonetizationOverview,
-      refreshPendingFriendRequests,
-      refreshPremiumStatus,
-      refreshServerWallet,
-      syncMessagesFromServer,
-    ]
-  );
-
-  useEffect(() => {
-    setSectionRefreshError(null);
-  }, [activeSection]);
 
   useEffect(() => {
     void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
@@ -13069,13 +12890,7 @@ export default function App() {
           )}
 
           {activeSection !== 'home' && (
-            <AppRefreshShell
-              sectionLabel={getSectionRefreshLabel(activeSection)}
-              isRefreshing={sectionRefreshing}
-              refreshError={sectionRefreshError}
-              onRefresh={() => handleRefreshAppSection(activeSection)}
-              onDismissError={() => setSectionRefreshError(null)}
-            >
+            <div className="relative w-full h-full overflow-hidden flex flex-col">
             <Suspense fallback={<SectionRouteFallback />}>
           {(activeSection === 'discover' || activeSection === 'recommendations') && (
             <DiscoverView
@@ -13900,7 +13715,7 @@ export default function App() {
             />
           )}
             </Suspense>
-            </AppRefreshShell>
+            </div>
           )}
         </main>
 

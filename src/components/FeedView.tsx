@@ -28,7 +28,6 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { AppRefreshPill, VYBE_STATUS_TONES } from './AppRefreshShell';
 import {
   recoverPostMediaUrl,
   requestPrivateMediaStreamUrl,
@@ -2519,7 +2518,6 @@ export function FeedView({
   feedLoadState = 'loaded',
   refreshError = null,
   onRefreshFeed,
-  onDismissRefreshError,
   savedScrollTop = 0,
   onScrollPositionChange,
   onRecoveredMediaUrl,
@@ -2535,9 +2533,6 @@ export function FeedView({
   const lastTapRef = useRef<{ postId: string; at: number } | null>(null);
   const lastDoubleTapAtRef = useRef<number>(0);
   const restoredScrollRef = useRef(false);
-  const pullStartYRef = useRef<number | null>(null);
-  const pullStartXRef = useRef<number | null>(null);
-  const pullActiveRef = useRef(false);
 
   const resolvedScope = normalizePlaybackScope(playbackScope || feedMode);
   const prevScopeRef = useRef<string>(resolvedScope);
@@ -2554,7 +2549,6 @@ export function FeedView({
   const handleFirstFrameReady = useCallback((postId: string) => {
     setReadyVideoPostId((prev) => (prev === postId ? prev : postId));
   }, []);
-  const [pullDistance, setPullDistance] = useState(0);
   const [qualityPrefsByScope, setQualityPrefsByScope] = useState<Record<string, VideoQualityPreference>>({});
   const [masterVolume, setMasterVolume] = useState<number>(() => getPersistedVolume());
 
@@ -2599,86 +2593,6 @@ export function FeedView({
     },
     [pausedPosts, resolvedScope]
   );
-
-  const PULL_TRIGGER_PX = 68;
-  const PULL_MAX_PX = 96;
-
-  const triggerManualRefresh = useCallback(() => {
-    if (isRefreshing || !onRefreshFeed) return;
-    void Promise.resolve(onRefreshFeed()).then((res) => {
-      if (res !== false) {
-        containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-    });
-  }, [isRefreshing, onRefreshFeed]);
-
-  const handleFeedTouchStart = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      if (feedMode === 'live' || isRefreshing || !onRefreshFeed) return;
-      const el = containerRef.current;
-      if (!el || el.scrollTop > 2) {
-        pullStartYRef.current = null;
-        pullStartXRef.current = null;
-        pullActiveRef.current = false;
-        return;
-      }
-      const touch = e.touches[0];
-      if (!touch) return;
-      pullStartYRef.current = touch.clientY;
-      pullStartXRef.current = touch.clientX;
-      pullActiveRef.current = false;
-    },
-    [feedMode, isRefreshing, onRefreshFeed]
-  );
-
-  const handleFeedTouchMove = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      if (pullStartYRef.current === null || feedMode === 'live' || isRefreshing) return;
-      const el = containerRef.current;
-      if (!el || el.scrollTop > 2) {
-        pullStartYRef.current = null;
-        pullStartXRef.current = null;
-        pullActiveRef.current = false;
-        setPullDistance(0);
-        return;
-      }
-      const touch = e.touches[0];
-      if (!touch) return;
-      const dy = touch.clientY - pullStartYRef.current;
-      const dx =
-        pullStartXRef.current !== null ? touch.clientX - pullStartXRef.current : 0;
-      if (Math.abs(dx) > Math.abs(dy)) {
-        if (pullActiveRef.current) {
-          pullActiveRef.current = false;
-          setPullDistance(0);
-        }
-        return;
-      }
-      if (dy > 8) {
-        pullActiveRef.current = true;
-        const damped = Math.min(PULL_MAX_PX, Math.round(dy * 0.55));
-        setPullDistance(damped);
-      } else if (pullActiveRef.current) {
-        setPullDistance(0);
-      }
-    },
-    [feedMode, isRefreshing]
-  );
-
-  const handleFeedTouchEnd = useCallback(() => {
-    const shouldRefresh = pullActiveRef.current && pullDistance >= PULL_TRIGGER_PX;
-    pullStartYRef.current = null;
-    pullStartXRef.current = null;
-    pullActiveRef.current = false;
-    setPullDistance(0);
-    if (shouldRefresh && !isRefreshing && onRefreshFeed) {
-      void Promise.resolve(onRefreshFeed()).then((res) => {
-        if (res !== false) {
-          containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-      });
-    }
-  }, [pullDistance, isRefreshing, onRefreshFeed]);
 
   const handleMarkVideoUnavailable = useCallback((postId: string, unavailable: boolean) => {
     setUnavailableVideos((prev) => {
@@ -3172,19 +3086,6 @@ export function FeedView({
           </div>
 
           <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
-            {onRefreshFeed && feedMode !== 'live' && (
-              <button
-                type="button"
-                onClick={triggerManualRefresh}
-                disabled={isRefreshing}
-                aria-label={isRefreshing ? 'Refreshing feed' : 'Refresh feed'}
-                title={isRefreshing ? 'Refreshing feed' : 'Refresh feed'}
-                className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-              >
-                <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-vybeCyan' : ''}`} />
-              </button>
-            )}
-
             <button
               type="button"
               onClick={onOpenDiscover}
@@ -3277,57 +3178,6 @@ export function FeedView({
 
       {/* Main Full-Screen Stage Area */}
       <div className="relative w-full h-full overflow-hidden">
-        {feedMode !== 'live' && (
-          <AppRefreshPill
-            pullDistance={pullDistance}
-            isRefreshing={isRefreshing}
-            label="feed"
-            className={
-              feedMode === 'trending'
-                ? '!top-[max(122px,calc(env(safe-area-inset-top)+118px))] !z-30'
-                : '!top-[max(84px,calc(env(safe-area-inset-top)+78px))] !z-30'
-            }
-          />
-        )}
-
-        {feedMode !== 'live' && refreshError && (
-          <div
-            className={`absolute inset-x-3 z-30 flex justify-center ${
-              feedMode === 'trending'
-                ? 'top-[max(124px,calc(env(safe-area-inset-top)+120px))]'
-                : 'top-[max(86px,calc(env(safe-area-inset-top)+80px))]'
-            }`}
-          >
-            <div
-              role="alert"
-              className={`max-w-sm w-full px-3.5 py-2.5 rounded-2xl border backdrop-blur-md text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)] ${VYBE_STATUS_TONES.error}`}
-            >
-              <span className="leading-snug flex-1">{refreshError}</span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {onRefreshFeed && (
-                  <button
-                    type="button"
-                    disabled={isRefreshing}
-                    onClick={triggerManualRefresh}
-                    className="px-2.5 py-1 rounded-full bg-rose-500/30 hover:bg-rose-500/45 text-white font-bold text-[11px] cursor-pointer transition disabled:opacity-50"
-                  >
-                    Retry
-                  </button>
-                )}
-                {onDismissRefreshError && (
-                  <button
-                    type="button"
-                    onClick={onDismissRefreshError}
-                    aria-label="Dismiss error"
-                    className="px-1.5 py-1 text-rose-200/80 hover:text-white text-xs font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
 
         {feedMode !== 'live' && !isRefreshing && !refreshError && newVybesCount > 0 && onRefreshNewVybes && (
           <div
@@ -3410,10 +3260,6 @@ export function FeedView({
               setSectionScrollTop(resolvedScope, scrollTop);
               onScrollPositionChange?.(scrollTop);
             }}
-            onTouchStart={handleFeedTouchStart}
-            onTouchMove={handleFeedTouchMove}
-            onTouchEnd={handleFeedTouchEnd}
-            onTouchCancel={handleFeedTouchEnd}
             className="feed-snap-container no-scrollbar overflow-x-hidden overscroll-x-none touch-pan-y"
           >
             {visiblePosts.length === 0 ? (

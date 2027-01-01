@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResilientPostMedia } from './ResilientMedia';
-import { FeedStyleRefreshButton } from './AppRefreshShell';
 import {
   ArrowLeft,
   BarChart3,
@@ -1671,8 +1670,6 @@ export function SoundsDiscoverView({
                 </button>
               )}
             </div>
-
-            <FeedStyleRefreshButton size="sm" label="music" />
 
             <button
               type="button"

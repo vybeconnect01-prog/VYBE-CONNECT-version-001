@@ -101,7 +101,6 @@ function main() {
 
   const feedViewSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/FeedView.tsx'), 'utf8');
   assert.ok(feedViewSrc.includes("useState<'latest' | 'top'>('latest')"), 'Trending must default to latest (newest-first)');
-  assert.ok(feedViewSrc.includes('Math.abs(dx) > Math.abs(dy)'), 'Touch drag must ignore horizontal swipes');
   assert.ok(feedViewSrc.includes('Latest') && feedViewSrc.includes('Top Engaged'), 'Trending must keep both Latest and Top Engaged modes');
   const globalKeyStart = feedViewSrc.indexOf('const handleKeyDown = (e: KeyboardEvent) => {');
   assert.ok(globalKeyStart !== -1, 'FeedView must attach global vertical keyboard handler');
