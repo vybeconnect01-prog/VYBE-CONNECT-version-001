@@ -2491,16 +2491,20 @@ export function InboxView({
   /* 1. ACTIVE CHAT ROOM VIEW */
   if (activeThread) {
     return (
-      <section className="w-full h-full min-h-0 bg-obsidian flex flex-col">
-        <div className="max-w-3xl w-full mx-auto h-full min-h-0 flex flex-col bg-obsidian lg:border-x lg:border-white/10">
+      <section className="w-full h-full min-h-0 bg-[radial-gradient(ellipse_at_top_right,rgba(160,32,240,0.18),transparent_48%),radial-gradient(ellipse_at_bottom_left,rgba(0,240,255,0.10),transparent_48%),#10101B] flex flex-col">
+        <div className="max-w-3xl w-full mx-auto h-full min-h-0 flex flex-col bg-obsidian/70 lg:border-x lg:border-vybePurple/25">
           {/* Chat Header */}
-          <header className="shrink-0 px-4 py-3 bg-surface/90 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-3">
+          <header className="relative shrink-0 px-4 py-3 bg-[#17132A]/95 backdrop-blur-md border-b border-vybePurple/30 flex items-center justify-between gap-3">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/60 via-vybePurple/75 to-vybePink/60"
+            />
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setSelectedThreadId(null)}
                 aria-label="Back to Inbox"
-                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer shrink-0"
+                className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-vybePurple/25 border border-white/10 hover:border-vybePurple/40 flex items-center justify-center text-white hover:text-vybeCyan cursor-pointer shrink-0 transition"
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
@@ -2518,14 +2522,14 @@ export function InboxView({
                   }
                   aria-label={`View ${activeThread.name}'s profile`}
                   title={`View ${activeThread.handle}'s profile`}
-                  className="relative w-10 h-10 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                  className="relative w-10 h-10 rounded-full p-[2px] vybe-gradient-bg shrink-0 cursor-pointer hover:opacity-95 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60 shadow-[0_0_12px_rgba(160,32,240,0.35)]"
                 >
                   <UserAvatar
                     uid={activeThread.peerUid}
                     handle={activeThread.handle}
                     name={activeThread.name}
                     src={activeThread.avatarUrl}
-                    sizeClass="w-10 h-10"
+                    sizeClass="w-full h-full"
                   />
                   {activePresence && (
                     <span
@@ -2538,7 +2542,7 @@ export function InboxView({
                           ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
                           : 'Offline'
                       }
-                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[#17132A] ${
                         activePresence.online
                           ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
                           : 'bg-zinc-500'
@@ -2549,19 +2553,21 @@ export function InboxView({
               ) : (
                 <div className="relative w-10 h-10 rounded-full shrink-0">
                   {activeThread.isGroup && !activeThread.avatarUrl ? (
-                    <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5">
-                      <div className="w-full h-full rounded-full bg-card flex items-center justify-center text-xs font-bold text-white">
+                    <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5 shadow-[0_0_12px_rgba(160,32,240,0.35)]">
+                      <div className="w-full h-full rounded-full bg-[#1C1733] flex items-center justify-center text-xs font-bold text-white">
                         <Users className="w-4 h-4 text-vybeCyan" />
                       </div>
                     </div>
                   ) : (
-                    <UserAvatar
-                      uid={activeThread.peerUid}
-                      handle={activeThread.handle}
-                      name={activeThread.name}
-                      src={activeThread.avatarUrl}
-                      sizeClass="w-10 h-10"
-                    />
+                    <div className="w-full h-full rounded-full p-[2px] vybe-gradient-bg">
+                      <UserAvatar
+                        uid={activeThread.peerUid}
+                        handle={activeThread.handle}
+                        name={activeThread.name}
+                        src={activeThread.avatarUrl}
+                        sizeClass="w-full h-full"
+                      />
+                    </div>
                   )}
                   {!activeThread.isGroup && activePresence && (
                     <span
@@ -2702,10 +2708,10 @@ export function InboxView({
                 onClick={() => setCallMenuOpen((o) => !o)}
                 aria-label={`Call ${activeThread.name}`}
                 title="Audio or Video call"
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer ${
+                className={`w-9 h-9 rounded-full flex items-center justify-center border transition cursor-pointer ${
                   callMenuOpen
-                    ? 'bg-vybePurple text-white'
-                    : 'hover:bg-white/10 text-zinc-200 hover:text-vybeCyan'
+                    ? 'vybe-gradient-bg text-white border-white/20 shadow-[0_0_14px_rgba(160,32,240,0.4)]'
+                    : 'bg-vybeCyan/12 border-vybeCyan/30 text-vybeCyan hover:bg-vybeCyan/20'
                 }`}
               >
                 <Smartphone className="w-4.5 h-4.5" />
@@ -2789,14 +2795,16 @@ export function InboxView({
           </header>
 
           {/* Messages Stream */}
-          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3">
+          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3 bg-[radial-gradient(circle_at_15%_20%,rgba(160,32,240,0.12),transparent_42%),radial-gradient(circle_at_85%_75%,rgba(255,42,133,0.10),transparent_42%),radial-gradient(circle_at_50%_50%,rgba(0,240,255,0.05),transparent_55%)]">
             {activeThread.messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-10">
-                <div className="text-4xl mb-2">👋</div>
-                <div className="text-sm font-bold text-white">
-                  Say hi to {activeThread.name}
+                <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-2xl mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.38)]">
+                  👋
                 </div>
-                <p className="text-xs text-zinc-400 mt-1 max-w-[240px]">
+                <div className="text-sm font-extrabold text-white">
+                  Say hi to <span className="text-vybeCyan">{activeThread.name}</span>
+                </div>
+                <p className="text-xs text-zinc-300 mt-1 max-w-[240px]">
                   Send text, photos, videos, documents, or hold the pink arrow for voice notes.
                 </p>
               </div>
@@ -2818,7 +2826,7 @@ export function InboxView({
                 if (msg.isMe) {
                   return (
                     <div key={msg.id} className="flex flex-col items-end">
-                      <div className="px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]">
+                      <div className="px-3.5 py-2.5 rounded-2xl rounded-br-sm max-w-[82%] text-xs leading-relaxed vybe-gradient-bg border border-white/15 text-white font-semibold shadow-[0_6px_22px_rgba(160,32,240,0.34)]">
                         {isQuarantinedE2eeMessage(msg) &&
                         msg.messageType !== 'voice' &&
                         msg.messageType !== 'image' &&
@@ -2940,7 +2948,7 @@ export function InboxView({
                       />
                     )}
                     <div className="flex flex-col items-start max-w-[78%] min-w-0">
-                      <div className="px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed bg-card border border-white/10 text-zinc-100 max-w-full">
+                      <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm text-xs leading-relaxed bg-[#1F1A36] border border-vybePurple/30 text-zinc-100 max-w-full shadow-[0_4px_14px_rgba(0,0,0,0.32)]">
                         {activeThread.isGroup && (
                           <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
                             {onOpenCreatorProfile && msgSenderHandle ? (
@@ -3018,7 +3026,11 @@ export function InboxView({
           </div>
 
           {/* Composer Dock (Staged Previews / Errors / Recording / Preview / Clean 3-Control Input Row) */}
-          <div className="shrink-0 p-3 border-t border-white/10 bg-surface space-y-2 pb-4 lg:pb-3">
+          <div className="relative shrink-0 p-3 border-t border-vybePurple/30 bg-[#17132A]/95 backdrop-blur-md space-y-2 pb-4 lg:pb-3">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/55 via-vybePurple/70 to-vybePink/55"
+            />
             {/* Hidden Native Device / Browser Pickers */}
             <input
               ref={mediaLibraryInputRef}
@@ -3305,7 +3317,7 @@ export function InboxView({
                 disabled={uploadingState.active || isRecordingVoice}
                 aria-label="Attach photo, video, camera or document"
                 title="Attach media or document"
-                className="w-10 h-10 rounded-full bg-card border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan hover:border-vybeCyan/40 cursor-pointer shrink-0 transition disabled:opacity-50"
+                className="w-10 h-10 rounded-full bg-vybeCyan/12 border border-vybeCyan/35 flex items-center justify-center text-vybeCyan hover:bg-vybeCyan/20 hover:border-vybeCyan/60 cursor-pointer shrink-0 transition disabled:opacity-50"
               >
                 <Camera className="w-4.5 h-4.5" />
               </button>
@@ -3326,7 +3338,7 @@ export function InboxView({
                     ? 'Release pink arrow to stop...'
                     : `Message ${activeThread.name}...`
                 }
-                className="flex-1 min-w-0 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+                className="flex-1 min-w-0 bg-[#1F1A36] border border-vybePurple/35 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-400 focus:outline-none focus:border-vybeCyan focus:ring-2 focus:ring-vybeCyan/20 transition"
               />
 
               <button
@@ -3370,8 +3382,8 @@ export function InboxView({
                     stopVoiceRecording(false);
                   }
                 }}
-                className={`w-10 h-10 rounded-full bg-vybePink text-white font-extrabold flex items-center justify-center cursor-pointer hover:brightness-110 active:scale-95 transition shrink-0 select-none touch-none shadow-[0_4px_16px_rgba(255,46,147,0.35)] disabled:opacity-50 ${
-                  isRecordingVoice ? 'ring-4 ring-vybePink/35 scale-105' : ''
+                className={`w-10 h-10 rounded-full vybe-gradient-bg border border-white/15 text-white font-extrabold flex items-center justify-center cursor-pointer hover:brightness-110 active:scale-95 transition shrink-0 select-none touch-none shadow-[0_4px_18px_rgba(255,42,133,0.42)] disabled:opacity-50 ${
+                  isRecordingVoice ? 'ring-4 ring-vybePink/40 scale-105' : ''
                 }`}
               >
                 {uploadingState.active ? (
@@ -3824,15 +3836,19 @@ export function InboxView({
 
   /* 3. MAIN INBOX LIST */
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pb-24 lg:pb-8">
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[radial-gradient(ellipse_at_top,rgba(160,32,240,0.18),transparent_42%),radial-gradient(ellipse_at_bottom_right,rgba(0,240,255,0.10),transparent_46%),#10101B] pb-24 lg:pb-8">
       <div className="max-w-2xl mx-auto">
         {/* Top Header: Add Friends | Inbox ● ▾ | Search */}
-        <header className="sticky top-0 z-20 bg-obsidian/95 backdrop-blur-md px-4 pt-3.5 pb-2.5 flex items-center justify-between border-b border-white/5">
+        <header className="sticky top-0 z-20 bg-[#17132A]/95 backdrop-blur-md px-4 pt-3.5 pb-2.5 flex items-center justify-between border-b border-vybePurple/30">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/55 via-vybePurple/75 to-vybePink/55"
+          />
           <button
             type="button"
             onClick={onOpenMatch}
             aria-label="Find friends and creators"
-            className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer"
+            className="w-10 h-10 rounded-full bg-vybeCyan/12 border border-vybeCyan/30 hover:bg-vybeCyan/20 flex items-center justify-center text-vybeCyan transition cursor-pointer"
           >
             <UserPlus className="w-5 h-5" />
           </button>
@@ -3849,13 +3865,13 @@ export function InboxView({
                 : 'Connecting...'
             }
           >
-            <span className="font-display font-extrabold text-lg text-white">
+            <span className="font-display font-extrabold text-lg vybe-gradient-text">
               Inbox
             </span>
             {showPremiumBadge && (
               <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
             )}
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-card border border-white/10">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1F1A36] border border-vybePurple/35">
               <span
                 data-self-presence={selfOnline && !selfInvisible ? 'online' : 'offline'}
                 className={`w-2.5 h-2.5 rounded-full ${
@@ -4049,8 +4065,8 @@ export function InboxView({
         <div className="px-4 mt-1 space-y-1">
           {visibleThreads.length === 0 ? (
             <div className="py-12 px-4 flex flex-col items-center justify-center text-center">
-              <div className="w-12 h-12 rounded-full bg-card border border-white/10 flex items-center justify-center text-vybeCyan mb-3">
-                <MessageCircle className="w-5 h-5" />
+              <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-white mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.38)]">
+                <MessageCircle className="w-6 h-6" />
               </div>
               <div className="text-sm font-bold text-white">
                 {q || threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
@@ -4116,7 +4132,11 @@ export function InboxView({
                     handleOpenThread(thread.id);
                   }
                 }}
-                className="w-full py-2.5 px-1 rounded-2xl hover:bg-white/[0.03] active:bg-white/[0.06] flex items-center justify-between gap-3 transition cursor-pointer select-none"
+                className={`w-full py-2.5 px-2.5 rounded-2xl border flex items-center justify-between gap-3 transition cursor-pointer select-none ${
+                  rowUnread > 0
+                    ? 'bg-vybePurple/[0.12] border-vybePurple/35 shadow-[0_4px_16px_rgba(160,32,240,0.16)]'
+                    : 'bg-[#17132A]/45 border-white/[0.06] hover:bg-vybePurple/[0.10] hover:border-vybePurple/30 active:bg-vybePurple/[0.16]'
+                }`}
               >
                 <div className="flex items-center gap-3.5 min-w-0">
                   {/* Avatar + Blue/Grey Online Presence Dot */}
@@ -4137,14 +4157,16 @@ export function InboxView({
                       onMouseDown={(e) => e.stopPropagation()}
                       aria-label={`View ${thread.name}'s profile`}
                       title={`View ${thread.handle}'s profile`}
-                      className="relative w-12 h-12 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                      className={`relative w-12 h-12 rounded-full shrink-0 cursor-pointer hover:opacity-95 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60 ${
+                        rowUnread > 0 ? 'p-[2px] vybe-gradient-bg shadow-[0_0_12px_rgba(255,42,133,0.32)]' : ''
+                      }`}
                     >
                       <UserAvatar
                         uid={thread.peerUid}
                         handle={thread.handle}
                         name={thread.name}
                         src={thread.avatarUrl}
-                        sizeClass="w-12 h-12"
+                        sizeClass={rowUnread > 0 ? 'w-full h-full' : 'w-12 h-12'}
                       />
                       <span
                         aria-label={peerPresence.online ? 'Online' : 'Offline'}
