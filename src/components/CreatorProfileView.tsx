@@ -20,6 +20,7 @@ import {
   Sparkles,
   UserCheck,
   UserPlus,
+  Users,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { ProfileWaveHeader } from './ProfileWaveHeader';
@@ -427,31 +428,33 @@ export function CreatorProfileView({
             )}
           </div>
 
-          {/* Stats Row (Followers / Following / Likes) */}
-          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 border-y border-white/10">
-            <div className="text-center py-1.5">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
-                {creator.followersCount || '0'}
+          {/* Stats Card (Followers / Following / Likes) */}
+          <div className="grid grid-cols-3 divide-x divide-vybePurple/35 mt-5 py-3 px-1 rounded-2xl bg-[#131026]/95 border border-vybePurple/40 shadow-[0_8px_28px_rgba(160,32,240,0.18)]">
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Users className="w-4 h-4 text-[#8B5CF6] shrink-0" />
+                <span>{creator.followersCount || '0'}</span>
               </div>
-              <div className="text-[11px] text-zinc-400">Followers</div>
+              <div className="text-xs font-medium text-zinc-200/90">Followers</div>
             </div>
-            <div className="text-center py-1.5 border-x border-white/10">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
-                {formatNumber(creator.followingCount || 0)}
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <UserCheck className="w-4 h-4 text-vybeCyan shrink-0" />
+                <span>{formatNumber(creator.followingCount || 0)}</span>
               </div>
-              <div className="text-[11px] text-zinc-400">Following</div>
+              <div className="text-xs font-medium text-zinc-200/90">Following</div>
             </div>
-            <div className="text-center py-1.5">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums inline-flex items-center justify-center gap-1">
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Heart className="w-4 h-4 text-vybePink shrink-0" />
                 <span>{displayLikes}</span>
-                <Heart className="w-3.5 h-3.5 text-vybePink fill-vybePink" />
               </div>
-              <div className="text-[11px] text-zinc-400">Likes</div>
+              <div className="text-xs font-medium text-zinc-200/90">Likes</div>
             </div>
           </div>
 
           {/* Content Tabs: Posts, Videos, Reposts, Likes */}
-          <div className="flex items-center justify-between border-b border-white/10 mt-1">
+          <div className="flex items-center justify-between border-b border-white/10 mt-2">
             <div
               role="tablist"
               aria-label="Creator content tabs"
@@ -496,23 +499,23 @@ export function CreatorProfileView({
                     aria-label={`${t.label} (${t.count})`}
                     title={`${t.label} (${t.count})`}
                     onClick={() => setContentTab(t.id)}
-                    className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
-                      active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                    className={`relative min-w-0 w-full min-h-[64px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
+                      active ? 'text-vybeCyan' : 'text-zinc-300/85 hover:text-white'
                     }`}
                   >
-                    <span className="flex items-center justify-center">{t.icon}</span>
+                    <span className={`flex items-center justify-center ${active ? 'text-vybeCyan' : 'text-zinc-200'}`}>{t.icon}</span>
                     <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
                       {t.label}
                     </span>
                     <span
-                      className={`text-[9px] sm:text-[10px] font-mono tabular-nums leading-none ${
-                        active ? 'text-vybeCyan' : 'text-zinc-400'
+                      className={`text-[10px] font-mono font-bold tabular-nums leading-none ${
+                        active ? 'text-vybeCyan' : 'text-zinc-300'
                       }`}
                     >
                       {t.count}
                     </span>
                     {active && (
-                      <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan" />
+                      <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-vybeCyan shadow-[0_0_12px_rgba(0,240,255,0.75)]" />
                     )}
                   </button>
                 );

@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  Bell,
   Bookmark,
   Camera,
   Crown,
@@ -27,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { VybeLogo } from './VybeLogo';
 import { ProfileWaveHeader } from './ProfileWaveHeader';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -92,6 +94,8 @@ interface ProfileViewProps {
   watchHistoryCount?: number;
   onOpenHub: () => void;
   onOpenSearch: () => void;
+  unreadNotificationsCount?: number;
+  onOpenNotifications?: () => void;
   onJumpToPost: (postId: string) => void;
   onDeletePost: (postId: string) => void;
   onUploadAvatar?: (file: File) => void;
@@ -127,6 +131,8 @@ export function ProfileView({
   watchHistoryCount = 0,
   onOpenHub,
   onOpenSearch,
+  unreadNotificationsCount = 0,
+  onOpenNotifications,
   onJumpToPost,
   onDeletePost,
   onUploadAvatar,
@@ -287,85 +293,30 @@ export function ProfileView({
           'radial-gradient(65% 40% at 15% 8%, rgba(160,32,240,0.16) 0%, transparent 65%), radial-gradient(55% 38% at 88% 12%, rgba(0,240,255,0.11) 0%, transparent 65%), radial-gradient(55% 40% at 50% 95%, rgba(255,42,133,0.10) 0%, transparent 70%)',
       }}
     >
-      {/* Top Profile Utility Bar */}
-      <header className="sticky top-0 z-30 bg-[#17132A]/95 backdrop-blur-md border-b border-vybePurple/30 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-0 inset-x-0 h-[1.5px] bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_52%,#FF2A85_100%)] opacity-85"
-        />
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-display font-extrabold text-base text-white truncate">
-            {user.name}
+      {/* Flagship Profile Brand Header */}
+      <header className="sticky top-0 z-30 bg-[#0B0B14]/95 backdrop-blur-md border-b border-white/8 px-4 lg:px-8 h-14 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <VybeLogo size="sm" rounded="lg" className="bg-transparent" />
+          <span className="font-display font-extrabold text-[17px] sm:text-lg tracking-tight text-white truncate">
+            Vybe <span className="text-vybeCyan">Connect</span>
           </span>
-          {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
-            <VerifiedBadge size="sm" isOfficial />
-          )}
-          {showPremiumBadge && (
-            <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setProfileViewsOpen(true);
-              if (getAuthToken) {
-                void getAuthToken().then(async (token) => {
-                  if (!token) return;
-                  try {
-                    const res = await fetch('/api/profile/views?limit=50', {
-                      headers: { Authorization: `Bearer ${token}` },
-                    });
-                    if (!res.ok) return;
-                    const data = (await res.json()) as {
-                      enabled?: boolean;
-                      visitors?: Array<{
-                        id: string;
-                        viewerUid?: string;
-                        viewerName?: string;
-                        viewerHandle: string;
-                        viewerAvatarUrl?: string;
-                        viewedAt: string;
-                      }>;
-                    };
-                    const rows = data.visitors ?? [];
-                    setServerProfileVisitors(
-                      rows.map((r) => ({
-                        id: r.id,
-                        uid: r.viewerUid,
-                        name: r.viewerName || r.viewerHandle,
-                        handle: r.viewerHandle,
-                        avatarUrl: r.viewerAvatarUrl,
-                        viewedAt: new Date(r.viewedAt).toLocaleString(),
-                      }))
-                    );
-                  } catch {
-                    // Non-blocking fallback to current list
-                  }
-                });
-              }
-            }}
-            aria-label="Profile views"
-            title="Profile views (Footsteps)"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1F1A36] hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 text-zinc-100 hover:text-vybeCyan transition cursor-pointer shrink-0"
-          >
-            <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
-            {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
-              <span className="text-[10px] font-mono font-bold tabular-nums">
-                {serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length}
-              </span>
-            )}
-          </button>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {onOpenSettings && (
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenNotifications && (
             <button
               type="button"
-              onClick={onOpenSettings}
-              aria-label="Open settings"
-              title="Settings & Privacy"
-              className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+              onClick={onOpenNotifications}
+              aria-label={`Open notifications${unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount} unread)` : ''}`}
+              title="Notifications"
+              className="relative w-10 h-10 rounded-xl bg-transparent hover:bg-white/10 flex items-center justify-center text-zinc-100 hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
-              <Settings className="w-4 h-4" />
+              <Bell className="w-5 h-5" />
+              {unreadNotificationsCount > 0 && (
+                <span className="absolute top-1 right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#FF2A5F] text-[10px] font-extrabold text-white flex items-center justify-center leading-none shadow-[0_2px_8px_rgba(255,42,95,0.6)]">
+                  {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                </span>
+              )}
             </button>
           )}
           <button
@@ -373,9 +324,9 @@ export function ProfileView({
             onClick={onOpenHub}
             aria-label="Open Shop and platform sections menu"
             title="Shop & All Sections"
-            className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+            className="w-10 h-10 rounded-xl bg-[#191628] border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0"
           >
-            <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="currentColor" className="w-4.5 h-4.5" aria-hidden="true">
               <rect x="2" y="2" width="7" height="7" rx="1.8" />
               <rect x="11" y="2" width="7" height="7" rx="1.8" />
               <rect x="2" y="11" width="7" height="7" rx="1.8" />
@@ -399,28 +350,31 @@ export function ProfileView({
           onRemoveCover={onRemoveCover}
         />
 
-        {/* Existing Profile Identity Section Below Header */}
-        <div className="px-4 lg:px-8 pt-3">
-          <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={onOpenEditProfile}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#1F1A36] hover:bg-vybePurple/25 border border-vybePurple/40 hover:border-vybeCyan/60 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
-              >
-                <Pencil className="w-3.5 h-3.5 text-vybeCyan" />
-                <span>Edit Profile</span>
-              </button>
+        {/* Profile Identity & Action Controls Below Wave Header */}
+        <div className="px-4 lg:px-8 pt-3.5">
+          {/* Primary Centered Edit Profile Pill */}
+          <div className="flex flex-col items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onOpenEditProfile}
+              className="min-h-[42px] px-7 py-2 rounded-full bg-[linear-gradient(90deg,#D916D8_0%,#8B2CF5_52%,#00E5FF_100%)] border border-white/20 hover:brightness-110 active:scale-[0.98] text-sm font-extrabold text-white inline-flex items-center gap-2 cursor-pointer transition shadow-[0_6px_26px_rgba(160,32,240,0.45),0_0_20px_rgba(0,229,255,0.22)] whitespace-nowrap"
+            >
+              <Pencil className="w-4 h-4" />
+              <span>Edit Profile</span>
+            </button>
 
+            {/* Compact Secondary Owner Utility Controls */}
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
               {onOpenFriends && (
                 <button
                   type="button"
                   onClick={onOpenFriends}
-                  className="relative min-h-[38px] px-4 py-1.5 rounded-xl vybe-gradient-bg border border-white/15 hover:brightness-110 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer transition shadow-[0_4px_18px_rgba(160,32,240,0.38)] whitespace-nowrap"
+                  className="relative min-h-[34px] px-3 py-1 rounded-full bg-[#17132A]/90 hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 text-[11px] font-bold text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
                 >
-                  <UserPlus className="w-3.5 h-3.5" />
+                  <UserPlus className="w-3.5 h-3.5 text-vybeCyan" />
                   <span>Add Friends</span>
                   {pendingFriendRequestsCount > 0 && (
-                    <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-black/40 text-[10px] font-mono tabular-nums">
+                    <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-vybePink text-[9px] font-mono font-bold text-white tabular-nums">
                       {pendingFriendRequestsCount}
                     </span>
                   )}
@@ -433,18 +387,85 @@ export function ProfileView({
                   onClick={onShareProfile}
                   aria-label="Share profile"
                   title="Share profile"
-                  className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer transition shrink-0"
+                  className="min-h-[34px] px-3 py-1 rounded-full bg-[#17132A]/90 hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 text-[11px] font-bold text-zinc-200 hover:text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
                 >
-                  <Share2 className="w-4 h-4" />
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Share</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileViewsOpen(true);
+                  if (getAuthToken) {
+                    void getAuthToken().then(async (token) => {
+                      if (!token) return;
+                      try {
+                        const res = await fetch('/api/profile/views?limit=50', {
+                          headers: { Authorization: `Bearer ${token}` },
+                        });
+                        if (!res.ok) return;
+                        const data = (await res.json()) as {
+                          enabled?: boolean;
+                          visitors?: Array<{
+                            id: string;
+                            viewerUid?: string;
+                            viewerName?: string;
+                            viewerHandle: string;
+                            viewerAvatarUrl?: string;
+                            viewedAt: string;
+                          }>;
+                        };
+                        const rows = data.visitors ?? [];
+                        setServerProfileVisitors(
+                          rows.map((r) => ({
+                            id: r.id,
+                            uid: r.viewerUid,
+                            name: r.viewerName || r.viewerHandle,
+                            handle: r.viewerHandle,
+                            avatarUrl: r.viewerAvatarUrl,
+                            viewedAt: new Date(r.viewedAt).toLocaleString(),
+                          }))
+                        );
+                      } catch {
+                        // Non-blocking fallback to current list
+                      }
+                    });
+                  }
+                }}
+                aria-label="Profile views"
+                title="Profile views (Footsteps)"
+                className="min-h-[34px] px-3 py-1 rounded-full bg-[#17132A]/90 hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 text-[11px] font-bold text-zinc-200 hover:text-vybeCyan inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+              >
+                <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
+                <span>Views</span>
+                {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
+                  <span className="text-[10px] font-mono font-bold tabular-nums text-vybeCyan">
+                    {serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length}
+                  </span>
+                )}
+              </button>
+
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  aria-label="Open settings"
+                  title="Settings & Privacy"
+                  className="min-h-[34px] w-9 rounded-full bg-[#17132A]/90 hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
+          </div>
 
           {/* Display Name, Username, Badge, Bio, Location & Links */}
-          <div className="mt-3 space-y-2">
+          <div className="mt-4 space-y-2">
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="font-display font-extrabold text-xl sm:text-2xl text-white">
+                <h1 className="font-display font-extrabold text-[24px] sm:text-[26px] leading-tight tracking-tight text-white">
                   {user.name}
                 </h1>
                 {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
@@ -454,7 +475,7 @@ export function ProfileView({
                   <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
                 )}
               </div>
-              <div className="inline-flex items-center gap-1 text-xs font-bold text-vybeCyan mt-0.5">
+              <div className="inline-flex items-center gap-1.5 text-sm font-bold text-vybeCyan mt-0.5">
                 <span>{user.handle}</span>
                 {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
                   <VerifiedBadge size="xs" isOfficial />
@@ -469,16 +490,16 @@ export function ProfileView({
             )}
 
             {user.bio && (
-              <p className="text-xs sm:text-[13px] text-zinc-200 max-w-xl leading-relaxed">
+              <p className="text-[13px] sm:text-sm text-zinc-100/90 max-w-xl leading-relaxed">
                 {user.bio}
               </p>
             )}
 
             {(displayLocation || safeWebsite || safeSocial) && (
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-400 pt-0.5">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-300 pt-0.5">
                 {displayLocation && (
                   <span className="inline-flex items-center gap-1.5 text-zinc-300">
-                    <MapPin className="w-3.5 h-3.5 text-vybePink shrink-0" />
+                    <MapPin className="w-4 h-4 text-vybePink shrink-0" />
                     <span>{displayLocation}</span>
                   </span>
                 )}
@@ -523,47 +544,50 @@ export function ProfileView({
             )}
           </div>
 
-          {/* Stats Row (Followers / Following / Likes) */}
-          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 px-1 rounded-2xl bg-[#17132A]/85 border border-vybePurple/30 shadow-[0_6px_22px_rgba(0,0,0,0.3)]">
+          {/* Stats Card (Followers / Following / Likes) */}
+          <div className="grid grid-cols-3 divide-x divide-vybePurple/35 mt-5 py-3 px-1 rounded-2xl bg-[#131026]/95 border border-vybePurple/40 shadow-[0_8px_28px_rgba(160,32,240,0.18)]">
             <button
               type="button"
               onClick={() => setStatsModal('followers')}
               aria-label={`View Followers (${displayFollowers})`}
-              className="text-center py-1.5 rounded-xl hover:bg-vybePurple/15 active:scale-95 transition cursor-pointer"
+              className="flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl hover:bg-vybePurple/15 active:scale-95 transition cursor-pointer"
             >
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
-                {displayFollowers}
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Users className="w-4 h-4 text-[#8B5CF6] shrink-0" />
+                <span>{displayFollowers}</span>
               </div>
-              <div className="text-[11px] text-purple-200/80">Followers</div>
+              <div className="text-xs font-medium text-zinc-200/90">Followers</div>
             </button>
 
             <button
               type="button"
               onClick={() => setStatsModal('following')}
               aria-label={`View Following (${displayFollowing})`}
-              className="text-center py-1.5 rounded-xl hover:bg-vybeCyan/10 active:scale-95 transition cursor-pointer border-x border-vybePurple/25"
+              className="flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl hover:bg-vybeCyan/10 active:scale-95 transition cursor-pointer"
             >
-              <div className="font-display font-extrabold text-base sm:text-lg text-vybeCyan font-mono tabular-nums">
-                {formatNumber(displayFollowing)}
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <UserCheck className="w-4 h-4 text-vybeCyan shrink-0" />
+                <span>{formatNumber(displayFollowing)}</span>
               </div>
-              <div className="text-[11px] text-purple-200/80">Following</div>
+              <div className="text-xs font-medium text-zinc-200/90">Following</div>
             </button>
 
             <button
               type="button"
               onClick={() => setStatsModal('likes')}
               aria-label={`View Likes (${displayLikes})`}
-              className="text-center py-1.5 rounded-xl hover:bg-vybePink/10 active:scale-95 transition cursor-pointer"
+              className="flex flex-col items-center justify-center gap-1 py-1.5 rounded-xl hover:bg-vybePink/10 active:scale-95 transition cursor-pointer"
             >
-              <div className="font-display font-extrabold text-base sm:text-lg text-vybePink font-mono tabular-nums">
-                {displayLikes}
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Heart className="w-4 h-4 text-vybePink shrink-0" />
+                <span>{displayLikes}</span>
               </div>
-              <div className="text-[11px] text-purple-200/80">Likes</div>
+              <div className="text-xs font-medium text-zinc-200/90">Likes</div>
             </button>
           </div>
 
           {/* Profile Content Tabs: Posts, Videos, Reposts, Likes, Private, Saved */}
-          <div className="border-b border-white/10 mt-1">
+          <div className="border-b border-white/10 mt-2">
             <div
               role="tablist"
               aria-label="Profile content sections"
@@ -601,23 +625,23 @@ export function ProfileView({
                         onSwitchProfileTab(t.id);
                       }
                     }}
-                    className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
-                      active ? 'text-white' : 'text-zinc-400 hover:text-purple-200'
+                    className={`relative min-w-0 w-full min-h-[64px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
+                      active ? 'text-vybeCyan' : 'text-zinc-300/85 hover:text-white'
                     }`}
                   >
-                    <span className={`flex items-center justify-center ${active ? 'text-vybeCyan' : ''}`}>{t.icon}</span>
+                    <span className={`flex items-center justify-center ${active ? 'text-vybeCyan' : 'text-zinc-200'}`}>{t.icon}</span>
                     <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
                       {t.label}
                     </span>
                     <span
-                      className={`text-[9px] sm:text-[10px] font-mono tabular-nums leading-none ${
-                        active ? 'text-vybeCyan' : 'text-zinc-400'
+                      className={`text-[10px] font-mono font-bold tabular-nums leading-none ${
+                        active ? 'text-vybeCyan' : 'text-zinc-300'
                       }`}
                     >
                       {t.count}
                     </span>
                     {active && (
-                      <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_55%,#FF2A85_100%)] shadow-[0_0_10px_rgba(0,240,255,0.5)]" />
+                      <span className="absolute bottom-0 left-1 right-1 h-[3px] rounded-full bg-vybeCyan shadow-[0_0_12px_rgba(0,240,255,0.75)]" />
                     )}
                   </button>
                 );

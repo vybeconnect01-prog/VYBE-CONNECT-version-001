@@ -13421,6 +13421,8 @@ export default function App() {
               onOpenWatchHistory={handleOpenWatchHistoryModal}
               watchHistoryCount={watchHistoryTotal}
               onOpenHub={() => setMobileHubOpen(true)}
+              unreadNotificationsCount={unreadNotificationsCount}
+              onOpenNotifications={handleOpenSystemNotifications}
               onOpenSearch={() => {
                 setSearchInitialFilter('all');
                 setGlobalSearchOpen((s) => !s);
@@ -13904,19 +13906,22 @@ export default function App() {
         {/* Compact 5-Destination Mobile Bottom Navigation Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden relative z-40 min-h-[58px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
+          className="lg:hidden relative z-40 min-h-[62px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#0B0B14]/96 backdrop-blur-xl border-t border-white/10 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
         >
           <button
             type="button"
             onClick={() => setActiveSection('home')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'home'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <Home className="w-4 h-4 shrink-0" />
+            <Home className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-bold leading-tight truncate">Feed</span>
+            {activeSection === 'home' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13924,14 +13929,17 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('discover')}
             onTouchStart={() => preloadSectionChunk('discover')}
             onClick={() => setActiveSection('discover')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'discover' || activeSection === 'recommendations'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <Compass className="w-4 h-4 shrink-0" />
+            <Compass className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Discover</span>
+            {(activeSection === 'discover' || activeSection === 'recommendations') && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13943,11 +13951,11 @@ export default function App() {
               setCreateModalOpen(true);
             }}
             aria-label="Create Vybe"
-            className="group flex items-center justify-center w-full min-h-[44px] cursor-pointer"
+            className="group flex items-center justify-center w-full min-h-[48px] cursor-pointer"
           >
-            <div className="flex items-center justify-center w-10 sm:w-12 h-8 rounded-xl vybe-gradient-bg active:scale-90 transition shadow-md">
-              <div className="w-[34px] sm:w-[44px] h-[26px] sm:h-[28px] rounded-[9px] bg-obsidian flex items-center justify-center group-hover:bg-obsidian/80 transition">
-                <Plus className="w-4.5 h-4.5 text-white stroke-[2.8]" />
+            <div className="flex items-center justify-center w-12 sm:w-14 h-9 rounded-2xl p-[2.5px] bg-[linear-gradient(135deg,#FF2A85_0%,#8B2CF5_52%,#00E5FF_100%)] active:scale-90 transition shadow-[0_0_18px_rgba(160,32,240,0.45),0_0_12px_rgba(0,229,255,0.22)]">
+              <div className="w-full h-full rounded-[13.5px] bg-[#0B0B14] flex items-center justify-center group-hover:bg-[#131026] transition">
+                <Plus className="w-5 h-5 text-white stroke-[2.8]" />
               </div>
             </div>
           </button>
@@ -13957,10 +13965,10 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('inbox')}
             onTouchStart={() => preloadSectionChunk('inbox')}
             onClick={() => handleOpenChatInbox()}
-            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'inbox'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
             {unreadNotificationsCount > 0 && (
@@ -13971,8 +13979,11 @@ export default function App() {
                 {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
               </span>
             )}
-            <MessageCircle className="w-4 h-4 shrink-0" />
+            <MessageCircle className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Chat</span>
+            {activeSection === 'inbox' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13980,14 +13991,17 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('profile')}
             onTouchStart={() => preloadSectionChunk('profile')}
             onClick={() => setActiveSection('profile')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'profile'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <User className="w-4 h-4 shrink-0" />
+            <User className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Profile</span>
+            {activeSection === 'profile' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
         </nav>
       </div>
