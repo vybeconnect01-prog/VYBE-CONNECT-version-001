@@ -95,17 +95,37 @@ function main() {
   assert.match(css, /\.feed-snap-container\s*\{[^}]*touch-action:\s*pan-y/s);
   assert.match(css, /\.feed-snap-item\s*\{[^}]*scroll-snap-stop:\s*always/s);
   assert.match(css, /\.feed-snap-item\s*\{[^}]*touch-action:\s*pan-y/s);
+  assert.match(css, /#root\s*\{[^}]*overflow:\s*hidden/s);
+  assert.match(css, /#root\s*\{[^}]*overscroll-behavior-x:\s*none/s);
+  assert.match(css, /#root\s*\{[^}]*overscroll-behavior-y:\s*none/s);
 
   const feedViewSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/FeedView.tsx'), 'utf8');
   assert.ok(feedViewSrc.includes("useState<'latest' | 'top'>('latest')"), 'Trending must default to latest (newest-first)');
   assert.ok(feedViewSrc.includes('Math.abs(dx) > Math.abs(dy)'), 'Touch drag must ignore horizontal swipes');
   assert.ok(feedViewSrc.includes('Latest') && feedViewSrc.includes('Top Engaged'), 'Trending must keep both Latest and Top Engaged modes');
-  assert.ok(!feedViewSrc.includes("e.key === 'ArrowLeft'") && !feedViewSrc.includes("e.key === 'ArrowRight'"), 'Horizontal arrow keys must not switch feed videos');
+  const globalKeyStart = feedViewSrc.indexOf('const handleKeyDown = (e: KeyboardEvent) => {');
+  assert.ok(globalKeyStart !== -1, 'FeedView must attach global vertical keyboard handler');
+  const globalKeyBlock = feedViewSrc.slice(globalKeyStart, globalKeyStart + 1200);
+  assert.ok(!globalKeyBlock.includes('ArrowLeft') && !globalKeyBlock.includes('ArrowRight'), 'Horizontal arrow keys must not switch feed videos');
+  assert.ok(globalKeyBlock.includes("e.key === 'ArrowDown'") && globalKeyBlock.includes("e.key === 'ArrowUp'"), 'Vertical arrow keys must step feed videos');
+  assert.ok(globalKeyBlock.includes("e.key === ' '") && globalKeyBlock.includes("e.key === 'm'"), 'Space and M shortcuts must control pause and mute');
   assert.ok(feedViewSrc.includes('overflow-x-hidden overscroll-x-none touch-pan-y'));
+  assert.ok(feedViewSrc.includes('isTrendingHeader'), 'Top overlays must shift below Trending Latest/Top Engaged bar');
+  assert.ok(feedViewSrc.includes('data-testid="feed-video-progress"'), 'Active videos must render bottom progress bar/scrubber');
+  assert.ok(feedViewSrc.includes('data-testid="feed-post-more-menu"'), 'Post options menu must be wired outside right action rail');
+  assert.ok(feedViewSrc.includes('data-sentinel-slide="load-more"'), 'Load More sentinel must pause departing video cleanly');
+  assert.ok(feedViewSrc.includes("containerRef.current?.scrollTo({ top: 0, behavior: 'auto' })"), 'Jump to top on new Vybes must avoid intermediate autoplay churn');
+  assert.ok(feedViewSrc.includes('data-testid="feed-video-error"') && feedViewSrc.includes('bg-black/75 p-6 text-center touch-pan-y'), 'Failed video overlay must allow vertical swipe scrolling');
+  assert.ok(!feedViewSrc.includes('setSectionPausedState(resolvedScope, bestId, false)'), 'Scrolling back to a video must preserve its own paused state');
+  assert.ok(feedViewSrc.includes('lastTapRef') && feedViewSrc.includes('triggerDoubleTapHeart'), 'Double-tap to like must work on Android touch devices even if dblclick is suppressed');
 
   const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.ok(appSrc.includes('comparePostsNewestFirst'), 'App.tsx must sort feed with numeric UTC comparePostsNewestFirst');
   assert.ok(!appSrc.includes("(b.publishedAt || '').localeCompare(a.publishedAt || '')"), 'App.tsx must not rely on string localeCompare for feed timestamps');
+  assert.ok(
+    appSrc.includes('setSectionActivePostId(activeFeedPlaybackScope, newestIncoming.id)'),
+    'App.tsx must update scoped activePostId when jumping to new incoming Vybes'
+  );
 
   const fsSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/vybeFirestore.ts'), 'utf8');
   assert.ok(fsSrc.includes('comparePostsNewestFirst'), 'vybeFirestore.ts must sort published videos with numeric UTC comparePostsNewestFirst');

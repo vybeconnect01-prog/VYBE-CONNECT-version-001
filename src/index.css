@@ -27,6 +27,9 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: none;
     background-color: #10101B;
     color: #FAFAFA;
     font-family: var(--font-sans);

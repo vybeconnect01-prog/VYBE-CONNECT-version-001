@@ -13034,6 +13034,7 @@ export default function App() {
                       const incoming = pendingNewPosts;
                       setPendingNewPosts([]);
                       feedScrollTopRef.current = 0;
+                      setSectionScrollTop(activeFeedPlaybackScope, 0);
                       setPosts((prev) => {
                         const existingIds = new Set(prev.map((p) => p.id));
                         const freshSorted = incoming
@@ -13043,6 +13044,7 @@ export default function App() {
                       });
                       const newestIncoming = [...incoming].sort(comparePostsNewestFirst)[0];
                       if (newestIncoming?.id) {
+                        setSectionActivePostId(activeFeedPlaybackScope, newestIncoming.id);
                         setActivePostId(newestIncoming.id);
                       }
                     }

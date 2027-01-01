@@ -1,21 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Ban,
   Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
   Disc3,
   Eye,
+  EyeOff,
   Flag,
   Heart,
+  History,
   Lock,
   MessageCircle,
+  MoreHorizontal,
   Music2,
   Play,
   Plus,
   RefreshCw,
   Repeat2,
   Search,
+  Settings2,
   Share2,
   SlidersHorizontal,
   Sparkles,
@@ -211,6 +216,7 @@ interface ManagedFeedVideoProps {
   isActive: boolean;
   isNext?: boolean;
   shouldPreloadNext?: boolean;
+  isTrendingHeader?: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
   videoVolume?: number;
@@ -241,6 +247,21 @@ interface ManagedFeedVideoProps {
 
 const INITIAL_LOAD_TIMEOUT_MS = 12_000;
 const STALL_BUFFER_TIMEOUT_MS = 15_000;
+
+function formatClipTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function escapePostSelectorId(id: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(id);
+  }
+  return id.replace(/["\\]/g, '\\$&');
+}
 
 async function diagnoseVideoLoadError(
   resolvedUrl: string | null,
@@ -305,6 +326,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActive,
   isNext = false,
   shouldPreloadNext = false,
+  isTrendingHeader = false,
   isPaused,
   soundEnabled,
   videoVolume = 1,
@@ -366,6 +388,12 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   } | null>(null);
   const [stallCount, setStallCount] = useState(0);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [progressCurrentSec, setProgressCurrentSec] = useState(0);
+  const [progressDurationSec, setProgressDurationSec] = useState(0);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubPreviewSec, setScrubPreviewSec] = useState<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveWidth = fetchedDims?.width ?? width;
   const effectiveHeight = fetchedDims?.height ?? height;
@@ -574,6 +602,11 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     setQualityMenuOpen(false);
     setFetchedRenditions(null);
     setFetchedDims(null);
+    setProgressCurrentSec(0);
+    setProgressDurationSec(0);
+    setIsScrubbing(false);
+    setScrubPreviewSec(null);
+    isScrubbingRef.current = false;
     const saved = getSectionPlaybackTimestamp(playbackScope, postId);
     initialSeekPendingRef.current = saved > 0.25 ? saved : 0;
     hasAppliedInitialSeekRef.current = false;
@@ -1003,6 +1036,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             const el = e.currentTarget;
             applyInitialPlaybackTimestamp(el);
             if (Number.isFinite(el.duration) && el.duration > 0) {
+              setProgressDurationSec(el.duration);
+              setProgressCurrentSec(Number.isFinite(el.currentTime) ? el.currentTime : 0);
               clearWatchdog();
             }
             if (el.readyState >= 2) {
@@ -1088,6 +1123,12 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             if (isPaused || !isActive) return;
             const cur = e.currentTarget.currentTime;
             const dur = e.currentTarget.duration;
+            if (!isScrubbingRef.current && Number.isFinite(cur) && cur >= 0) {
+              setProgressCurrentSec(cur);
+            }
+            if (Number.isFinite(dur) && dur > 0 && Math.abs(dur - progressDurationSec) > 0.25) {
+              setProgressDurationSec(dur);
+            }
             if (hasAppliedInitialSeekRef.current && cur > 0) {
               setSectionPlaybackTimestamp(playbackScope, postId, cur);
             }
@@ -1265,7 +1306,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         <div
           data-testid="feed-video-error"
           onClick={(e) => e.stopPropagation()}
-          className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/75 p-6 text-center"
+          className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/75 p-6 text-center touch-pan-y"
         >
           <p className="text-xs font-bold text-white max-w-[260px] mb-3 leading-relaxed">
             {videoError}
@@ -1316,7 +1357,11 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             }
           }}
           aria-label="Tap to unmute video"
-          className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] right-3 z-25 px-3 py-1.5 rounded-full bg-black/70 border border-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-lg"
+          className={`absolute right-3 z-25 px-3 py-1.5 rounded-full bg-black/70 border border-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-lg ${
+            isTrendingHeader
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
         >
           <VolumeX className="w-3.5 h-3.5 text-vybeCyan" />
           <span>Tap for sound</span>
@@ -1328,7 +1373,11 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           onDoubleClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           className={`absolute right-3 z-25 flex flex-col items-end ${
-            (autoplayMuted || !soundEnabled) && !isPaused
+            isTrendingHeader
+              ? (autoplayMuted || !soundEnabled) && !isPaused
+                ? 'top-[max(160px,calc(env(safe-area-inset-top)+156px))]'
+                : 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : (autoplayMuted || !soundEnabled) && !isPaused
               ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
               : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
           }`}
@@ -1412,6 +1461,141 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           )}
         </div>
       )}
+      {isActive && !videoError && resolvedSrc && progressDurationSec > 0.25 && (
+        <div
+          data-testid="feed-video-progress"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute inset-x-0 bottom-0 z-25 px-3 pt-4 pb-1 select-none touch-none"
+        >
+          {isScrubbing && scrubPreviewSec !== null && (
+            <div className="mb-1.5 flex justify-center pointer-events-none">
+              <span className="px-2.5 py-0.5 rounded-full bg-black/75 border border-white/15 text-[11px] font-mono tabular-nums font-bold text-white backdrop-blur-sm">
+                {formatClipTime(scrubPreviewSec)} / {formatClipTime(progressDurationSec)}
+              </span>
+            </div>
+          )}
+          <div
+            ref={progressBarRef}
+            role="slider"
+            tabIndex={0}
+            aria-label="Video playback progress"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(progressDurationSec)}
+            aria-valuenow={Math.round(scrubPreviewSec ?? progressCurrentSec)}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              const el = videoRef.current;
+              if (!bar || !el || !Number.isFinite(progressDurationSec) || progressDurationSec <= 0) return;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore browsers without pointer capture
+              }
+              const rect = bar.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const targetSec = ratio * progressDurationSec;
+              isScrubbingRef.current = true;
+              setIsScrubbing(true);
+              setScrubPreviewSec(targetSec);
+            }}
+            onPointerMove={(e) => {
+              if (!isScrubbingRef.current) return;
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              if (!bar || progressDurationSec <= 0) return;
+              const rect = bar.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              setScrubPreviewSec(ratio * progressDurationSec);
+            }}
+            onPointerUp={(e) => {
+              if (!isScrubbingRef.current) return;
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              const el = videoRef.current;
+              const finalSec = (() => {
+                if (bar && progressDurationSec > 0) {
+                  const rect = bar.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  return ratio * progressDurationSec;
+                }
+                return scrubPreviewSec ?? progressCurrentSec;
+              })();
+              isScrubbingRef.current = false;
+              setIsScrubbing(false);
+              setScrubPreviewSec(null);
+              if (el && Number.isFinite(finalSec)) {
+                try {
+                  el.currentTime = finalSec;
+                  watchRef.current.lastTime = finalSec;
+                  setProgressCurrentSec(finalSec);
+                  setSectionPlaybackTimestamp(playbackScope, postId, finalSec);
+                } catch {
+                  // ignore non-seekable streams
+                }
+              }
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+            onPointerCancel={() => {
+              isScrubbingRef.current = false;
+              setIsScrubbing(false);
+              setScrubPreviewSec(null);
+            }}
+            onKeyDown={(e) => {
+              const el = videoRef.current;
+              if (!el || progressDurationSec <= 0) return;
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                const delta = e.key === 'ArrowRight' ? 5 : -5;
+                const target = Math.max(0, Math.min(progressDurationSec, el.currentTime + delta));
+                try {
+                  el.currentTime = target;
+                  watchRef.current.lastTime = target;
+                  setProgressCurrentSec(target);
+                  setSectionPlaybackTimestamp(playbackScope, postId, target);
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            className={`relative w-full flex items-center cursor-pointer transition-all ${
+              isScrubbing ? 'h-4' : 'h-2 hover:h-3'
+            }`}
+          >
+            <div className="relative w-full h-[2.5px] rounded-full bg-white/25 overflow-visible">
+              <div
+                className="h-full rounded-full bg-vybeCyan"
+                style={{
+                  width: `${Math.max(
+                    0,
+                    Math.min(100, ((scrubPreviewSec ?? progressCurrentSec) / progressDurationSec) * 100)
+                  )}%`,
+                }}
+              />
+              <span
+                aria-hidden="true"
+                className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full bg-white shadow transition-opacity ${
+                  isScrubbing ? 'w-3 h-3 opacity-100' : 'w-2 h-2 opacity-0 hover:opacity-100'
+                }`}
+                style={{
+                  left: `${Math.max(
+                    0,
+                    Math.min(100, ((scrubPreviewSec ?? progressCurrentSec) / progressDurationSec) * 100)
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 });
@@ -1423,6 +1607,8 @@ interface FeedPostSlideProps {
   distanceFromActive: number;
   isNext?: boolean;
   shouldPreloadNext?: boolean;
+  isTrendingHeader?: boolean;
+  isSentinelActive?: boolean;
   onFirstFrameReady?: (postId: string) => void;
   isPaused: boolean;
   soundEnabled: boolean;
@@ -1476,6 +1662,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   distanceFromActive,
   isNext = false,
   shouldPreloadNext = false,
+  isTrendingHeader = false,
+  isSentinelActive = false,
   onFirstFrameReady,
   isPaused,
   soundEnabled,
@@ -1505,6 +1693,11 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onOpenMusic,
   onToggleSound,
   onReportVideo,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
   onHashtagClick,
   onPromoteVideo,
   getAuthToken,
@@ -1514,9 +1707,37 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onRecoveredMediaUrl,
 }: FeedPostSlideProps) {
   const [volumeSliderOpen, setVolumeSliderOpen] = useState(false);
+  const [postMenuOpen, setPostMenuOpen] = useState(false);
   const [slideAutoplayMuted, setSlideAutoplayMuted] = useState(false);
-  const isActive = distanceFromActive === 0;
+  const postMenuRef = useRef<HTMLDivElement | null>(null);
+  const isActive = distanceFromActive === 0 && !isSentinelActive;
   const inMediaWindow = distanceFromActive <= 1;
+
+  useEffect(() => {
+    if (!isActive && postMenuOpen) {
+      setPostMenuOpen(false);
+    }
+  }, [isActive, postMenuOpen]);
+
+  useEffect(() => {
+    if (!postMenuOpen) return;
+    const handleOutside = (ev: MouseEvent | TouchEvent) => {
+      if (postMenuRef.current && !postMenuRef.current.contains(ev.target as Node)) {
+        setPostMenuOpen(false);
+      }
+    };
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPostMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [postMenuOpen]);
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
   const resolvedCreatorAvatarUrl = post.isMine
     ? currentUserAvatarUrl || post.authorAvatarUrl
@@ -1580,6 +1801,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               isActive={isActive}
               isNext={isNext}
               shouldPreloadNext={shouldPreloadNext}
+              isTrendingHeader={isTrendingHeader}
               isPaused={isPaused}
               soundEnabled={soundEnabled}
               videoVolume={post.videoVolume}
@@ -1664,7 +1886,13 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
 
       {/* Promoted / Private Badges */}
       {(post.isPromoted || post.isPrivate) && (
-        <div className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] left-3 z-20 flex items-center gap-1.5 pointer-events-none">
+        <div
+          className={`absolute left-3 z-20 flex items-center gap-1.5 pointer-events-none ${
+            isTrendingHeader
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
+        >
           {post.isPromoted && (
             <div className="px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1">
               <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
@@ -1914,6 +2142,132 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           >
             <Flag className="w-3 h-3" />
           </button>
+          <div
+            ref={postMenuRef}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="relative"
+          >
+            <button
+              type="button"
+              data-testid="feed-post-more-button"
+              aria-label={`More options for ${post.handle} video`}
+              aria-expanded={postMenuOpen}
+              onClick={() => setPostMenuOpen((prev) => !prev)}
+              className="p-0.5 text-zinc-300/85 hover:text-vybeCyan transition cursor-pointer"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+            {postMenuOpen && (
+              <div
+                role="menu"
+                data-testid="feed-post-more-menu"
+                className="absolute bottom-7 left-0 z-40 min-w-[196px] rounded-2xl bg-black/92 border border-white/15 backdrop-blur-md shadow-[0_10px_28px_rgba(0,0,0,0.65)] p-1.5 flex flex-col gap-0.5"
+              >
+                {onToggleRepost && !post.isPrivate && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onToggleRepost(post.id);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Repeat2 className={`w-3.5 h-3.5 ${post.reposted ? 'text-vybeCyan' : 'text-zinc-300'}`} />
+                    <span>{post.reposted ? 'Remove repost' : 'Repost'}</span>
+                  </button>
+                )}
+                {!post.isMine && onNotInterestedPost && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onNotInterestedPost(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <EyeOff className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>Not interested</span>
+                  </button>
+                )}
+                {!post.isMine && onHideCreator && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onHideCreator(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <EyeOff className="w-3.5 h-3.5 text-amber-300" />
+                    <span className="truncate">Hide {post.handle}</span>
+                  </button>
+                )}
+                {!post.isMine && onBlockAccount && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onBlockAccount(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span className="truncate">Block {post.handle}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setPostMenuOpen(false);
+                    onReportVideo(post.id);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer transition"
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  <span>Report video</span>
+                </button>
+                {(onOpenDiscoveryPreferences || onOpenWatchHistory) && (
+                  <div className="my-0.5 h-px bg-white/10" />
+                )}
+                {onOpenDiscoveryPreferences && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onOpenDiscoveryPreferences();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Settings2 className="w-3.5 h-3.5 text-vybeCyan" />
+                    <span>Feed preferences</span>
+                  </button>
+                )}
+                {onOpenWatchHistory && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onOpenWatchHistory();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <History className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>Watch history</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         <p className="text-[12px] text-zinc-100 leading-snug mb-1.5 line-clamp-2 max-w-[315px] drop-shadow">
@@ -2121,6 +2475,11 @@ export function FeedView({
   dataSaverEnabled = false,
   onTrackWatchSeconds,
   onCompleteWatch,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
   hasMoreForYou = false,
   loadingMoreForYou = false,
   onLoadMoreForYou,
@@ -2173,6 +2532,8 @@ export function FeedView({
   const viewedPostsRef = useRef<Set<string>>(new Set());
   const lastObservedPostIdRef = useRef<string | null>(null);
   const tapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ postId: string; at: number } | null>(null);
+  const lastDoubleTapAtRef = useRef<number>(0);
   const restoredScrollRef = useRef(false);
   const pullStartYRef = useRef<number | null>(null);
   const pullStartXRef = useRef<number | null>(null);
@@ -2189,6 +2550,7 @@ export function FeedView({
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const [unavailableVideos, setUnavailableVideos] = useState<Record<string, boolean>>({});
   const [readyVideoPostId, setReadyVideoPostId] = useState<string | null>(null);
+  const [isSentinelVisible, setIsSentinelVisible] = useState(false);
   const handleFirstFrameReady = useCallback((postId: string) => {
     setReadyVideoPostId((prev) => (prev === postId ? prev : postId));
   }, []);
@@ -2492,7 +2854,7 @@ export function FeedView({
     const container = containerRef.current;
     if (!container) return;
     const target = container.querySelector<HTMLElement>(
-      `[data-post-id="${activePostId}"]`
+      `[data-post-id="${escapePostSelectorId(activePostId)}"]`
     );
     if (target) {
       target.scrollIntoView({ behavior: 'auto' });
@@ -2514,10 +2876,21 @@ export function FeedView({
 
   useEffect(() => {
     return () => {
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
       setActiveFeedVideoId(null);
       stopAllPlayback();
     };
   }, []);
+
+  useEffect(() => {
+    if (tapTimerRef.current) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+  }, [activePostId, feedMode]);
 
   useEffect(() => {
     if (feedMode === 'live') return;
@@ -2525,13 +2898,19 @@ export function FeedView({
     if (!container) return;
 
     const items = container.querySelectorAll<HTMLElement>('[data-post-id]');
-    if (items.length === 0) return;
+    const sentinel = container.querySelector<HTMLElement>('[data-sentinel-slide="load-more"]');
+    if (items.length === 0 && !sentinel) return;
 
     const ratios = new Map<string, number>();
+    let sentinelRatio = 0;
 
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
+          if (entry.target.getAttribute('data-sentinel-slide') === 'load-more') {
+            sentinelRatio = entry.isIntersecting ? entry.intersectionRatio : 0;
+            continue;
+          }
           const id = entry.target.getAttribute('data-post-id');
           if (!id) continue;
           if (entry.isIntersecting) {
@@ -2539,6 +2918,12 @@ export function FeedView({
           } else {
             ratios.delete(id);
           }
+        }
+
+        if (sentinelRatio >= 0.55) {
+          setIsSentinelVisible(true);
+          setActiveFeedVideoId(null);
+          return;
         }
 
         let bestId: string | null = null;
@@ -2551,14 +2936,9 @@ export function FeedView({
         });
 
         if (bestId && bestRatio >= 0.55) {
+          setIsSentinelVisible(false);
           if (bestId !== lastObservedPostIdRef.current) {
             lastObservedPostIdRef.current = bestId;
-            setSectionPausedState(resolvedScope, bestId, false);
-            setPausedPosts((prev) => {
-              const key = `${resolvedScope}:${bestId}`;
-              if (!prev[key]) return prev;
-              return { ...prev, [key]: false };
-            });
             setActiveFeedVideoId(bestId, resolvedScope);
             onActivePostChange(bestId);
           }
@@ -2571,11 +2951,13 @@ export function FeedView({
     );
 
     items.forEach((el) => observer.observe(el));
+    if (sentinel) observer.observe(sentinel);
     return () => {
       ratios.clear();
+      setIsSentinelVisible(false);
       observer.disconnect();
     };
-  }, [feedMode, resolvedScope, visiblePostIdsKey, onActivePostChange]);
+  }, [feedMode, resolvedScope, visiblePostIdsKey, hasMoreForYou, onActivePostChange]);
 
   const scrollByStep = useCallback(
     (direction: -1 | 1) => {
@@ -2592,7 +2974,7 @@ export function FeedView({
       const nextPost = visiblePosts[nextIndex];
       if (nextPost) {
         const target = container.querySelector<HTMLElement>(
-          `[data-post-id="${nextPost.id}"]`
+          `[data-post-id="${escapePostSelectorId(nextPost.id)}"]`
         );
         target?.scrollIntoView({ behavior: 'smooth' });
       }
@@ -2603,31 +2985,51 @@ export function FeedView({
   useEffect(() => {
     if (feedMode === 'live') return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key === 'ArrowDown') {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) return;
+      if (e.key === 'ArrowDown' || e.key === 'j' || e.key === 'J') {
         e.preventDefault();
         scrollByStep(1);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         scrollByStep(-1);
+      } else if ((e.key === ' ' || e.key === 'k' || e.key === 'K') && activePostId && !isSentinelVisible) {
+        if (tag === 'BUTTON' || tag === 'A') return;
+        e.preventDefault();
+        const scopedKey = `${resolvedScope}:${activePostId}`;
+        setPausedPosts((prev) => {
+          const current =
+            prev[scopedKey] !== undefined
+              ? Boolean(prev[scopedKey])
+              : getSectionPausedState(resolvedScope, activePostId);
+          const next = !current;
+          setSectionPausedState(resolvedScope, activePostId, next);
+          return { ...prev, [scopedKey]: next };
+        });
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        unlockInAppAudioSync();
+        onToggleSound();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [feedMode, scrollByStep]);
+  }, [feedMode, scrollByStep, activePostId, isSentinelVisible, resolvedScope, onToggleSound]);
 
-  const handleStageDoubleClick = useCallback(
-    (e: React.MouseEvent<HTMLElement>, postId: string) => {
-      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+  const triggerDoubleTapHeart = useCallback(
+    (currentTarget: HTMLElement, clientX: number, clientY: number, postId: string) => {
+      const now = Date.now();
+      if (now - lastDoubleTapAtRef.current < 320) return;
+      lastDoubleTapAtRef.current = now;
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const burstId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const rect = currentTarget.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const burstId = `${now}-${Math.random().toString(36).slice(2, 6)}`;
 
       setBursts((prev) => ({
         ...prev,
@@ -2645,15 +3047,32 @@ export function FeedView({
     [onDoubleTapLike]
   );
 
+  const handleStageDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>, postId: string) => {
+      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+      lastTapRef.current = null;
+      triggerDoubleTapHeart(e.currentTarget, e.clientX, e.clientY, postId);
+    },
+    [triggerDoubleTapHeart]
+  );
+
   const handleStageSingleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>, postId: string) => {
       if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+      const now = Date.now();
+      const prevTap = lastTapRef.current;
+      if (prevTap && prevTap.postId === postId && now - prevTap.at < 260) {
+        lastTapRef.current = null;
+        triggerDoubleTapHeart(e.currentTarget, e.clientX, e.clientY, postId);
+        return;
+      }
+      lastTapRef.current = { postId, at: now };
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
-        return;
       }
       tapTimerRef.current = window.setTimeout(() => {
+        lastTapRef.current = null;
         const scopedKey = `${resolvedScope}:${postId}`;
         setPausedPosts((prev) => {
           const current =
@@ -2665,9 +3084,9 @@ export function FeedView({
           return { ...prev, [scopedKey]: next };
         });
         tapTimerRef.current = null;
-      }, 220);
+      }, 240);
     },
-    [resolvedScope]
+    [resolvedScope, triggerDoubleTapHeart]
   );
 
   const handleMediaError = useCallback((postId: string) => {
@@ -2729,7 +3148,7 @@ export function FeedView({
   ];
 
   return (
-    <section className="relative w-full h-full bg-obsidian overflow-hidden">
+    <section className="relative w-full h-full bg-obsidian overflow-hidden overscroll-x-none touch-pan-y">
       <input
         ref={musicUploadInputRef}
         type="file"
@@ -2739,7 +3158,7 @@ export function FeedView({
         aria-label="Upload music from your phone"
       />
       {/* Floating Transparent Home Feed Header (no dark container backdrop) */}
-      <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none">
+      <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none touch-pan-y overscroll-x-none">
         {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search & Friends */}
         <div className="flex items-center justify-between gap-2 pb-1">
           <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
@@ -2863,12 +3282,22 @@ export function FeedView({
             pullDistance={pullDistance}
             isRefreshing={isRefreshing}
             label="feed"
-            className="!top-[max(84px,calc(env(safe-area-inset-top)+78px))] !z-30"
+            className={
+              feedMode === 'trending'
+                ? '!top-[max(122px,calc(env(safe-area-inset-top)+118px))] !z-30'
+                : '!top-[max(84px,calc(env(safe-area-inset-top)+78px))] !z-30'
+            }
           />
         )}
 
         {feedMode !== 'live' && refreshError && (
-          <div className="absolute top-[max(86px,calc(env(safe-area-inset-top)+80px))] inset-x-3 z-30 flex justify-center">
+          <div
+            className={`absolute inset-x-3 z-30 flex justify-center ${
+              feedMode === 'trending'
+                ? 'top-[max(124px,calc(env(safe-area-inset-top)+120px))]'
+                : 'top-[max(86px,calc(env(safe-area-inset-top)+80px))]'
+            }`}
+          >
             <div
               role="alert"
               className={`max-w-sm w-full px-3.5 py-2.5 rounded-2xl border backdrop-blur-md text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)] ${VYBE_STATUS_TONES.error}`}
@@ -2901,12 +3330,18 @@ export function FeedView({
         )}
 
         {feedMode !== 'live' && !isRefreshing && !refreshError && newVybesCount > 0 && onRefreshNewVybes && (
-          <div className="absolute top-[max(76px,calc(env(safe-area-inset-top)+72px))] left-1/2 -translate-x-1/2 z-30">
+          <div
+            className={`absolute left-1/2 -translate-x-1/2 z-30 ${
+              feedMode === 'trending'
+                ? 'top-[max(120px,calc(env(safe-area-inset-top)+116px))]'
+                : 'top-[max(76px,calc(env(safe-area-inset-top)+72px))]'
+            }`}
+          >
             <button
               type="button"
               onClick={() => {
                 onRefreshNewVybes();
-                containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                containerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
               }}
               className="px-4 py-1.5 rounded-full bg-vybeCyan text-obsidian font-display font-extrabold text-[11px] shadow-[0_6px_22px_rgba(0,240,255,0.45)] inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 active:scale-95 transition"
             >
@@ -3052,6 +3487,8 @@ export function FeedView({
                   distanceFromActive={Math.abs(idx - activeIndex)}
                   isNext={idx === activeIndex + 1}
                   shouldPreloadNext={idx === activeIndex + 1 && readyVideoPostId === activePostId}
+                  isTrendingHeader={feedMode === 'trending'}
+                  isSentinelActive={isSentinelVisible}
                   onFirstFrameReady={handleFirstFrameReady}
                   isPaused={externalPaused || isPostPausedInScope(post.id)}
                   soundEnabled={soundEnabled}
@@ -3085,6 +3522,11 @@ export function FeedView({
                   onOpenMusic={handleOpenMusic}
                   onToggleSound={onToggleSound}
                   onReportVideo={handleReportVideo}
+                  onNotInterestedPost={onNotInterestedPost}
+                  onHideCreator={onHideCreator}
+                  onBlockAccount={onBlockAccount}
+                  onOpenDiscoveryPreferences={onOpenDiscoveryPreferences}
+                  onOpenWatchHistory={onOpenWatchHistory}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
                   showOwnPremiumBadge={showOwnPremiumBadge}
@@ -3095,7 +3537,10 @@ export function FeedView({
               ))
             )}
             {feedMode === 'foryou' && visiblePosts.length > 0 && hasMoreForYou && onLoadMoreForYou && (
-              <div className="feed-snap-item flex flex-col items-center justify-center p-6 text-center bg-obsidian">
+              <div
+                data-sentinel-slide="load-more"
+                className="feed-snap-item flex flex-col items-center justify-center p-6 text-center bg-obsidian"
+              >
                 <Sparkles className="w-8 h-8 text-vybeCyan mb-2" />
                 <h3 className="font-display font-bold text-base text-white">
                   Load More Personalized Vybes
