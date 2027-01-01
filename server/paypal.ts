@@ -100,12 +100,15 @@ export function inspectPayPalConfig(
     cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_ID) &&
       cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_SECRET)
   );
+  const isProdEnv =
+    (env.APP_ENV || '').trim().toLowerCase() === 'production' ||
+    (env.NODE_ENV || '').trim().toLowerCase() === 'production';
   const resolvedMode: 'sandbox' | 'live' =
     explicitMode === 'live'
       ? 'live'
       : explicitMode === 'sandbox'
       ? 'sandbox'
-      : env.NODE_ENV === 'production' && !hasSandboxOverride
+      : isProdEnv && !hasSandboxOverride
       ? 'live'
       : 'sandbox';
 

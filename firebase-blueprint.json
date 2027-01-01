@@ -245,6 +245,25 @@
       },
       "required": ["threadId", "senderUid", "senderHandle", "text", "messageType", "createdAt"]
     },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "Ephemeral 24-hour photo, video, audio, or text status update.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "authorHandle": { "type": "string", "maxLength": 40 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 2000 },
+        "isOfficialAccount": { "type": "boolean" },
+        "type": { "type": "string", "enum": ["image", "video", "audio", "text"] },
+        "mediaUrl": { "type": "string", "maxLength": 2000 },
+        "caption": { "type": "string", "maxLength": 500 },
+        "bgColor": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "type", "createdAt", "expiresAt"]
+    },
     "LiveStreamSession": {
       "title": "LiveStreamSession",
       "description": "Creator-led one-to-many live broadcast.",
@@ -611,6 +630,10 @@
     "/users/{userId}/savedSounds/{soundId}": {
       "schema": { "$ref": "#/entities/SavedSound" },
       "description": "Private owner-only saved sounds library keyed by sound ID."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "Ephemeral 24-hour photo, video, audio, and text status updates."
     }
   }
 }

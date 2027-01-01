@@ -3997,8 +3997,13 @@ export function InboxView({
                 createdAt: saved.createdAtMs,
                 viewed: false,
               };
-            } catch {
-              onShowToast?.('Could not upload status right now. Please try again.', '⚠️');
+            } catch (err) {
+              const msg =
+                err instanceof Error &&
+                /50 MB|Unsupported status file/i.test(err.message)
+                  ? err.message
+                  : 'Could not upload status right now. Please try again.';
+              onShowToast?.(msg, '⚠️');
               return null;
             }
           }}

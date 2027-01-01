@@ -216,9 +216,14 @@ export function WhatsAppStatusRow({
     if (!file) return;
     setCreateMenuOpen(false);
 
+    const mime = (file.type || '').toLowerCase();
+    const lowerName = (file.name || '').toLowerCase();
     let type: 'image' | 'video' | 'audio' = 'image';
-    if (file.type.startsWith('video')) type = 'video';
-    else if (file.type.startsWith('audio')) type = 'audio';
+    if (mime.startsWith('video') || /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(lowerName)) {
+      type = 'video';
+    } else if (mime.startsWith('audio') || /\.(mp3|m4a|wav|aac|ogg|opus)$/i.test(lowerName)) {
+      type = 'audio';
+    }
 
     if (onCreateMediaStatus) {
       setIsUploading(true);

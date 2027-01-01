@@ -22,6 +22,7 @@ import {
   isFirestoreOfflineError,
   OperationType,
 } from './firestoreError';
+import { recordDiagnosticEvent } from './selfHealing';
 import {
   cachedDedupeRequest,
   clearUserScopedPerfCaches,
@@ -2523,7 +2524,8 @@ export async function syncAdminDemoCreditsToFirestore(
         query(
           collection(db, 'transactions'),
           where('uid', '==', uid),
-          where('reference', '==', grant.reference)
+          where('reference', '==', grant.reference),
+          limit(1)
         )
       );
       if (!existingSnap.empty) {
@@ -3002,9 +3004,63 @@ export async function loadActiveStatusesFromFirestore(
       });
     }
     return items;
-  } catch {
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      recordDiagnosticEvent({
+        category: 'firestore',
+        severity: 'warning',
+        component: 'Statuses',
+        message: `list statuses ${error instanceof Error ? error.message : String(error)}`,
+        recoveryStatus: 'detected',
+        recoveryAction: 'status_list_retry_pending',
+      });
+    }
     return [];
   }
+}
+
+const STATUS_EXT_MIME_MAP: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.m4v': 'video/x-m4v',
+  '.3gp': 'video/3gpp',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+};
+const MAX_STATUS_MEDIA_BYTES = 50 * 1024 * 1024;
+const UNSAFE_STATUS_MIME_RE = /^(image\/svg\+xml|text\/html|application\/javascript|text\/javascript|application\/x-sh|application\/x-msdownload)/i;
+
+function resolveSafeStatusContentType(file: File, type: 'image' | 'video' | 'audio'): string {
+  const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (rawMime && UNSAFE_STATUS_MIME_RE.test(rawMime)) {
+    throw new Error('Unsupported status file format.');
+  }
+  const cleanName = (file.name || '').trim().toLowerCase();
+  const dotIdx = cleanName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? cleanName.slice(dotIdx) : '';
+  const inferred = STATUS_EXT_MIME_MAP[ext];
+  const resolved = rawMime && rawMime !== 'application/octet-stream' ? rawMime : inferred || '';
+  if (!resolved) {
+    if (type === 'video') return 'video/mp4';
+    if (type === 'audio') return 'audio/mpeg';
+    return 'image/jpeg';
+  }
+  if (UNSAFE_STATUS_MIME_RE.test(resolved)) {
+    throw new Error('Unsupported status file format.');
+  }
+  return resolved;
 }
 
 export async function createStatusInFirestore(params: {
@@ -3025,14 +3081,15 @@ export async function createStatusInFirestore(params: {
   let mediaUrl = '';
   if (params.file && params.type !== 'text') {
     if (!storage) return null;
+    if (params.file.size <= 0 || params.file.size > MAX_STATUS_MEDIA_BYTES) {
+      throw new Error('Status media must be between 1 byte and 50 MB.');
+    }
+    const contentType = resolveSafeStatusContentType(params.file, params.type);
     const { getDownloadURL, ref: storageRef, uploadBytes } = await import('firebase/storage');
-    const safeName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
-    // Reuses existing authenticated owner Storage rule path: vybe-uploads/{folder}/{userId}/{fileName}
+    const safeName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || `status_${statusId}`;
     const path = `vybe-uploads/statuses/${params.authorUid}/${statusId}_${safeName}`;
     const refObj = storageRef(storage, path);
-    await uploadBytes(refObj, params.file, {
-      contentType: params.file.type || 'application/octet-stream',
-    });
+    await uploadBytes(refObj, params.file, { contentType });
     mediaUrl = await getDownloadURL(refObj);
   }
   const nowMs = Date.now();
