@@ -36,7 +36,7 @@ import {
   createInAppBufferPlayer,
   getPersistedVolume,
   hardenInAppMediaElement,
-  isSameOriginMediaUrl,
+  isInAppDecodableMediaUrl,
   releaseAudioFocus,
   setPersistedVolume,
   subscribeVolumeChange,
@@ -851,7 +851,7 @@ export function SoundsDiscoverView({
           });
         };
 
-        if (isSameOriginMediaUrl(url)) {
+        if (isInAppDecodableMediaUrl(url)) {
           el?.pause();
           usingBufferRef.current = true;
           bufferPlayerRef.current.play({

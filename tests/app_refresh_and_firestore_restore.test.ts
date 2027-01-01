@@ -50,9 +50,9 @@ function run() {
   assert(appSrc.includes('getSectionLabel(activeSection)'), 'App.tsx must pass section labels');
   assert(appSrc.includes('visibilitychange'), 'App.tsx must silently refresh stale content on app resume');
 
-  // 5. Header refresh buttons preserved where requested; removed from Profile header
+  // 5. Header refresh buttons preserved where requested; removed from Profile and restored clean Inbox headers
   assert(!profileSrc.includes('<VybeRefreshButton'), 'ProfileView header must not render refresh icon button');
-  assert(inboxSrc.includes('<VybeRefreshButton'), 'InboxView must include VybeRefreshButton');
+  assert(!inboxSrc.includes('<VybeRefreshButton'), 'InboxView header must match restored clean layout without refresh icon button');
   assert(creatorProfileSrc.includes('<VybeRefreshButton'), 'CreatorProfileView must include VybeRefreshButton');
   assert(soundsSrc.includes('<VybeRefreshButton'), 'SoundsDiscoverView must include VybeRefreshButton');
 

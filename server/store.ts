@@ -5484,6 +5484,50 @@ export function getCreatorEarningsSummary(uid: string, handle: string): Earnings
   };
 }
 
+export function getCreatorClearanceBreakdown(uid: string, handle: string): {
+  holdDays: number;
+  heldForChargebackKes: number;
+  clearedEarningsKes: number;
+  nextClearanceAtIso: string | null;
+} {
+  const db = getSqlDb();
+  const cfg = getEconomyConfig();
+  const holdDays = Math.max(7, Math.min(14, Math.round(Number(cfg.creatorEarningsHoldDays ?? 7))));
+  const cutoffMs = Date.now() - holdDays * 24 * 60 * 60 * 1000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  const normHandle = (handle.startsWith('@') ? handle : `@${handle}`).toLowerCase();
+
+  const heldRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(creator_share_kes), 0) AS held_kes, MIN(created_at) AS oldest_held_at
+       FROM gift_transactions
+       WHERE status = 'completed' AND funding_source = 'purchased'
+         AND (recipient_uid = ? OR lower(recipient_handle) = ?)
+         AND created_at > ?`
+    )
+    .get(uid, normHandle, cutoffIso) as SqlRow | undefined;
+
+  const wallet = ensureServerWallet(uid, handle);
+  const heldForChargebackKes = roundCurrency4(
+    Math.min(wallet.availableEarningsKes, asNum(heldRow?.held_kes, 0))
+  );
+  const clearedEarningsKes = roundCurrency4(
+    Math.max(0, wallet.availableEarningsKes - heldForChargebackKes)
+  );
+  const oldestHeldStr = heldRow?.oldest_held_at ? asStr(heldRow.oldest_held_at) : '';
+  const oldestMs = oldestHeldStr ? Date.parse(oldestHeldStr) : NaN;
+  const nextClearanceAtIso = Number.isFinite(oldestMs)
+    ? new Date(oldestMs + holdDays * 24 * 60 * 60 * 1000).toISOString()
+    : null;
+
+  return {
+    holdDays,
+    heldForChargebackKes,
+    clearedEarningsKes,
+    nextClearanceAtIso,
+  };
+}
+
 export function getCreatorGiftDashboard(uid: string, handle: string): CreatorGiftDashboardData {
   const db = getSqlDb();
   const cfg = getEconomyConfig();
@@ -13784,6 +13828,10 @@ const ALLOWED_PROFILE_EFFECTS = new Set<PremiumProfileEffectId>([
 
 export function normalizeSubscriptionPlanId(raw?: string | null): SubscriptionPlanId {
   const s = String(raw || '').toLowerCase().trim();
+  if (s === 'vybe_black_annual') return 'vybe_black_annual';
+  if (s === 'vybe_black_monthly' || s === 'black') return 'vybe_black_monthly';
+  if (s === 'vybe_pro_annual') return 'vybe_pro_annual';
+  if (s === 'vybe_pro_monthly' || s === 'pro') return 'vybe_pro_monthly';
   if (s === 'vybe_ultra_annual') return 'vybe_ultra_annual';
   if (s === 'vybe_ultra_monthly' || s === 'ultra') return 'vybe_ultra_monthly';
   if (s === 'vybe_elite_annual') return 'vybe_elite_annual';
@@ -14153,6 +14201,14 @@ function computeEntitlementsFromRow(row: SqlRow, planConfig: PremiumPlanConfig):
     earlyAccess: isActive && def.earlyAccess,
     animatedProfileEffects: isActive && def.animatedProfileEffects,
     promotionalToolsLimit: isActive ? def.promotionalToolsLimit : 0,
+    monthlyBoosts: isActive ? def.monthlyBoosts : 0,
+    globalPassport: isActive && def.globalPassport,
+    seeWhoViewed: isActive && def.seeWhoViewed,
+    incognitoMode: isActive && def.incognitoMode,
+    priorityMessaging: isActive && def.priorityMessaging,
+    vipLoungesAccess: isActive && def.vipLoungesAccess,
+    giftablePlusPassesPerMonth: isActive ? def.giftablePlusPassesPerMonth : 0,
+    trialDaysAnnual: def.trialDaysAnnual,
   };
 }
 

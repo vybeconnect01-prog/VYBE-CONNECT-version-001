@@ -12,16 +12,21 @@ import {
   Lock,
   Palette,
   RefreshCw,
-  Shield,
   ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import {
+  A_LA_CARTE_ADDONS,
+  ActiveMembershipTierId,
   DEFAULT_PREMIUM_PLAN_CONFIG,
+  GLOBAL_BILLING_CHANNELS,
+  LOYALTY_PERK_POLICY,
   MEMBERSHIP_TIER_DEFINITIONS,
   PREMIUM_PROFILE_THEMES,
   REGIONAL_DISPLAY_PRICES,
+  RETENTION_SAVE_OFFERS,
+  SMART_TRIAL_POLICY,
   SUPPORTED_DISPLAY_CURRENCIES,
   TIER_ORDER_MAP,
   buildGlobalMembershipPlans,
@@ -71,10 +76,10 @@ const PROFILE_EFFECT_OPTIONS: Array<{
 }> = [
   { id: 'none', label: 'Clean Frame', desc: 'Crisp minimalist border', minTier: 'free' },
   { id: 'pulse_ring', label: 'Halo Ring', desc: 'Subtle cyan/violet aura', minTier: 'plus' },
-  { id: 'amethyst_shimmer', label: 'Amethyst Shimmer', desc: 'Deep purple metallic edge', minTier: 'vip' },
-  { id: 'obsidian_aura', label: 'Obsidian Aura', desc: 'Monochrome contrast halo', minTier: 'vip' },
-  { id: 'platinum_edge', label: 'Platinum Edge', desc: 'Brushed silver metallic rim', minTier: 'elite' },
-  { id: 'gold_shimmer', label: 'Sovereign Gold Aura', desc: 'Animated black & gold ring', minTier: 'ultra' },
+  { id: 'amethyst_shimmer', label: 'Amethyst Shimmer', desc: 'Deep purple metallic edge', minTier: 'pro' },
+  { id: 'obsidian_aura', label: 'Obsidian Aura', desc: 'Monochrome contrast halo', minTier: 'pro' },
+  { id: 'platinum_edge', label: 'Platinum Edge', desc: 'Brushed silver metallic rim', minTier: 'pro' },
+  { id: 'gold_shimmer', label: 'Black VIP Animated Ring', desc: 'Exclusive animated Black & gold ring', minTier: 'black' },
 ];
 
 function formatDateLabel(iso?: string): string {
@@ -95,14 +100,13 @@ function getTierCardClass(tier: MembershipTierId, isCurrent: boolean): string {
       return `bg-gradient-to-b from-[#07161E] via-[#0B0D14] to-[#08080D] border-vybeCyan/45 hover:border-vybeCyan/75${ring} ${
         isCurrent ? 'ring-vybeCyan/70' : ''
       }`;
+    case 'pro':
     case 'vip':
+    case 'elite':
       return `bg-gradient-to-b from-[#170928] via-[#0E0A18] to-[#08080D] border-purple-400/55 hover:border-purple-300/80 shadow-[0_0_28px_rgba(168,85,247,0.16)]${ring} ${
         isCurrent ? 'ring-purple-400/80' : ''
       }`;
-    case 'elite':
-      return `bg-gradient-to-b from-[#181A20] via-[#0E0F14] to-[#07070A] border-zinc-300/45 hover:border-zinc-200/75${ring} ${
-        isCurrent ? 'ring-zinc-300/75' : ''
-      }`;
+    case 'black':
     case 'ultra':
       return `bg-gradient-to-b from-[#1B1406] via-[#0E0B05] to-[#060503] border-[#D4AF37]/65 hover:border-[#F5D76E]/85 shadow-[0_0_32px_rgba(212,175,55,0.18)]${ring} ${
         isCurrent ? 'ring-[#D4AF37]/85' : ''
@@ -118,10 +122,11 @@ function getTierButtonClass(tier: MembershipTierId): string {
   switch (tier) {
     case 'plus':
       return 'bg-vybeCyan text-[#050507] hover:brightness-110';
+    case 'pro':
     case 'vip':
-      return 'bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white hover:brightness-110';
     case 'elite':
-      return 'bg-gradient-to-r from-zinc-200 via-zinc-100 to-zinc-300 text-[#09090B] hover:brightness-105';
+      return 'bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white hover:brightness-110';
+    case 'black':
     case 'ultra':
       return 'bg-gradient-to-r from-[#C99B2E] via-[#F5D76E] to-[#B8860B] text-[#090702] hover:brightness-110';
     default:
@@ -133,10 +138,11 @@ function TierGlyph({ tier, className = 'w-4 h-4' }: { tier: MembershipTierId; cl
   switch (tier) {
     case 'plus':
       return <Sparkles className={`${className} text-vybeCyan`} />;
+    case 'pro':
     case 'vip':
-      return <Crown className={`${className} text-purple-300`} />;
     case 'elite':
-      return <Shield className={`${className} text-zinc-200`} />;
+      return <Crown className={`${className} text-purple-300`} />;
+    case 'black':
     case 'ultra':
       return <Diamond className={`${className} text-[#F5D76E]`} />;
     default:
@@ -281,7 +287,7 @@ export function VybePremiumView({
     return plans.find((p) => p.id === id) || null;
   };
 
-  const getLocalPriceLabel = (tier: Exclude<MembershipTierId, 'free'>, cycle: 'monthly' | 'annual') => {
+  const getLocalPriceLabel = (tier: Exclude<ActiveMembershipTierId, 'free'>, cycle: 'monthly' | 'annual') => {
     const val = REGIONAL_DISPLAY_PRICES[displayCurrency]?.[tier]?.[cycle];
     if (typeof val === 'number') {
       return formatDisplayCurrency(val, displayCurrency);
@@ -687,8 +693,8 @@ export function VybePremiumView({
           <strong className="text-zinc-200">KES (Paystack)</strong> — exact charge is shown before payment confirmation.
         </p>
 
-        {/* 5-Tier Official Membership Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+        {/* 4-Tier Global VIP Membership Grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           {MEMBERSHIP_TIER_DEFINITIONS.map((def) => {
             const isCurrent = activeTier === def.tier && (def.tier === 'free' ? !isEntitled : isEntitled);
             const isHigher = TIER_ORDER_MAP[def.tier] > activeRank;
@@ -717,7 +723,10 @@ export function VybePremiumView({
                           {def.name}
                         </h2>
                       </div>
-                      <p className="text-[11px] text-zinc-400 leading-snug">{def.tagline}</p>
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        {def.subtitle}
+                      </p>
+                      <p className="text-[11px] text-zinc-300 leading-snug">{def.tagline}</p>
                     </div>
                     {def.highlight && !isCurrent && (
                       <span className="px-2 py-0.5 rounded bg-purple-500/25 border border-purple-400/50 text-[9px] font-extrabold uppercase tracking-wider text-purple-200 shrink-0">
@@ -738,29 +747,38 @@ export function VybePremiumView({
                         /{billingCycle === 'annual' ? 'yr' : 'mo'}
                       </span>
                     </div>
-                    {def.tier !== 'free' && displayCurrency !== 'USD' && (
+                    {def.tier !== 'free' && (
                       <div className="text-[10px] font-mono text-zinc-400 tabular-nums">
-                        Ref: ${usdRef.toFixed(2)} USD/{billingCycle === 'annual' ? 'yr' : 'mo'}
+                        {displayCurrency === 'USD'
+                          ? `East Africa PPP: KES ${(billingCycle === 'annual' ? def.annualPriceKesPpp : def.monthlyPriceKesPpp).toLocaleString()}/${billingCycle === 'annual' ? 'yr' : 'mo'}`
+                          : `Global USD: $${usdRef.toFixed(2)}/${billingCycle === 'annual' ? 'yr' : 'mo'}`}
                       </div>
                     )}
                     {def.tier !== 'free' && billingCycle === 'annual' && (
                       <div className="text-[10px] font-semibold text-vybeCyan">
-                        Save 20% vs monthly
+                        ~{def.annualDiscountPercent}% off · {def.trialDaysAnnual}-day free trial
                       </div>
                     )}
                   </div>
 
-                  <ul className="space-y-2 text-[11px] text-zinc-200">
-                    {def.features.map((feat) => (
-                      <li key={feat} className="flex items-start gap-2 leading-snug">
-                        <Check
-                          className="w-3.5 h-3.5 shrink-0 mt-0.5"
-                          style={{ color: def.accentHex }}
-                        />
-                        <span>{feat}</span>
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="space-y-2">
+                    {def.includesPrefix && (
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        {def.includesPrefix}
+                      </div>
+                    )}
+                    <ul className="space-y-2 text-[11px] text-zinc-200">
+                      {def.features.map((feat) => (
+                        <li key={feat} className="flex items-start gap-2 leading-snug">
+                          <Check
+                            className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                            style={{ color: def.accentHex }}
+                          />
+                          <span>{feat}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 </div>
 
                 {def.tier === 'free' ? (
@@ -781,9 +799,11 @@ export function VybePremiumView({
                     )}`}
                   >
                     {isCurrent
-                      ? `Renew ${def.name.replace('VYBE ', '')}`
+                      ? `Renew ${def.name}`
                       : isHigher
-                      ? `Choose ${def.badgeLabel || def.name}`
+                      ? billingCycle === 'annual'
+                        ? `Start ${def.trialDaysAnnual}-Day Trial`
+                        : `Choose ${def.name}`
                       : isLower
                       ? `Schedule ${def.badgeLabel}`
                       : `Upgrade to ${def.badgeLabel}`}
@@ -794,9 +814,89 @@ export function VybePremiumView({
           })}
         </div>
 
-        <p className="text-[11px] text-zinc-500 px-1 leading-relaxed">
-          *Ultra promotional tools include clearly disclosed monthly campaign slot limits for spotlighting your content inside Vybe Connect. Vybe Connect does not guarantee followers, views, earnings, or popularity on any membership tier.
-        </p>
+        {/* À La Carte Add-Ons & Microtransactions */}
+        <div className="rounded-2xl bg-[#0B0B12] border border-white/12 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display font-bold text-base text-white flex items-center gap-2">
+                <Flame className="w-4 h-4 text-vybePink" />
+                <span>À La Carte Add-Ons &amp; Microtransactions</span>
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Optional one-off visibility boosts, priority notes, and event entry passes.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {A_LA_CARTE_ADDONS.map((addon) => (
+              <div
+                key={addon.id}
+                className="rounded-xl bg-black/55 border border-white/10 p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-white">{addon.name}</div>
+                  <div className="text-xs font-mono font-bold text-vybeCyan">{addon.priceLabel}</div>
+                  {addon.bundleLabel && (
+                    <div className="text-[11px] font-mono text-purple-300">{addon.bundleLabel}</div>
+                  )}
+                  <p className="text-[11px] text-zinc-400 leading-relaxed pt-1">
+                    {addon.description}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Global Payment & Retention Policies */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-2xl bg-[#0B0B12] border border-white/12 p-5 space-y-3">
+            <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+              <Globe className="w-4 h-4 text-vybeCyan" />
+              <span>Global Regional Billing (Save 10–15% on Web)</span>
+            </h2>
+            <div className="space-y-2 text-xs">
+              {GLOBAL_BILLING_CHANNELS.map((ch) => (
+                <div
+                  key={ch.region}
+                  className="flex items-center justify-between gap-3 py-1.5 border-b border-white/[0.06] last:border-b-0"
+                >
+                  <div>
+                    <div className="font-semibold text-white">{ch.region}</div>
+                    <div className="text-[11px] text-zinc-400">{ch.methods}</div>
+                  </div>
+                  <span className="text-[10px] font-semibold text-vybeCyan shrink-0">
+                    {ch.webDiscountNote}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-[#0B0B12] border border-white/12 p-5 space-y-3">
+            <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[#F5D76E]" />
+              <span>Smart Trials, Save Flows &amp; Loyalty Perks</span>
+            </h2>
+            <div className="space-y-2.5 text-xs text-zinc-300 leading-relaxed">
+              <div className="rounded-xl bg-black/50 border border-white/8 p-3">
+                <div className="font-bold text-white">7-Day Smart Trial (Annual Only)</div>
+                <p className="text-[11px] text-zinc-400 mt-0.5">{SMART_TRIAL_POLICY.summary}</p>
+              </div>
+              <div className="rounded-xl bg-black/50 border border-white/8 p-3">
+                <div className="font-bold text-white">Save Flows Before Canceling</div>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Choose <strong className="text-zinc-200">Pause for 1–3 months</strong> or{' '}
+                  <strong className="text-zinc-200">50% off next 2 months</strong> anytime before full cancellation.
+                </p>
+              </div>
+              <div className="rounded-xl bg-black/50 border border-white/8 p-3">
+                <div className="font-bold text-white">{LOYALTY_PERK_POLICY.badgeLabel} (6 Months)</div>
+                <p className="text-[11px] text-zinc-400 mt-0.5">{LOYALTY_PERK_POLICY.summary}</p>
+              </div>
+            </div>
+          </div>
+        </div>
 
         {/* Full Feature Comparison Table */}
         <div className="rounded-2xl bg-[#0B0B12] border border-white/12 p-5 overflow-x-auto">
@@ -804,81 +904,65 @@ export function VybePremiumView({
             <BarChart3 className="w-4 h-4 text-vybeCyan" />
             <span>Compare Membership Benefits</span>
           </h2>
-          <table className="w-full min-w-[640px] text-xs text-left border-collapse">
+          <table className="w-full min-w-[600px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-white/10 text-zinc-400">
                 <th className="py-2.5 pr-4 font-semibold">Feature</th>
                 <th className="py-2.5 px-2 font-bold text-zinc-200">Free</th>
                 <th className="py-2.5 px-2 font-bold text-vybeCyan">Plus</th>
-                <th className="py-2.5 px-2 font-bold text-purple-300">VIP</th>
-                <th className="py-2.5 px-2 font-bold text-zinc-100">Elite</th>
-                <th className="py-2.5 px-2 font-bold text-[#F5D76E]">Ultra</th>
+                <th className="py-2.5 px-2 font-bold text-purple-300">Pro</th>
+                <th className="py-2.5 px-2 font-bold text-[#F5D76E]">Black VIP</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8 text-zinc-300">
               <tr>
-                <td className="py-2.5 pr-4">Core Social (Feed, Upload, Chat, Match, Gifts)</td>
-                <td className="py-2.5 px-2">Included</td>
-                <td className="py-2.5 px-2">Included</td>
-                <td className="py-2.5 px-2">Included</td>
-                <td className="py-2.5 px-2">Included</td>
-                <td className="py-2.5 px-2">Included</td>
+                <td className="py-2.5 pr-4">Global Price / East Africa PPP</td>
+                <td className="py-2.5 px-2 font-mono">$0 / KES 0</td>
+                <td className="py-2.5 px-2 font-mono">$7.99 / KES 450</td>
+                <td className="py-2.5 px-2 font-mono">$19.99 / KES 1,200</td>
+                <td className="py-2.5 px-2 font-mono text-[#F5D76E]">$49.99 / KES 3,500</td>
               </tr>
               <tr>
-                <td className="py-2.5 pr-4">Ad Experience</td>
-                <td className="py-2.5 px-2">Standard</td>
-                <td className="py-2.5 px-2">Ad-light</td>
-                <td className="py-2.5 px-2">Ad-light</td>
-                <td className="py-2.5 px-2">Minimal</td>
-                <td className="py-2.5 px-2 text-[#F5D76E]">Ad-free</td>
+                <td className="py-2.5 pr-4">Connections, Swipes &amp; Pings</td>
+                <td className="py-2.5 px-2">Daily cap</td>
+                <td className="py-2.5 px-2">Unlimited</td>
+                <td className="py-2.5 px-2">Unlimited</td>
+                <td className="py-2.5 px-2 text-[#F5D76E]">Unlimited</td>
               </tr>
               <tr>
-                <td className="py-2.5 pr-4">Daily Discover Boosts</td>
-                <td className="py-2.5 px-2 font-mono">1</td>
-                <td className="py-2.5 px-2 font-mono">5</td>
-                <td className="py-2.5 px-2 font-mono">12</td>
-                <td className="py-2.5 px-2 font-mono">25</td>
-                <td className="py-2.5 px-2 font-mono text-[#F5D76E]">50</td>
-              </tr>
-              <tr>
-                <td className="py-2.5 pr-4">Profile Identity &amp; Themes</td>
-                <td className="py-2.5 px-2">Classic</td>
-                <td className="py-2.5 px-2">Cyan + Noir</td>
-                <td className="py-2.5 px-2">Purple Suite</td>
-                <td className="py-2.5 px-2">Dark Metallic</td>
-                <td className="py-2.5 px-2 text-[#F5D76E]">Black &amp; Gold + Animated</td>
-              </tr>
-              <tr>
-                <td className="py-2.5 pr-4">Creator Insights &amp; Analytics</td>
-                <td className="py-2.5 px-2">Basic</td>
-                <td className="py-2.5 px-2">Standard</td>
-                <td className="py-2.5 px-2">Additional</td>
-                <td className="py-2.5 px-2">Advanced</td>
-                <td className="py-2.5 px-2 text-[#F5D76E]">Full Dashboard</td>
-              </tr>
-              <tr>
-                <td className="py-2.5 pr-4">Support Tier</td>
-                <td className="py-2.5 px-2">Standard</td>
-                <td className="py-2.5 px-2">Standard</td>
-                <td className="py-2.5 px-2">Priority</td>
-                <td className="py-2.5 px-2">Priority</td>
-                <td className="py-2.5 px-2 text-[#F5D76E]">Dedicated</td>
-              </tr>
-              <tr>
-                <td className="py-2.5 pr-4">Ultra Community &amp; Early Access</td>
+                <td className="py-2.5 pr-4">Who Viewed / Global Passport / Ad-Free</td>
                 <td className="py-2.5 px-2 text-zinc-600">—</td>
-                <td className="py-2.5 px-2 text-zinc-600">—</td>
-                <td className="py-2.5 px-2 text-zinc-600">—</td>
-                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2">Included</td>
+                <td className="py-2.5 px-2">Included</td>
                 <td className="py-2.5 px-2 text-[#F5D76E]">Included</td>
               </tr>
               <tr>
-                <td className="py-2.5 pr-4">Creator Gift Revenue Split</td>
-                <td className="py-2.5 px-2 font-mono">70 / 30</td>
-                <td className="py-2.5 px-2 font-mono">70 / 30</td>
-                <td className="py-2.5 px-2 font-mono">70 / 30</td>
-                <td className="py-2.5 px-2 font-mono">70 / 30</td>
-                <td className="py-2.5 px-2 font-mono">70 / 30</td>
+                <td className="py-2.5 pr-4">Monthly Boosts (60-min Peak Spike)</td>
+                <td className="py-2.5 px-2 font-mono">0</td>
+                <td className="py-2.5 px-2 font-mono">1 / mo</td>
+                <td className="py-2.5 px-2 font-mono">5 / mo</td>
+                <td className="py-2.5 px-2 font-mono text-[#F5D76E]">10 / mo</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-4">Priority Messaging, Incognito &amp; Deep Analytics</td>
+                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2">Included</td>
+                <td className="py-2.5 px-2 text-[#F5D76E]">Included</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-4">Creator Monetization Unlock</td>
+                <td className="py-2.5 px-2">Gifts (70/30)</td>
+                <td className="py-2.5 px-2">Gifts (70/30)</td>
+                <td className="py-2.5 px-2">Rooms, Tips &amp; Tickets</td>
+                <td className="py-2.5 px-2 text-[#F5D76E]">Lowest Fees</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-4">VIP Lounges, 24/7 Concierge &amp; Giftable Passes</td>
+                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2 text-zinc-600">—</td>
+                <td className="py-2.5 px-2 text-[#F5D76E]">2 Plus passes/mo</td>
               </tr>
             </tbody>
           </table>
@@ -1230,6 +1314,38 @@ export function VybePremiumView({
                   {formatDateLabel(premiumState?.expirationDate)}. Your account will then return to Vybe Free without losing posts, wallet coins, or earnings.
                 </p>
               </div>
+            </div>
+            {/* Save Flows before full cancellation */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                Before you go — Save Options
+              </div>
+              {RETENTION_SAVE_OFFERS.map((offer) => (
+                <div
+                  key={offer.id}
+                  className="rounded-xl bg-black/55 border border-white/10 p-3 flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-xs font-bold text-white">{offer.title}</div>
+                    <p className="text-[10px] text-zinc-400 leading-snug mt-0.5">
+                      {offer.description}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCancelModalOpen(false);
+                      setFeedback({
+                        type: 'ok',
+                        text: `Save offer noted: "${offer.title}". Contact billing support to apply this to your next renewal.`,
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-vybeCyan/15 border border-vybeCyan/40 text-vybeCyan text-[11px] font-bold whitespace-nowrap cursor-pointer hover:bg-vybeCyan/25"
+                  >
+                    {offer.ctaLabel}
+                  </button>
+                </div>
+              ))}
             </div>
             <textarea
               rows={2}

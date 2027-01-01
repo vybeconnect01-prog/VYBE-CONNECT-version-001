@@ -172,7 +172,7 @@ import {
   getSectionActivePostId,
   getSectionScrollTop,
   hardenInAppMediaElement,
-  isSameOriginMediaUrl,
+  isInAppDecodableMediaUrl,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -6927,7 +6927,7 @@ export default function App() {
         { preserveFeedVideo: isVideoPost }
       );
       clearMediaSession();
-      if (isSameOriginMediaUrl(resolvedAudioUrl)) {
+      if (isInAppDecodableMediaUrl(resolvedAudioUrl)) {
         pauseAndReleaseMediaElement(audioEl);
         homeBufferPlayerRef.current.play({
           url: resolvedAudioUrl,

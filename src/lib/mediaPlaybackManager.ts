@@ -510,6 +510,8 @@ export function clearMediaSession(): void {
  * Applies browser attributes and properties that keep video/audio playback strictly inside
  * the app (disables Cast/Remote Playback, Picture-in-Picture, AirPlay, and download chrome).
  */
+const hardenedMediaElements = new WeakSet<HTMLMediaElement>();
+
 export function hardenInAppMediaElement(el: HTMLMediaElement | null | undefined): void {
   if (!el) return;
   try {
@@ -534,6 +536,20 @@ export function hardenInAppMediaElement(el: HTMLMediaElement | null | undefined)
       // ignore
     }
   }
+  if (!hardenedMediaElements.has(el)) {
+    hardenedMediaElements.add(el);
+    const suppressExternalSession = () => {
+      clearMediaSession();
+    };
+    try {
+      el.addEventListener('play', suppressExternalSession, { passive: true });
+      el.addEventListener('playing', suppressExternalSession, { passive: true });
+      el.addEventListener('pause', suppressExternalSession, { passive: true });
+      el.addEventListener('ended', suppressExternalSession, { passive: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 let sharedInAppAudioCtx: AudioContext | null = null;
@@ -552,6 +568,28 @@ export function isSameOriginMediaUrl(rawUrl?: string | null): boolean {
   try {
     const parsed = new URL(url, window.location.origin);
     return parsed.origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true for same-origin media URLs and trusted CORS-enabled Firebase Storage HTTPS URLs
+ * so createInAppBufferPlayer can decode and play audio inside the app via Web Audio API
+ * (preventing Chrome from showing external OS Media Output controls).
+ */
+export function isInAppDecodableMediaUrl(rawUrl?: string | null): boolean {
+  if (isSameOriginMediaUrl(rawUrl)) return true;
+  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'firebasestorage.googleapis.com' ||
+      host.endsWith('.firebasestorage.app')
+    );
   } catch {
     return false;
   }
@@ -812,15 +850,17 @@ export function createInAppBufferPlayer(): InAppBufferPlayer {
       }
     };
     source.start(0, safeOffset);
+    clearMediaSession();
   };
 
   return {
     play: ({ url, offsetSec = 0, loop = false, volume = 0.85, onEnded, onFallback }) => {
       stopInternal();
-      if (!isSameOriginMediaUrl(url)) {
+      if (!isInAppDecodableMediaUrl(url)) {
         onFallback();
         return;
       }
+      clearMediaSession();
       unlockInAppAudioSync();
       const ctx = getOrCreateInAppAudioContext();
       if (!ctx || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') {
@@ -848,7 +888,8 @@ export function createInAppBufferPlayer(): InAppBufferPlayer {
         return;
       }
 
-      void fetch(url)
+      const fetchInit: RequestInit = isSameOriginMediaUrl(url) ? {} : { mode: 'cors' };
+      void fetch(url, fetchInit)
         .then((res) => {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.arrayBuffer();

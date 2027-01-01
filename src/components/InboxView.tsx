@@ -51,15 +51,10 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
-import { VybeRefreshButton } from './VybeRefreshSystem';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
-import {
-  isFakeOrSeededChatThread,
-  isKnownSeededHandle,
-  isKnownSeededUid,
-} from '../utils/chatIntegrity';
+import { isFakeOrSeededChatThread } from '../utils/chatIntegrity';
 import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
   AppSection,
@@ -82,8 +77,10 @@ import {
 import {
   claimAudioFocus,
   clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
   hardenInAppMediaElement,
+  isInAppDecodableMediaUrl,
   releaseAudioFocus,
 } from '../lib/mediaPlaybackManager';
 import {
@@ -100,11 +97,6 @@ import {
   isQuarantinedE2eeMessage,
 } from '../lib/inboxUnread';
 import { VybePremiumBadge } from './VybePremiumBadge';
-import { StatusCreator, StatusSlide, WhatsAppStatusRow } from './WhatsAppStatusRow';
-import {
-  createStatusInFirestore,
-  loadActiveStatusesFromFirestore,
-} from '../lib/vybeFirestore';
 
 export interface ChatMessageAttachmentMeta {
   mediaUrl?: string;
@@ -444,6 +436,8 @@ function VoiceMessagePlayer({
   isMe: boolean;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bufferPlayerRef = useRef(createInAppBufferPlayer());
+  const usingBufferRef = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [total, setTotal] = useState(durationSec ?? 0);
@@ -457,22 +451,37 @@ function VoiceMessagePlayer({
   }, [durationSec]);
 
   useEffect(() => {
+    if (!playing || !usingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      const t = bufferPlayerRef.current.getCurrentTime();
+      const d = bufferPlayerRef.current.getDuration();
+      setElapsed(t);
+      if (Number.isFinite(d) && d > 0) setTotal(d);
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    const onTime = () => setElapsed(el.currentTime || 0);
+    const onTime = () => {
+      if (!usingBufferRef.current) setElapsed(el.currentTime || 0);
+    };
     const onMeta = () => {
-      if (Number.isFinite(el.duration) && el.duration > 0) {
+      if (!usingBufferRef.current && Number.isFinite(el.duration) && el.duration > 0) {
         setTotal(el.duration);
       }
     };
     const onEnd = () => {
       setPlaying(false);
       setElapsed(0);
+      clearMediaSession();
       releaseAudioFocus(focusId);
     };
     const onErr = () => {
       setPlaying(false);
       setAudioFailed(true);
+      clearMediaSession();
       releaseAudioFocus(focusId);
     };
     el.addEventListener('timeupdate', onTime);
@@ -480,6 +489,8 @@ function VoiceMessagePlayer({
     el.addEventListener('ended', onEnd);
     el.addEventListener('error', onErr);
     return () => {
+      usingBufferRef.current = false;
+      bufferPlayerRef.current.stop();
       el.removeEventListener('timeupdate', onTime);
       el.removeEventListener('loadedmetadata', onMeta);
       el.removeEventListener('ended', onEnd);
@@ -488,25 +499,74 @@ function VoiceMessagePlayer({
     };
   }, [safeUrl, focusId]);
 
+  const stopVoicePlayback = () => {
+    usingBufferRef.current = false;
+    bufferPlayerRef.current.stop();
+    const el = audioRef.current;
+    if (el && !el.paused) el.pause();
+    clearMediaSession();
+    setPlaying(false);
+  };
+
   const togglePlay = async () => {
     const el = audioRef.current;
-    if (!el || !safeUrl) return;
+    if (!safeUrl) return;
     try {
       if (playing) {
-        el.pause();
-        setPlaying(false);
+        stopVoicePlayback();
         releaseAudioFocus(focusId);
       } else {
         claimAudioFocus(focusId, () => {
-          if (!el.paused) el.pause();
-          setPlaying(false);
+          stopVoicePlayback();
         });
-        el.volume = getPersistedVolume();
-        await el.play();
-        setPlaying(true);
+        const vol = getPersistedVolume();
+        const fallbackToHtmlAudio = () => {
+          usingBufferRef.current = false;
+          if (!el) {
+            setPlaying(false);
+            setAudioFailed(true);
+            releaseAudioFocus(focusId);
+            return;
+          }
+          clearMediaSession();
+          el.volume = vol;
+          void el
+            .play()
+            .then(() => {
+              clearMediaSession();
+              setPlaying(true);
+            })
+            .catch(() => {
+              setPlaying(false);
+              setAudioFailed(true);
+              releaseAudioFocus(focusId);
+            });
+        };
+
+        if (isInAppDecodableMediaUrl(safeUrl)) {
+          if (el && !el.paused) el.pause();
+          usingBufferRef.current = true;
+          setPlaying(true);
+          bufferPlayerRef.current.play({
+            url: safeUrl,
+            offsetSec: 0,
+            loop: false,
+            volume: vol,
+            onEnded: () => {
+              usingBufferRef.current = false;
+              setPlaying(false);
+              setElapsed(0);
+              clearMediaSession();
+              releaseAudioFocus(focusId);
+            },
+            onFallback: fallbackToHtmlAudio,
+          });
+        } else {
+          fallbackToHtmlAudio();
+        }
       }
     } catch {
-      setPlaying(false);
+      stopVoicePlayback();
       setAudioFailed(true);
       releaseAudioFocus(focusId);
     }
@@ -731,15 +791,28 @@ export function InboxView({
   const [threadFilter, setThreadFilter] = useState<'all' | 'groups' | 'requests'>(
     'all'
   );
+  const [inboxSearchOpen, setInboxSearchOpen] = useState(false);
+  const [inboxSearchQuery, setInboxSearchQuery] = useState('');
+  const inboxSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState('');
   const threadSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [replyText, setReplyText] = useState('');
+  const draftBufferPlayerRef = useRef(createInAppBufferPlayer());
+  const draftUsingBufferRef = useRef(false);
 
   useEffect(() => {
     setThreadSearchOpen(false);
     setThreadSearchQuery('');
   }, [selectedThreadId]);
+
+  useEffect(() => {
+    const player = draftBufferPlayerRef.current;
+    return () => {
+      draftUsingBufferRef.current = false;
+      player.stop();
+    };
+  }, []);
 
   // Media / Document Picker & Upload State
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
@@ -1500,11 +1573,6 @@ export function InboxView({
   );
 
   const seenActivityPopupIdsRef = useRef<Set<string | number>>(new Set());
-  const threadsRefForStatuses = useRef(threads);
-  threadsRefForStatuses.current = threads;
-  const [statusCreators, setStatusCreators] = useState<StatusCreator[]>([]);
-  const [myStatusSlides, setMyStatusSlides] = useState<StatusSlide[]>([]);
-
   // Surface new Activity & New Follower alerts as lightweight non-blocking popups
   useEffect(() => {
     const unread = socialActivity.filter((n) => n.unread);
@@ -1522,66 +1590,20 @@ export function InboxView({
     }
   }, [socialActivity, onShowToast]);
 
-  // Load active 24h statuses from Firestore once per signed-in user session
-  useEffect(() => {
-    if (!uid) return;
-    let cancelled = false;
-    void loadActiveStatusesFromFirestore(80).then((records) => {
-      if (cancelled) return;
-      const currentThreads = threadsRefForStatuses.current;
-      const mine: StatusSlide[] = [];
-      const byAuthor = new Map<string, StatusCreator>();
-      for (const rec of records) {
-        if (isKnownSeededUid(rec.authorUid) || isKnownSeededHandle(rec.authorHandle)) {
-          continue;
-        }
-        const slide: StatusSlide = {
-          id: rec.id,
-          url: rec.mediaUrl || '',
-          type: rec.type,
-          caption: rec.caption,
-          bgColor: rec.bgColor,
-          createdAt: rec.createdAtMs,
-          viewed: false,
-        };
-        if (rec.authorUid === uid) {
-          mine.push(slide);
-        } else {
-          const existing = byAuthor.get(rec.authorUid);
-          if (existing) {
-            existing.slides.push(slide);
-          } else {
-            const matchedThread = currentThreads.find(
-              (t) =>
-                (rec.authorHandle &&
-                  t.handle.toLowerCase() === rec.authorHandle.toLowerCase()) ||
-                (t.peerUid && t.peerUid === rec.authorUid)
-            );
-            byAuthor.set(rec.authorUid, {
-              id: rec.authorUid,
-              threadId: matchedThread?.id,
-              name: rec.authorName,
-              handle: rec.authorHandle,
-              avatar: rec.authorAvatarUrl || '',
-              isOfficialAccount: rec.isOfficialAccount,
-              slides: [slide],
-            });
-          }
-        }
-      }
-      setMyStatusSlides(mine);
-      setStatusCreators(Array.from(byAuthor.values()));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [uid]);
-
+  const normalizedInboxQuery = inboxSearchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
     if (isFakeOrSeededChatThread(t)) return false;
-    if (threadFilter === 'groups') return Boolean(t.isGroup);
-    if (threadFilter === 'requests') return Boolean(t.isRequest);
-    return !t.isRequest;
+    if (threadFilter === 'groups' && !t.isGroup) return false;
+    if (threadFilter === 'requests' && !t.isRequest) return false;
+    if (threadFilter === 'all' && t.isRequest) return false;
+    if (normalizedInboxQuery) {
+      return (
+        t.name.toLowerCase().includes(normalizedInboxQuery) ||
+        t.handle.toLowerCase().includes(normalizedInboxQuery) ||
+        (t.preview || '').toLowerCase().includes(normalizedInboxQuery)
+      );
+    }
+    return true;
   });
 
   const handleOpenThread = (threadId: string) => {
@@ -1623,10 +1645,13 @@ export function InboxView({
   }, [selectedThreadId, activeThread?.messages.length]);
 
   const discardVoiceDraft = () => {
+    draftUsingBufferRef.current = false;
+    draftBufferPlayerRef.current.stop();
     if (draftAudioRef.current) {
       draftAudioRef.current.pause();
       draftAudioRef.current.currentTime = 0;
     }
+    clearMediaSession();
     setIsPlayingDraft(false);
     setDraftPlayTime(0);
     setVoiceDraft((prev) => {
@@ -1923,18 +1948,66 @@ export function InboxView({
     }
   };
 
+  useEffect(() => {
+    if (!isPlayingDraft || !draftUsingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      setDraftPlayTime(draftBufferPlayerRef.current.getCurrentTime());
+    }, 120);
+    return () => window.clearInterval(timer);
+  }, [isPlayingDraft]);
+
   const toggleDraftAudioPlayback = async () => {
     const el = draftAudioRef.current;
-    if (!el || !voiceDraft) return;
+    if (!voiceDraft) return;
     try {
       if (isPlayingDraft) {
-        el.pause();
+        draftUsingBufferRef.current = false;
+        draftBufferPlayerRef.current.stop();
+        if (el) el.pause();
+        clearMediaSession();
         setIsPlayingDraft(false);
       } else {
-        await el.play();
-        setIsPlayingDraft(true);
+        const vol = getPersistedVolume();
+        const fallbackToHtml = () => {
+          draftUsingBufferRef.current = false;
+          if (!el) {
+            setIsPlayingDraft(false);
+            return;
+          }
+          clearMediaSession();
+          el.volume = vol;
+          void el
+            .play()
+            .then(() => {
+              clearMediaSession();
+              setIsPlayingDraft(true);
+            })
+            .catch(() => setIsPlayingDraft(false));
+        };
+        if (isInAppDecodableMediaUrl(voiceDraft.url)) {
+          if (el) el.pause();
+          draftUsingBufferRef.current = true;
+          setIsPlayingDraft(true);
+          draftBufferPlayerRef.current.play({
+            url: voiceDraft.url,
+            offsetSec: 0,
+            loop: false,
+            volume: vol,
+            onEnded: () => {
+              draftUsingBufferRef.current = false;
+              setIsPlayingDraft(false);
+              setDraftPlayTime(0);
+              clearMediaSession();
+            },
+            onFallback: fallbackToHtml,
+          });
+        } else {
+          fallbackToHtml();
+        }
       }
     } catch {
+      draftUsingBufferRef.current = false;
+      draftBufferPlayerRef.current.stop();
       setIsPlayingDraft(false);
     }
   };
@@ -3908,27 +3981,23 @@ export function InboxView({
 
   /* 3. MAIN INBOX LIST */
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[radial-gradient(ellipse_at_top,rgba(160,32,240,0.18),transparent_42%),radial-gradient(ellipse_at_bottom_right,rgba(0,240,255,0.10),transparent_46%),#10101B] pb-24 lg:pb-8">
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[#07070E] pb-24 lg:pb-8">
       <div className="max-w-2xl mx-auto">
-        {/* Top Header: Add Friends | Inbox ● ▾ | Search */}
-        <header className="sticky top-0 z-20 bg-[#17132A]/95 backdrop-blur-md px-4 pt-3.5 pb-2.5 flex items-center justify-between border-b border-vybePurple/30">
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/55 via-vybePurple/75 to-vybePink/55"
-          />
+        {/* Top Header: Add Friends | Inbox ● Active ▾ | Search */}
+        <header className="sticky top-0 z-20 bg-[#07070E]/95 backdrop-blur-md px-4 pt-3.5 pb-3 flex items-center justify-between border-b border-white/[0.06]">
           <button
             type="button"
             onClick={onOpenMatch}
             aria-label="Find friends and creators"
-            className="w-10 h-10 rounded-full bg-vybeCyan/12 border border-vybeCyan/30 hover:bg-vybeCyan/20 flex items-center justify-center text-vybeCyan transition cursor-pointer"
+            className="w-10 h-10 -ml-1.5 rounded-full hover:bg-white/10 flex items-center justify-center text-white transition cursor-pointer shrink-0"
           >
-            <UserPlus className="w-5 h-5" />
+            <UserPlus className="w-6 h-6 stroke-[1.8]" />
           </button>
 
           <button
             type="button"
             onClick={() => onTogglePresenceVisibility?.()}
-            className="flex items-center gap-2 cursor-pointer group"
+            className="flex items-center gap-2.5 cursor-pointer group"
             title={
               selfInvisible
                 ? 'Your active status is hidden (Offline). Tap to appear online.'
@@ -3937,13 +4006,13 @@ export function InboxView({
                 : 'Connecting...'
             }
           >
-            <span className="font-display font-extrabold text-lg vybe-gradient-text">
+            <span className="font-display font-extrabold text-[20px] tracking-tight text-white">
               Inbox
             </span>
             {showPremiumBadge && (
               <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
             )}
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1F1A36] border border-vybePurple/35">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1C1C2B] border border-white/10">
               <span
                 data-self-presence={selfOnline && !selfInvisible ? 'online' : 'offline'}
                 className={`w-2.5 h-2.5 rounded-full ${
@@ -3952,133 +4021,119 @@ export function InboxView({
                     : 'bg-zinc-500'
                 }`}
               />
-              <span className="text-[10px] font-semibold text-zinc-300">
+              <span className="text-xs font-semibold text-zinc-200">
                 {selfOnline && !selfInvisible ? 'Active' : 'Offline'}
               </span>
-              <ChevronDown className="w-3 h-3 text-zinc-300" />
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-300" />
             </span>
           </button>
 
-          <div className="flex items-center gap-1 shrink-0">
-            <VybeRefreshButton size="sm" label="inbox" />
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setInboxSearchOpen((open) => {
+                const next = !open;
+                if (!next) setInboxSearchQuery('');
+                else window.setTimeout(() => inboxSearchInputRef.current?.focus(), 40);
+                return next;
+              });
+            }}
+            aria-label={inboxSearchOpen ? 'Close inbox search' : 'Search conversations'}
+            className={`w-10 h-10 -mr-1.5 rounded-full flex items-center justify-center transition cursor-pointer shrink-0 ${
+              inboxSearchOpen
+                ? 'bg-white/15 text-vybeCyan'
+                : 'hover:bg-white/10 text-white'
+            }`}
+          >
+            {inboxSearchOpen ? (
+              <X className="w-5 h-5" />
+            ) : (
+              <Search className="w-6 h-6 stroke-[1.8]" />
+            )}
+          </button>
         </header>
 
-        {/* Horizontal Status Row (Create Status permanently pinned on far left) */}
-        <WhatsAppStatusRow
-          currentUser={{
-            name: user.name,
-            initials: getInitials(user.name),
-            avatarUrl: user.avatarUrl,
-          }}
-          initialCreators={statusCreators}
-          initialMyStatuses={myStatusSlides}
-          onCreateMediaStatus={async (file, type) => {
-            if (!uid) {
-              onShowToast?.('Sign in to share a status update with everyone.', '🔐');
-              return null;
-            }
-            try {
-              const saved = await createStatusInFirestore({
-                authorUid: uid,
-                authorName: user.name,
-                authorHandle: user.handle,
-                authorAvatarUrl: user.avatarUrl,
-                type,
-                file,
-              });
-              if (!saved) return null;
-              return {
-                id: saved.id,
-                url: saved.mediaUrl || '',
-                type: saved.type,
-                caption: saved.caption,
-                bgColor: saved.bgColor,
-                createdAt: saved.createdAtMs,
-                viewed: false,
-              };
-            } catch (err) {
-              const msg =
-                err instanceof Error &&
-                /50 MB|Unsupported status file/i.test(err.message)
-                  ? err.message
-                  : 'Could not upload status right now. Please try again.';
-              onShowToast?.(msg, '⚠️');
-              return null;
-            }
-          }}
-          onCreateTextStatus={async (text, bgColor) => {
-            if (!uid) {
-              onShowToast?.('Sign in to share a status update with everyone.', '🔐');
-              return null;
-            }
-            try {
-              const saved = await createStatusInFirestore({
-                authorUid: uid,
-                authorName: user.name,
-                authorHandle: user.handle,
-                authorAvatarUrl: user.avatarUrl,
-                type: 'text',
-                caption: text,
-                bgColor,
-              });
-              if (!saved) return null;
-              return {
-                id: saved.id,
-                url: '',
-                type: 'text',
-                caption: saved.caption,
-                bgColor: saved.bgColor,
-                createdAt: saved.createdAtMs,
-                viewed: false,
-              };
-            } catch {
-              onShowToast?.('Could not post text status right now. Please try again.', '⚠️');
-              return null;
-            }
-          }}
-          onSendReply={(creator, text) => {
-            if (creator.threadId) {
-              onSendDirectMessage(creator.threadId, text, 'text');
-              handleOpenThread(creator.threadId);
-            }
-          }}
-        />
+        {/* Inline Conversation Search Bar */}
+        {inboxSearchOpen && (
+          <div className="px-4 pt-3 pb-1">
+            <div className="relative">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={inboxSearchInputRef}
+                type="search"
+                value={inboxSearchQuery}
+                onChange={(e) => setInboxSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                aria-label="Search conversations"
+                className="w-full h-10 pl-10 pr-9 rounded-full bg-[#161622] border border-white/10 focus:border-vybeCyan/50 outline-none text-sm text-white placeholder:text-zinc-500"
+              />
+              {inboxSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInboxSearchQuery('');
+                    inboxSearchInputRef.current?.focus();
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
-        {/* Conversations List (Matches Screenshot Rows) */}
-        <div className="px-4 mt-1 space-y-1">
+        {/* Conversations List */}
+        <div className="px-3 mt-2 space-y-0.5">
           {visibleThreads.length === 0 ? (
-            <div className="py-12 px-4 flex flex-col items-center justify-center text-center">
-              <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-white mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.38)]">
+            <div className="py-16 px-4 flex flex-col items-center justify-center text-center">
+              <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-white mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.35)]">
                 <MessageCircle className="w-6 h-6" />
               </div>
               <div className="text-sm font-bold text-white">
-                {threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
+                {normalizedInboxQuery
+                  ? 'No matching chats'
+                  : threadFilter !== 'all'
+                  ? 'No matching conversations'
+                  : 'No messages yet'}
               </div>
               <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                {threadFilter !== 'all'
+                {normalizedInboxQuery
+                  ? `No conversations match "${inboxSearchQuery.trim()}".`
+                  : threadFilter !== 'all'
                   ? 'Switch back to All chats to see your conversations.'
                   : 'Start a conversation or discover creators to connect with on Vybe Connect.'}
               </p>
-              {threadFilter === 'all' && (
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onOpenMatch}
-                    className="px-4 py-2 rounded-xl vybe-gradient-bg text-white text-xs font-bold shadow cursor-pointer hover:opacity-95 transition"
-                  >
-                    Start a chat
-                  </button>
-                  {onNavigateSection && (
+              {normalizedInboxQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setInboxSearchQuery('')}
+                  className="mt-4 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer transition"
+                >
+                  Clear search
+                </button>
+              ) : (
+                threadFilter === 'all' && (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onNavigateSection('discover')}
-                      className="px-4 py-2 rounded-xl bg-card border border-white/12 text-zinc-100 text-xs font-bold cursor-pointer hover:bg-white/10 transition"
+                      onClick={onOpenMatch}
+                      className="px-4 py-2 rounded-xl vybe-gradient-bg text-white text-xs font-bold shadow cursor-pointer hover:opacity-95 transition"
                     >
-                      Discover users
+                      Start a chat
                     </button>
-                  )}
-                </div>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('discover')}
+                        className="px-4 py-2 rounded-xl bg-card border border-white/12 text-zinc-100 text-xs font-bold cursor-pointer hover:bg-white/10 transition"
+                      >
+                        Discover users
+                      </button>
+                    )}
+                  </div>
+                )
               )}
             </div>
           ) : (
@@ -4116,10 +4171,10 @@ export function InboxView({
                     handleOpenThread(thread.id);
                   }
                 }}
-                className={`w-full py-2.5 px-2.5 rounded-2xl border flex items-center justify-between gap-3 transition cursor-pointer select-none ${
+                className={`w-full py-3 px-2 rounded-2xl flex items-center justify-between gap-3 transition cursor-pointer select-none ${
                   rowUnread > 0
-                    ? 'bg-vybePurple/[0.12] border-vybePurple/35 shadow-[0_4px_16px_rgba(160,32,240,0.16)]'
-                    : 'bg-[#17132A]/45 border-white/[0.06] hover:bg-vybePurple/[0.10] hover:border-vybePurple/30 active:bg-vybePurple/[0.16]'
+                    ? 'bg-white/[0.04] hover:bg-white/[0.08]'
+                    : 'hover:bg-white/[0.04] active:bg-white/[0.08]'
                 }`}
               >
                 <div className="flex items-center gap-3.5 min-w-0">

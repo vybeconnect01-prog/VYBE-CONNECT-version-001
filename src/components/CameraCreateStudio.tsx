@@ -54,6 +54,7 @@ import {
   createInAppBufferPlayer,
   hardenInAppMediaElement,
   isInAppAudioRunning,
+  isInAppDecodableMediaUrl,
   isSameOriginMediaUrl,
   releaseAudioFocus,
   routeElementToInAppAudio,
@@ -510,7 +511,7 @@ export function CameraCreateStudio({
 
       // Play same-origin uploaded music via Web Audio buffer (no Chrome Media Output card,
       // and NEVER captures the reusable <audio> element with createMediaElementSource).
-      if (isSameOriginMediaUrl(targetUrl)) {
+      if (isInAppDecodableMediaUrl(targetUrl)) {
         audio.pause();
         studioBufferPlayerRef.current.play({
           url: targetUrl,

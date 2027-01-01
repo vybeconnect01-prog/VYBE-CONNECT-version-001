@@ -303,6 +303,11 @@ export interface EconomyConfig {
   minDepositUsd?: number;
   standardMaxDepositUsd?: number;
   highValueDepositReviewUsd?: number;
+  // Virtual Gifts Audit Policy (source-of-truth & accounting rules)
+  creatorEarningsHoldDays?: number; // Chargeback/refund clearance window (7-14 days)
+  bonusDeductionOrder?: 'bonus_first' | 'purchased_first';
+  bonusCashEligibilityPercent?: number; // 0% cash payout eligibility for promotional Bonus VC
+  creatorShareBasis?: 'net_post_fee_usd' | 'gross_vc_valuation';
 }
 
 export interface ReceivedGiftRecord {
@@ -334,7 +339,7 @@ export interface GiftLeaderboardEntry {
   period: 'live' | 'weekly' | 'monthly';
 }
 
-export type MembershipTierId = 'free' | 'plus' | 'vip' | 'elite' | 'ultra';
+export type MembershipTierId = 'free' | 'plus' | 'pro' | 'black' | 'vip' | 'elite' | 'ultra';
 
 export type SupportedDisplayCurrency =
   | 'USD'
@@ -349,6 +354,10 @@ export type SupportedDisplayCurrency =
 export type SubscriptionPlanId =
   | 'vybe_plus_monthly'
   | 'vybe_plus_annual'
+  | 'vybe_pro_monthly'
+  | 'vybe_pro_annual'
+  | 'vybe_black_monthly'
+  | 'vybe_black_annual'
   | 'vybe_vip_monthly'
   | 'vybe_vip_annual'
   | 'vybe_elite_monthly'
@@ -427,6 +436,14 @@ export interface PremiumEntitlements {
   earlyAccess?: boolean;
   animatedProfileEffects?: boolean;
   promotionalToolsLimit?: number;
+  monthlyBoosts?: number;
+  globalPassport?: boolean;
+  seeWhoViewed?: boolean;
+  incognitoMode?: boolean;
+  priorityMessaging?: boolean;
+  vipLoungesAccess?: boolean;
+  giftablePlusPassesPerMonth?: number;
+  trialDaysAnnual?: number;
 }
 
 export interface DiscoverBoostHistoryEntry {
@@ -627,6 +644,9 @@ export interface SubscriptionPlan {
   savingsUsd?: number;
   discountPercent?: number;
   dailyBoosts?: number;
+  monthlyBoosts?: number;
+  trialDays?: number;
+  webDiscountPercent?: number;
   audience: string;
   renewalText?: string;
   features: string[];

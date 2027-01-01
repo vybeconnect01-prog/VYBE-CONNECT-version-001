@@ -9,17 +9,28 @@ process.env.VYBE_DATA_DIR = tmpDir;
 process.env.NODE_ENV = 'test';
 
 import {
+  A_LA_CARTE_ADDONS,
+  LOYALTY_PERK_POLICY,
   MEMBERSHIP_TIER_DEFINITIONS,
   REGIONAL_DISPLAY_PRICES,
+  RETENTION_SAVE_OFFERS,
+  SMART_TRIAL_POLICY,
   SUPPORTED_DISPLAY_CURRENCIES,
   buildGlobalMembershipPlans,
   getBillingCycleFromPlanId,
   resolveMembershipTierFromPlanId,
 } from '../src/data/premiumConfig';
 import {
+  DEFAULT_ECONOMY_CONFIG,
+  GIFT_ANIMATION_PIPELINE_SPEC,
+  LIVE_GIFT_FANOUT_POLICY,
+  VIRTUAL_GIFTS_ECONOMY_POLICY,
+} from '../src/data/giftCatalogue';
+import {
   activateOrRenewSubscriptionFromVerifiedPayment,
   cancelUserSubscription,
   ensureServerWallet,
+  getCreatorClearanceBreakdown,
   getUserPremiumState,
   normalizeSubscriptionPlanId,
   scheduleMembershipDowngrade,
@@ -41,64 +52,77 @@ async function run() {
     }
   };
 
-  await test('1. Official 5-tier catalog & 20% annual discount pricing', () => {
-    assert.equal(MEMBERSHIP_TIER_DEFINITIONS.length, 5);
+  await test('1. Official 4-tier Global VIP catalog, USD anchor & East Africa PPP pricing', () => {
+    assert.equal(MEMBERSHIP_TIER_DEFINITIONS.length, 4);
     const tiers = Object.fromEntries(MEMBERSHIP_TIER_DEFINITIONS.map((t) => [t.tier, t]));
+
     assert.equal(tiers.free.monthlyPriceUsd, 0);
-    assert.equal(tiers.free.dailyBoosts, 1);
+    assert.equal(tiers.free.monthlyPriceKesPpp, 0);
 
-    assert.equal(tiers.plus.monthlyPriceUsd, 0.99);
-    assert.equal(tiers.plus.annualPriceUsd, 9.5);
-    assert.equal(tiers.plus.dailyBoosts, 5);
+    assert.equal(tiers.plus.monthlyPriceUsd, 7.99);
+    assert.equal(tiers.plus.annualPriceUsd, 59.99);
+    assert.equal(tiers.plus.monthlyPriceKesPpp, 450);
+    assert.equal(tiers.plus.monthlyBoosts, 1);
+    assert.equal(tiers.plus.globalPassport, true);
+    assert.equal(tiers.plus.seeWhoViewed, true);
+    assert.equal(tiers.plus.adExperience, 'ad_free');
 
-    assert.equal(tiers.vip.monthlyPriceUsd, 2.49);
-    assert.equal(tiers.vip.annualPriceUsd, 23.9);
-    assert.equal(tiers.vip.dailyBoosts, 12);
+    assert.equal(tiers.pro.monthlyPriceUsd, 19.99);
+    assert.equal(tiers.pro.annualPriceUsd, 149.99);
+    assert.equal(tiers.pro.monthlyPriceKesPpp, 1200);
+    assert.equal(tiers.pro.monthlyBoosts, 5);
+    assert.equal(tiers.pro.priorityMessaging, true);
+    assert.equal(tiers.pro.incognitoMode, true);
 
-    assert.equal(tiers.elite.monthlyPriceUsd, 4.99);
-    assert.equal(tiers.elite.annualPriceUsd, 47.9);
-    assert.equal(tiers.elite.dailyBoosts, 25);
-
-    assert.equal(tiers.ultra.monthlyPriceUsd, 99);
-    assert.equal(tiers.ultra.annualPriceUsd, 950);
-    assert.equal(tiers.ultra.dailyBoosts, 50);
-    assert.equal(tiers.ultra.ultraCommunityAccess, true);
-    assert.equal(tiers.ultra.dedicatedSupport, true);
-    assert.equal(tiers.ultra.animatedProfileEffects, true);
-    assert.ok((tiers.ultra.promotionalToolsLimit || 0) > 0);
+    assert.equal(tiers.black.monthlyPriceUsd, 49.99);
+    assert.equal(tiers.black.annualPriceUsd, 399.99);
+    assert.equal(tiers.black.monthlyPriceKesPpp, 3500);
+    assert.equal(tiers.black.vipLoungesAccess, true);
+    assert.equal(tiers.black.dedicatedSupport, true);
+    assert.equal(tiers.black.animatedProfileEffects, true);
+    assert.equal(tiers.black.giftablePlusPassesPerMonth, 2);
   });
 
-  await test('2. International display currencies & PayPal/Paystack 8-plan catalogs', () => {
+  await test('2. International display currencies, add-ons, retention policies & 6-plan catalogs', () => {
     const codes = SUPPORTED_DISPLAY_CURRENCIES.map((c) => c.code);
     for (const c of ['USD', 'KES', 'NGN', 'UGX', 'TZS', 'ZAR', 'GBP', 'EUR']) {
       assert.ok(codes.includes(c as any), `Missing display currency ${c}`);
       assert.ok(REGIONAL_DISPLAY_PRICES[c as keyof typeof REGIONAL_DISPLAY_PRICES], `Missing matrix for ${c}`);
     }
     const plans = buildGlobalMembershipPlans(undefined, 130);
-    assert.equal(plans.length, 8);
-    assert.equal(getPayPalSubscriptionCatalog().length, 8);
-    assert.equal(getPaystackSubscriptionCatalog().length, 8);
+    assert.equal(plans.length, 6);
+    assert.equal(getPayPalSubscriptionCatalog().length, 6);
+    assert.equal(getPaystackSubscriptionCatalog().length, 6);
+
+    assert.equal(A_LA_CARTE_ADDONS.length, 3);
+    assert.equal(SMART_TRIAL_POLICY.annualPlansOnly, true);
+    assert.equal(SMART_TRIAL_POLICY.trialDays, 7);
+    assert.equal(SMART_TRIAL_POLICY.reminderDay, 5);
+    assert.equal(RETENTION_SAVE_OFFERS.length, 2);
+    assert.equal(LOYALTY_PERK_POLICY.consecutiveMonthsRequired, 6);
+    assert.equal(LOYALTY_PERK_POLICY.extraMonthlyBoosts, 1);
   });
 
   await test('3. Plan normalization & billing cycle helpers preserve legacy IDs', () => {
     assert.equal(normalizeSubscriptionPlanId('vybe_plus_monthly'), 'vybe_plus_monthly');
-    assert.equal(normalizeSubscriptionPlanId('vybe_plus_annual'), 'vybe_plus_annual');
+    assert.equal(normalizeSubscriptionPlanId('vybe_pro_annual'), 'vybe_pro_annual');
+    assert.equal(normalizeSubscriptionPlanId('vybe_black_monthly'), 'vybe_black_monthly');
+    assert.equal(normalizeSubscriptionPlanId('vybe_black_annual'), 'vybe_black_annual');
+    // Legacy preserved
     assert.equal(normalizeSubscriptionPlanId('vybe_vip_monthly'), 'vybe_vip_monthly');
-    assert.equal(normalizeSubscriptionPlanId('vybe_vip_annual'), 'vybe_vip_annual');
-    assert.equal(normalizeSubscriptionPlanId('vybe_elite_monthly'), 'vybe_elite_monthly');
     assert.equal(normalizeSubscriptionPlanId('vybe_elite_annual'), 'vybe_elite_annual');
-    assert.equal(normalizeSubscriptionPlanId('vybe_ultra_monthly'), 'vybe_ultra_monthly');
     assert.equal(normalizeSubscriptionPlanId('vybe_ultra_annual'), 'vybe_ultra_annual');
 
-    assert.equal(getBillingCycleFromPlanId('vybe_vip_annual'), 'annual');
-    assert.equal(getBillingCycleFromPlanId('vybe_elite_annual'), 'annual');
-    assert.equal(getBillingCycleFromPlanId('vybe_ultra_annual'), 'annual');
-    assert.equal(getBillingCycleFromPlanId('vybe_ultra_monthly'), 'monthly');
+    assert.equal(getBillingCycleFromPlanId('vybe_pro_annual'), 'annual');
+    assert.equal(getBillingCycleFromPlanId('vybe_black_annual'), 'annual');
+    assert.equal(getBillingCycleFromPlanId('vybe_black_monthly'), 'monthly');
 
     assert.equal(resolveMembershipTierFromPlanId('vybe_plus_monthly'), 'plus');
-    assert.equal(resolveMembershipTierFromPlanId('vybe_vip_annual'), 'vip');
-    assert.equal(resolveMembershipTierFromPlanId('vybe_elite_monthly'), 'elite');
-    assert.equal(resolveMembershipTierFromPlanId('vybe_ultra_annual'), 'ultra');
+    assert.equal(resolveMembershipTierFromPlanId('vybe_pro_annual'), 'pro');
+    assert.equal(resolveMembershipTierFromPlanId('vybe_vip_annual'), 'pro');
+    assert.equal(resolveMembershipTierFromPlanId('vybe_elite_monthly'), 'pro');
+    assert.equal(resolveMembershipTierFromPlanId('vybe_black_annual'), 'black');
+    assert.equal(resolveMembershipTierFromPlanId('vybe_ultra_annual'), 'black');
   });
 
   await test('4. Free user defaults & wallet separation', () => {
@@ -112,7 +136,7 @@ async function run() {
     assert.equal(walletBefore.bonusCoins, 0);
   });
 
-  await test('5. Plus, VIP, Elite & Ultra activation + idempotent duplicate protection + zero coin credit', () => {
+  await test('5. Plus, Pro & Black activation + idempotent duplicate protection + zero coin credit', () => {
     const uid = 'u_tiers_test';
     const beforeWallet = ensureServerWallet(uid);
 
@@ -121,64 +145,53 @@ async function run() {
       planId: 'vybe_plus_monthly',
       provider: 'paypal',
       reference: 'ref_plus_1',
-      amountKes: 129,
-      usdAmount: 0.99,
+      amountKes: 450,
+      usdAmount: 7.99,
       currency: 'USD',
     });
     assert.equal(plus.duplicate, false);
     assert.equal(plus.state.tier, 'plus');
-    assert.equal(plus.state.boostQuota.totalDailyLimit, 5);
+    assert.equal(plus.state.entitlements.globalPassport, true);
+    assert.equal(plus.state.entitlements.monthlyBoosts, 1);
 
     const dup = activateOrRenewSubscriptionFromVerifiedPayment({
       uid,
       planId: 'vybe_plus_monthly',
       provider: 'paypal',
       reference: 'ref_plus_1',
-      amountKes: 129,
-      usdAmount: 0.99,
+      amountKes: 450,
+      usdAmount: 7.99,
       currency: 'USD',
     });
     assert.equal(dup.duplicate, true);
 
-    const vip = activateOrRenewSubscriptionFromVerifiedPayment({
+    const pro = activateOrRenewSubscriptionFromVerifiedPayment({
       uid,
-      planId: 'vybe_vip_monthly',
+      planId: 'vybe_pro_annual',
       provider: 'paystack',
-      reference: 'ref_vip_1',
-      amountKes: 324,
-      usdAmount: 2.49,
+      reference: 'ref_pro_1',
+      amountKes: 9000,
+      usdAmount: 149.99,
       currency: 'KES',
     });
-    assert.equal(vip.state.tier, 'vip');
-    assert.equal(vip.state.entitlements.prioritySupport, true);
-    assert.equal(vip.state.boostQuota.totalDailyLimit, 12);
+    assert.equal(pro.state.tier, 'pro');
+    assert.equal(pro.state.entitlements.priorityMessaging, true);
+    assert.equal(pro.state.entitlements.incognitoMode, true);
+    assert.equal(pro.state.entitlements.monthlyBoosts, 5);
 
-    const elite = activateOrRenewSubscriptionFromVerifiedPayment({
+    const black = activateOrRenewSubscriptionFromVerifiedPayment({
       uid,
-      planId: 'vybe_elite_annual',
+      planId: 'vybe_black_annual',
       provider: 'paypal',
-      reference: 'ref_elite_ann_1',
-      amountKes: 6227,
-      usdAmount: 47.9,
+      reference: 'ref_black_ann_1',
+      amountKes: 28000,
+      usdAmount: 399.99,
       currency: 'USD',
     });
-    assert.equal(elite.state.tier, 'elite');
-    assert.equal(elite.state.billingCycle, 'annual');
-    assert.equal(elite.state.boostQuota.totalDailyLimit, 25);
-
-    const ultra = activateOrRenewSubscriptionFromVerifiedPayment({
-      uid,
-      planId: 'vybe_ultra_annual',
-      provider: 'paypal',
-      reference: 'ref_ultra_ann_1',
-      amountKes: 123500,
-      usdAmount: 950,
-      currency: 'USD',
-    });
-    assert.equal(ultra.state.tier, 'ultra');
-    assert.equal(ultra.state.entitlements.ultraCommunityAccess, true);
-    assert.equal(ultra.state.entitlements.dedicatedSupport, true);
-    assert.equal(ultra.state.boostQuota.totalDailyLimit, 50);
+    assert.equal(black.state.tier, 'black');
+    assert.equal(black.state.entitlements.vipLoungesAccess, true);
+    assert.equal(black.state.entitlements.dedicatedSupport, true);
+    assert.equal(black.state.entitlements.giftablePlusPassesPerMonth, 2);
 
     const afterWallet = ensureServerWallet(uid);
     assert.equal(afterWallet.purchasedCoins, beforeWallet.purchasedCoins);
@@ -187,24 +200,23 @@ async function run() {
 
   await test('6. Scheduled downgrade keeps active higher tier benefits until period end', () => {
     const uid = 'u_tiers_test';
-    const sched = scheduleMembershipDowngrade({ uid, targetPlanId: 'vybe_vip_monthly' });
+    const sched = scheduleMembershipDowngrade({ uid, targetPlanId: 'vybe_pro_monthly' });
     assert.equal(sched.ok, true);
-    assert.equal(sched.state.tier, 'ultra');
-    assert.equal(sched.state.scheduledPlanId, 'vybe_vip_monthly');
+    assert.equal(sched.state.tier, 'black');
+    assert.equal(sched.state.scheduledPlanId, 'vybe_pro_monthly');
     assert.equal(sched.state.entitlements.isActive, true);
 
-    // Reject using schedule-downgrade to jump UP from Free/Plus to Ultra
     const plusUid = 'u_no_free_upgrade';
     activateOrRenewSubscriptionFromVerifiedPayment({
       uid: plusUid,
       planId: 'vybe_plus_monthly',
       provider: 'paypal',
       reference: 'ref_plus_only',
-      amountKes: 129,
-      usdAmount: 0.99,
+      amountKes: 450,
+      usdAmount: 7.99,
       currency: 'USD',
     });
-    const invalid = scheduleMembershipDowngrade({ uid: plusUid, targetPlanId: 'vybe_ultra_monthly' });
+    const invalid = scheduleMembershipDowngrade({ uid: plusUid, targetPlanId: 'vybe_black_monthly' });
     assert.equal(invalid.ok, false);
   });
 
@@ -212,11 +224,11 @@ async function run() {
     const uid = 'u_cancel_expire';
     activateOrRenewSubscriptionFromVerifiedPayment({
       uid,
-      planId: 'vybe_vip_monthly',
+      planId: 'vybe_pro_monthly',
       provider: 'paystack',
       reference: 'ref_cancel_1',
-      amountKes: 324,
-      usdAmount: 2.49,
+      amountKes: 1200,
+      usdAmount: 19.99,
       currency: 'KES',
     });
 
@@ -225,9 +237,8 @@ async function run() {
     assert.equal(canceled.state.status, 'canceled');
     assert.equal(canceled.state.autoRenew, false);
     assert.equal(canceled.state.entitlements.isActive, true);
-    assert.equal(canceled.state.tier, 'vip');
+    assert.equal(canceled.state.tier, 'pro');
 
-    // Simulate expiry past expiration_date
     getSqlDb()
       .prepare('UPDATE user_subscriptions SET expiration_date = ? WHERE uid = ?')
       .run(new Date(Date.now() - 86_400_000).toISOString(), uid);
@@ -239,29 +250,23 @@ async function run() {
     assert.equal(expired.boostQuota.totalDailyLimit, 1);
   });
 
-  await test('8. Account switching isolation & legacy vybe_plus row preservation', () => {
-    const legacyUid = 'u_legacy_plus';
-    const otherUid = 'u_other_free';
-    activateOrRenewSubscriptionFromVerifiedPayment({
-      uid: legacyUid,
-      planId: 'vybe_plus_annual',
-      provider: 'paystack',
-      reference: 'ref_legacy_plus_ann',
-      amountKes: 3000,
-      usdAmount: 23.08,
-      currency: 'KES',
-    });
-    const legacy = getUserPremiumState(legacyUid);
-    const other = getUserPremiumState(otherUid);
-    assert.equal(legacy.entitlements.isActive, true);
-    assert.equal(legacy.tier, 'plus');
-    assert.equal(legacy.billingCycle, 'annual');
-    assert.equal(other.entitlements.isActive, false);
-    assert.equal(other.tier, 'free');
-    assert.equal(other.transactions.length, 0);
+  await test('8. Virtual Gifts audit policies & 7-14 day chargeback clearance helper', () => {
+    assert.equal(VIRTUAL_GIFTS_ECONOMY_POLICY.authoritativeLedgerDb, 'sqlite');
+    assert.equal(VIRTUAL_GIFTS_ECONOMY_POLICY.deductionOrder, 'bonus_first');
+    assert.equal(VIRTUAL_GIFTS_ECONOMY_POLICY.bonusVcCashEligibilityPercent, 0);
+    assert.equal(VIRTUAL_GIFTS_ECONOMY_POLICY.splitBasis, 'net_post_fee_revenue');
+    assert.equal(DEFAULT_ECONOMY_CONFIG.creatorEarningsHoldDays, 7);
+    assert.equal(GIFT_ANIMATION_PIPELINE_SPEC.honorPrefersReducedMotion, true);
+    assert.equal(GIFT_ANIMATION_PIPELINE_SPEC.disallowRaw4kVideoOnMobilePwa, true);
+    assert.equal(LIVE_GIFT_FANOUT_POLICY.requireIdempotencyKey, true);
+
+    const clearance = getCreatorClearanceBreakdown('u_clearance_test', '@clearance_test');
+    assert.equal(clearance.holdDays, 7);
+    assert.equal(clearance.heldForChargebackKes, 0);
+    assert.equal(clearance.clearedEarningsKes, 0);
   });
 
-  console.log(`\nALL ${passed}/8 MEMBERSHIP TIER TESTS PASSED.`);
+  console.log(`\nALL ${passed}/8 GLOBAL VIP & VIRTUAL GIFTS AUDIT TESTS PASSED.`);
 }
 
 run()

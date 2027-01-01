@@ -23,33 +23,49 @@ const TIER_STYLES: Record<
 > = {
   plus: {
     label: 'PLUS',
-    title: 'VYBE PLUS Member',
+    title: 'VYBE Plus Member',
     wrapClass:
       'bg-[#06151C] text-vybeCyan border-vybeCyan/60 shadow-[0_0_12px_rgba(0,240,255,0.22)]',
     iconClass: 'text-vybeCyan',
     Icon: Sparkles,
   },
+  pro: {
+    label: 'PRO',
+    title: 'VYBE Pro Creator',
+    wrapClass:
+      'bg-[#170928] text-[#E9D5FF] border-purple-400/65 shadow-[0_0_12px_rgba(168,85,247,0.3)]',
+    iconClass: 'text-purple-300',
+    Icon: Crown,
+  },
+  black: {
+    label: 'BLACK',
+    title: 'VYBE Black Global VIP',
+    wrapClass:
+      'bg-gradient-to-r from-[#0A0803] via-[#1E1606] to-[#0A0803] text-[#F5D76E] border-[#D4AF37]/80 shadow-[0_0_14px_rgba(212,175,55,0.34)]',
+    iconClass: 'text-[#F5D76E]',
+    Icon: Diamond,
+  },
   vip: {
-    label: 'VIP',
-    title: 'VYBE VIP Member',
+    label: 'PRO',
+    title: 'VYBE Pro Member',
     wrapClass:
       'bg-[#170928] text-[#E9D5FF] border-purple-400/65 shadow-[0_0_12px_rgba(168,85,247,0.3)]',
     iconClass: 'text-purple-300',
     Icon: Crown,
   },
   elite: {
-    label: 'ELITE',
-    title: 'VYBE ELITE Member',
+    label: 'PRO',
+    title: 'VYBE Pro Member',
     wrapClass:
       'bg-gradient-to-r from-[#111216] via-[#22242C] to-[#111216] text-zinc-100 border-zinc-300/60 shadow-[0_0_12px_rgba(228,228,231,0.18)]',
     iconClass: 'text-zinc-200',
     Icon: Shield,
   },
   ultra: {
-    label: 'ULTRA',
-    title: 'VYBE PREMIUM ULTRA Member',
+    label: 'BLACK',
+    title: 'VYBE Black Global VIP',
     wrapClass:
-      'bg-gradient-to-r from-[#0A0803] via-[#1E1606] to-[#0A0803] text-[#F5D76E] border-[#D4AF37]/80 shadow-[0_0_14px_rgba(212,175,55,0.34)]',
+      'bg-gradient-to-r from-[#0A0803] via-[#1E1606] to-[#0A0906] text-[#F5D76E] border-[#D4AF37]/80 shadow-[0_0_14px_rgba(212,175,55,0.34)]',
     iconClass: 'text-[#F5D76E]',
     Icon: Diamond,
   },
