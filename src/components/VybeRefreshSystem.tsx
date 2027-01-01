@@ -136,7 +136,7 @@ export function VybeElasticRefreshIndicator({
   pullDistance,
   isRefreshing,
   justRefreshed,
-  topClassName = 'top-[max(14px,calc(env(safe-area-inset-top)+10px))]',
+  topClassName = 'top-1/2',
 }: {
   pullDistance: number;
   isRefreshing: boolean;
@@ -151,7 +151,7 @@ export function VybeElasticRefreshIndicator({
 
   const progress = Math.max(0, Math.min(1, pullDistance / VYBE_REFRESH_THRESHOLD_PX));
   const strokeDashoffset = RING_CIRCUMFERENCE * (1 - (showActive ? 0.72 : progress));
-  const translateY = showActive || showDone ? 6 : Math.min(40, pullDistance * 0.42);
+  const scale = showActive || showDone ? 1 : 0.82 + progress * 0.22;
   const reached = progress >= 1;
 
   return (
@@ -159,17 +159,17 @@ export function VybeElasticRefreshIndicator({
       data-testid="vybe-elastic-refresh-indicator"
       className={`pointer-events-none absolute left-1/2 z-40 transition-[transform,opacity] duration-150 ease-out ${topClassName}`}
       style={{
-        transform: `translate(-50%, ${translateY}px) scale(${showActive || showDone ? 1 : 0.8 + progress * 0.2})`,
-        opacity: showActive || showDone ? 1 : Math.min(1, progress * 1.2),
+        transform: `translate(-50%, -50%) scale(${scale})`,
+        opacity: showActive || showDone ? 1 : Math.min(1, progress * 1.25),
       }}
     >
       {showDone ? (
         <div
           role="status"
           aria-live="polite"
-          className="h-9 px-3 rounded-full bg-[#17132A]/95 border border-vybeCyan/45 backdrop-blur-md shadow-[0_6px_20px_rgba(0,0,0,0.45)] flex items-center gap-1.5 text-[11px] font-bold text-vybeCyan whitespace-nowrap"
+          className="h-12 px-4 rounded-full bg-[#17132A]/95 border border-vybeCyan/50 backdrop-blur-md shadow-[0_10px_32px_rgba(0,0,0,0.58),0_0_20px_rgba(0,240,255,0.22)] flex items-center gap-2 text-xs font-bold text-vybeCyan whitespace-nowrap"
         >
-          <Check className="w-3.5 h-3.5" />
+          <Check className="w-4 h-4" />
           <span>Updated</span>
         </div>
       ) : (
@@ -183,10 +183,10 @@ export function VybeElasticRefreshIndicator({
               ? 'Release to refresh'
               : 'Pull down to refresh'
           }
-          className={`w-10 h-10 rounded-full bg-[#17132A]/95 backdrop-blur-md border flex items-center justify-center shadow-[0_6px_24px_rgba(0,0,0,0.55)] transition-colors ${
+          className={`w-14 h-14 rounded-full bg-[#17132A]/95 backdrop-blur-md border flex items-center justify-center shadow-[0_10px_34px_rgba(0,0,0,0.62)] transition-colors ${
             reached || showActive
-              ? 'border-vybeCyan/60 shadow-[0_0_16px_rgba(0,240,255,0.35)]'
-              : 'border-vybePurple/40'
+              ? 'border-vybeCyan/65 shadow-[0_10px_34px_rgba(0,0,0,0.62),0_0_24px_rgba(0,240,255,0.38)]'
+              : 'border-vybePurple/45 shadow-[0_10px_34px_rgba(0,0,0,0.62),0_0_18px_rgba(160,32,240,0.28)]'
           }`}
         >
           <svg

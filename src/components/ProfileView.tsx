@@ -18,7 +18,6 @@ import {
   Pencil,
   Play,
   Repeat2,
-  Search,
   Settings,
   Share2,
   Trash2,
@@ -29,7 +28,6 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { ProfileWaveHeader } from './ProfileWaveHeader';
-import { VybeRefreshButton } from './VybeRefreshSystem';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
@@ -359,16 +357,6 @@ export function ProfileView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <VybeRefreshButton size="sm" label="profile" />
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            aria-label="Toggle platform search"
-            title="Search users, #hashtags, communities"
-            className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
-          >
-            <Search className="w-4 h-4" />
-          </button>
           {onOpenSettings && (
             <button
               type="button"

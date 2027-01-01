@@ -24,13 +24,11 @@ import {
   Share2,
   SlidersHorizontal,
   Sparkles,
-  UserPlus,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import {
   VybeElasticRefreshIndicator,
-  VybeRefreshButton,
   VybeRefreshErrorNotice,
   VybeTopSyncBar,
   useElasticPullToRefresh,
@@ -3114,7 +3112,7 @@ export function FeedView({
       />
       {/* Floating Transparent Home Feed Header (no dark container backdrop) */}
       <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none touch-pan-y overscroll-x-none">
-        {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search & Friends */}
+        {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search (far right corner) */}
         <div className="flex items-center justify-between gap-2 pb-1">
           <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
             <VybeLogo size="xs" rounded="md" />
@@ -3126,44 +3124,15 @@ export function FeedView({
             </span>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
-            {onRefreshFeed && feedMode !== 'live' && (
-              <VybeRefreshButton
-                variant="overlay"
-                size="md"
-                label="feed"
-                isRefreshing={isRefreshing}
-                justRefreshed={feedJustRefreshed}
-                onClick={() => void triggerFeedSync()}
-              />
-            )}
+          <div className="ml-auto flex items-center justify-end shrink-0 pointer-events-auto">
             <button
               type="button"
               onClick={onOpenDiscover}
               aria-label="Search users"
               title="Search users"
-              className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+              className="w-10 h-10 -mr-2.5 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
             >
               <Search className="w-4.5 h-4.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => (onOpenFriends ? onOpenFriends() : onNavigateSection?.('friends'))}
-              aria-label={
-                pendingFriendRequestsCount > 0
-                  ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
-                  : 'Open Friends'
-              }
-              title="Friends"
-              className="relative w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-            >
-              <UserPlus className="w-4.5 h-4.5" />
-              {pendingFriendRequestsCount > 0 && (
-                <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border border-black/40 font-mono tabular-nums">
-                  {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
-                </span>
-              )}
             </button>
           </div>
         </div>
@@ -3236,11 +3205,6 @@ export function FeedView({
               pullDistance={feedPullDistance}
               isRefreshing={isRefreshing}
               justRefreshed={feedJustRefreshed}
-              topClassName={
-                feedMode === 'trending'
-                  ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
-                  : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
-              }
             />
             <VybeRefreshErrorNotice
               error={refreshError}

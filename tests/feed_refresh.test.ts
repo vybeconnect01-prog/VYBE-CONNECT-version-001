@@ -200,7 +200,7 @@ async function run() {
 
     const feedViewSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/FeedView.tsx'), 'utf8');
     assert(feedViewSrc.includes('{...feedPullHandlers}'), 'FeedView must wire elastic pull-to-refresh handlers');
-    assert(feedViewSrc.includes('<VybeRefreshButton'), 'FeedView must include VybeRefreshButton');
+    assert(!feedViewSrc.includes('<VybeRefreshButton'), 'FeedView header must not render refresh icon button');
     assert(feedViewSrc.includes('<VybeTopSyncBar'), 'FeedView must include top-edge sync bar');
     assert(feedViewSrc.includes('<VybeRefreshErrorNotice'), 'FeedView must include error retry notice');
 
