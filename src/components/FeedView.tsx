@@ -29,6 +29,13 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  VybeElasticRefreshIndicator,
+  VybeRefreshButton,
+  VybeRefreshErrorNotice,
+  VybeTopSyncBar,
+  useElasticPullToRefresh,
+} from './VybeRefreshSystem';
+import {
   recoverPostMediaUrl,
   requestPrivateMediaStreamUrl,
   resolveFirebaseStorageDownloadUrl,
@@ -2518,6 +2525,7 @@ export function FeedView({
   feedLoadState = 'loaded',
   refreshError = null,
   onRefreshFeed,
+  onDismissRefreshError,
   savedScrollTop = 0,
   onScrollPositionChange,
   onRecoveredMediaUrl,
@@ -2533,6 +2541,39 @@ export function FeedView({
   const lastTapRef = useRef<{ postId: string; at: number } | null>(null);
   const lastDoubleTapAtRef = useRef<number>(0);
   const restoredScrollRef = useRef(false);
+  const feedDoneTimerRef = useRef<number | null>(null);
+  const [feedJustRefreshed, setFeedJustRefreshed] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (feedDoneTimerRef.current !== null) {
+        window.clearTimeout(feedDoneTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerFeedSync = useCallback(() => {
+    if (isRefreshing || !onRefreshFeed) return;
+    setFeedJustRefreshed(false);
+    if (feedDoneTimerRef.current !== null) {
+      window.clearTimeout(feedDoneTimerRef.current);
+    }
+    return Promise.resolve(onRefreshFeed()).then((res) => {
+      if (res !== false) {
+        setFeedJustRefreshed(true);
+        containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        feedDoneTimerRef.current = window.setTimeout(() => setFeedJustRefreshed(false), 1400);
+      }
+      return res;
+    });
+  }, [isRefreshing, onRefreshFeed]);
+
+  const { pullDistance: feedPullDistance, handlers: feedPullHandlers } = useElasticPullToRefresh({
+    disabled: feedMode === 'live' || !onRefreshFeed,
+    isRefreshing,
+    onTrigger: () => triggerFeedSync(),
+    getScrollElement: () => containerRef.current,
+  });
 
   const resolvedScope = normalizePlaybackScope(playbackScope || feedMode);
   const prevScopeRef = useRef<string>(resolvedScope);
@@ -3086,6 +3127,16 @@ export function FeedView({
           </div>
 
           <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
+            {onRefreshFeed && feedMode !== 'live' && (
+              <VybeRefreshButton
+                variant="overlay"
+                size="md"
+                label="feed"
+                isRefreshing={isRefreshing}
+                justRefreshed={feedJustRefreshed}
+                onClick={() => void triggerFeedSync()}
+              />
+            )}
             <button
               type="button"
               onClick={onOpenDiscover}
@@ -3178,6 +3229,32 @@ export function FeedView({
 
       {/* Main Full-Screen Stage Area */}
       <div className="relative w-full h-full overflow-hidden">
+        {feedMode !== 'live' && (
+          <>
+            <VybeTopSyncBar active={isRefreshing} />
+            <VybeElasticRefreshIndicator
+              pullDistance={feedPullDistance}
+              isRefreshing={isRefreshing}
+              justRefreshed={feedJustRefreshed}
+              topClassName={
+                feedMode === 'trending'
+                  ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+                  : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+              }
+            />
+            <VybeRefreshErrorNotice
+              error={refreshError}
+              isRefreshing={isRefreshing}
+              onRetry={onRefreshFeed ? () => void triggerFeedSync() : undefined}
+              onDismiss={onDismissRefreshError}
+              topClassName={
+                feedMode === 'trending'
+                  ? 'top-[max(124px,calc(env(safe-area-inset-top)+120px))]'
+                  : 'top-[max(86px,calc(env(safe-area-inset-top)+80px))]'
+              }
+            />
+          </>
+        )}
 
         {feedMode !== 'live' && !isRefreshing && !refreshError && newVybesCount > 0 && onRefreshNewVybes && (
           <div
@@ -3260,6 +3337,7 @@ export function FeedView({
               setSectionScrollTop(resolvedScope, scrollTop);
               onScrollPositionChange?.(scrollTop);
             }}
+            {...feedPullHandlers}
             className="feed-snap-container no-scrollbar overflow-x-hidden overscroll-x-none touch-pan-y"
           >
             {visiblePosts.length === 0 ? (

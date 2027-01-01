@@ -51,6 +51,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { VybeRefreshButton } from './VybeRefreshSystem';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -3886,7 +3887,8 @@ export function InboxView({
             </span>
           </button>
 
-          <div className="flex items-center gap-0.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
+            <VybeRefreshButton size="sm" label="inbox" />
             <button
               type="button"
               onClick={() => {

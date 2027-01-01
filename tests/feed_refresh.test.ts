@@ -199,9 +199,10 @@ async function run() {
     );
 
     const feedViewSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/FeedView.tsx'), 'utf8');
-    assert(feedViewSrc.includes('onTouchStart={handleFeedTouchStart}'), 'FeedView must handle pull-to-refresh');
-    assert(feedViewSrc.includes('aria-label={isRefreshing ? \'Refreshing feed\' : \'Refresh feed\'}'), 'FeedView must include Refresh button');
-    assert(feedViewSrc.includes('Retry'), 'FeedView must include Retry action on refresh error');
+    assert(feedViewSrc.includes('{...feedPullHandlers}'), 'FeedView must wire elastic pull-to-refresh handlers');
+    assert(feedViewSrc.includes('<VybeRefreshButton'), 'FeedView must include VybeRefreshButton');
+    assert(feedViewSrc.includes('<VybeTopSyncBar'), 'FeedView must include top-edge sync bar');
+    assert(feedViewSrc.includes('<VybeRefreshErrorNotice'), 'FeedView must include error retry notice');
 
     const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
     assert(appSrc.includes('feedRefreshingRef.current'), 'App.tsx must guard overlapping manual refreshes');

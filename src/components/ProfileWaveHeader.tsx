@@ -15,17 +15,17 @@ interface ProfileWaveHeaderProps {
   onUploadAvatar?: (file: File) => void;
   onUploadCover?: (file: File) => void;
   onRemoveCover?: () => void;
-  /** Solid charcoal surface matching the lower profile background (no gradients or color tints) */
+  /** Vybe Connect obsidian surface matching the lower profile background */
   surfaceHex?: string;
 }
 
 /**
- * Clean, distraction-free Profile & Creator Header:
- * - Full-bleed responsive cover photo across the top (proper aspect/crop across mobile, tablet, desktop).
- * - Smooth solid black/charcoal curved SVG wave separating the cover from the lower profile surface.
- * - Centered circular profile picture overlapping the wave with a clean white/silver border.
+ * Vybe Connect Profile & Creator Wave Header:
+ * - Full-bleed responsive cover photo across the top with vibrant purple/pink/cyan fallback aura when no cover is set.
+ * - Smooth curved SVG wave separating the cover from the deep obsidian lower profile surface.
+ * - Centered circular profile picture overlapping the wave with the signature Vybe Connect gradient ring.
  * - Official verification badge placed strictly at the lower-right edge of the avatar when verified.
- * - Zero logos, zero platform branding, zero names/usernames/stats inside the cover, zero colorful gradients.
+ * - Zero logos, zero platform branding, zero names/usernames/stats inside the cover.
  */
 export function ProfileWaveHeader({
   uid,
@@ -38,7 +38,7 @@ export function ProfileWaveHeader({
   onUploadAvatar,
   onUploadCover,
   onRemoveCover,
-  surfaceHex = '#0B0B0D',
+  surfaceHex = '#10101B',
 }: ProfileWaveHeaderProps) {
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -49,21 +49,35 @@ export function ProfileWaveHeader({
       className="relative w-full select-none"
       style={{ backgroundColor: surfaceHex }}
     >
-      {/* Full-bleed Cover Photo */}
-      <div className="relative w-full h-44 sm:h-56 md:h-64 overflow-hidden bg-[#17171A]">
+      {/* Full-bleed Cover Photo with Signature Vybe Aura Placeholder */}
+      <div className="relative w-full h-44 sm:h-56 md:h-64 overflow-hidden bg-[#1B1230]">
         {coverUrl ? (
-          <img
-            src={coverUrl}
-            alt="Profile cover photo"
-            referrerPolicy="no-referrer"
-            className="w-full h-full object-cover object-center"
-          />
+          <>
+            <img
+              src={coverUrl}
+              alt="Profile cover photo"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover object-center"
+            />
+            <div
+              className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#10101B]/65 via-transparent to-[#17132A]/35"
+              aria-hidden="true"
+            />
+          </>
         ) : (
           <div
             data-testid="profile-cover-placeholder"
-            className="w-full h-full bg-[#17171A]"
+            className="relative w-full h-full overflow-hidden bg-[linear-gradient(135deg,#2A114B_0%,#53145F_48%,#0D2E4A_100%)]"
             aria-hidden="true"
-          />
+          >
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'radial-gradient(60% 75% at 18% 22%, rgba(160,32,240,0.45) 0%, transparent 65%), radial-gradient(50% 65% at 82% 28%, rgba(0,240,255,0.34) 0%, transparent 62%), radial-gradient(55% 60% at 52% 88%, rgba(255,42,133,0.38) 0%, transparent 65%)',
+              }}
+            />
+          </div>
         )}
 
         {/* Subtle Owner Cover Actions (upload/replace & remove) */}
@@ -74,9 +88,9 @@ export function ProfileWaveHeader({
                 htmlFor="vybe-profile-cover-input"
                 aria-label="Upload cover photo from phone gallery"
                 title={coverUrl ? 'Replace cover photo' : 'Upload cover photo'}
-                className="px-3 py-1.5 rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-sm border border-white/20 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+                className="px-3 py-1.5 rounded-full bg-[#17132A]/80 hover:bg-[#231B3E]/90 backdrop-blur-md border border-vybePurple/40 hover:border-vybeCyan/60 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
               >
-                <Camera className="w-3.5 h-3.5 text-zinc-200" />
+                <Camera className="w-3.5 h-3.5 text-vybeCyan" />
                 <span>{coverUrl ? 'Replace' : 'Add cover'}</span>
                 <input
                   id="vybe-profile-cover-input"
@@ -99,7 +113,7 @@ export function ProfileWaveHeader({
                 onClick={onRemoveCover}
                 aria-label="Remove cover photo"
                 title="Remove cover photo"
-                className="p-1.5 rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-sm border border-white/20 text-zinc-200 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
+                className="p-1.5 rounded-full bg-[#17132A]/80 hover:bg-rose-500/80 backdrop-blur-md border border-vybePurple/40 hover:border-rose-300/60 text-zinc-100 hover:text-white inline-flex items-center justify-center cursor-pointer transition"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -107,7 +121,7 @@ export function ProfileWaveHeader({
           </div>
         )}
 
-        {/* Smooth Solid Black/Charcoal Curved Wave Divider */}
+        {/* Smooth Curved SVG Wave Divider with Subtle Brand Accent */}
         <svg
           viewBox="0 0 1440 120"
           preserveAspectRatio="none"
@@ -115,6 +129,19 @@ export function ProfileWaveHeader({
           data-testid="profile-wave-svg"
           className="pointer-events-none absolute -bottom-px left-0 right-0 z-10 w-full h-12 sm:h-16 md:h-20 block"
         >
+          <defs>
+            <linearGradient id="vybeProfileWaveStroke" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#00F0FF" stopOpacity="0.65" />
+              <stop offset="50%" stopColor="#A020F0" stopOpacity="0.75" />
+              <stop offset="100%" stopColor="#FF2A85" stopOpacity="0.65" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M0,48 C260,112 500,108 720,76 C940,44 1180,10 1440,56"
+            fill="none"
+            stroke="url(#vybeProfileWaveStroke)"
+            strokeWidth="3.5"
+          />
           <path
             d="M0,48 C260,112 500,108 720,76 C940,44 1180,10 1440,56 L1440,121 L0,121 Z"
             fill={surfaceHex}
@@ -130,17 +157,19 @@ export function ProfileWaveHeader({
               htmlFor="vybe-profile-avatar-input"
               aria-label="Upload profile photo from phone gallery"
               title="Change profile photo"
-              className="group block w-full h-full rounded-full border-[3px] sm:border-4 border-zinc-200 ring-4 ring-[#0B0B0D] overflow-hidden cursor-pointer bg-[#141417] hover:brightness-105 active:scale-[0.98] transition"
+              className="group block w-full h-full rounded-full p-[3px] vybe-gradient-bg ring-4 ring-[#10101B] shadow-[0_0_24px_rgba(160,32,240,0.45)] overflow-hidden cursor-pointer hover:brightness-110 active:scale-[0.98] transition"
             >
-              <UserAvatar
-                uid={uid ?? undefined}
-                handle={handle}
-                name={name}
-                src={avatarUrl}
-                alt={`${name} profile`}
-                sizeClass="w-full h-full"
-                imgClassName="text-3xl sm:text-4xl font-display font-extrabold"
-              />
+              <div className="w-full h-full rounded-full overflow-hidden bg-[#17132A]">
+                <UserAvatar
+                  uid={uid ?? undefined}
+                  handle={handle}
+                  name={name}
+                  src={avatarUrl}
+                  alt={`${name} profile`}
+                  sizeClass="w-full h-full"
+                  imgClassName="text-3xl sm:text-4xl font-display font-extrabold"
+                />
+              </div>
               <input
                 id="vybe-profile-avatar-input"
                 ref={avatarInputRef}
@@ -156,16 +185,18 @@ export function ProfileWaveHeader({
               />
             </label>
           ) : (
-            <div className="w-full h-full rounded-full border-[3px] sm:border-4 border-zinc-200 ring-4 ring-[#0B0B0D] overflow-hidden bg-[#141417]">
-              <UserAvatar
-                uid={uid ?? undefined}
-                handle={handle}
-                name={name}
-                src={avatarUrl}
-                alt={`${name} profile`}
-                sizeClass="w-full h-full"
-                imgClassName="text-3xl sm:text-4xl font-display font-extrabold"
-              />
+            <div className="w-full h-full rounded-full p-[3px] vybe-gradient-bg ring-4 ring-[#10101B] shadow-[0_0_24px_rgba(160,32,240,0.45)] overflow-hidden">
+              <div className="w-full h-full rounded-full overflow-hidden bg-[#17132A]">
+                <UserAvatar
+                  uid={uid ?? undefined}
+                  handle={handle}
+                  name={name}
+                  src={avatarUrl}
+                  alt={`${name} profile`}
+                  sizeClass="w-full h-full"
+                  imgClassName="text-3xl sm:text-4xl font-display font-extrabold"
+                />
+              </div>
             </div>
           )}
 
@@ -175,7 +206,7 @@ export function ProfileWaveHeader({
               htmlFor="vybe-profile-avatar-input"
               aria-label="Edit profile photo"
               title="Upload or replace profile photo"
-              className="absolute bottom-1 left-1 z-30 w-8 h-8 rounded-full bg-[#1C1C21] hover:bg-[#2A2A32] border-2 border-[#0B0B0D] flex items-center justify-center text-zinc-100 cursor-pointer transition"
+              className="absolute bottom-1 left-1 z-30 w-8 h-8 rounded-full bg-[#1F1A36] hover:bg-vybePurple/40 border-2 border-[#10101B] ring-1 ring-vybePurple/50 flex items-center justify-center text-vybeCyan cursor-pointer transition"
             >
               <Camera className="w-3.5 h-3.5" />
             </label>
@@ -185,7 +216,7 @@ export function ProfileWaveHeader({
           {isVerified && (
             <span
               data-testid="profile-avatar-verified-badge"
-              className="absolute bottom-0.5 right-0.5 z-30 w-8 h-8 rounded-full bg-[#0B0B0D] flex items-center justify-center"
+              className="absolute bottom-0.5 right-0.5 z-30 w-8 h-8 rounded-full bg-[#10101B] flex items-center justify-center"
             >
               <VerifiedBadge size="lg" isOfficial />
             </span>

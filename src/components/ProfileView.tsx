@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { ProfileWaveHeader } from './ProfileWaveHeader';
+import { VybeRefreshButton } from './VybeRefreshSystem';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
@@ -281,9 +282,19 @@ export function ProfileView({
   ];
 
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[#0B0B0D] pb-24 lg:pb-8">
+    <section
+      className="relative w-full h-full overflow-y-auto no-scrollbar bg-[#10101B] pb-24 lg:pb-8"
+      style={{
+        backgroundImage:
+          'radial-gradient(65% 40% at 15% 8%, rgba(160,32,240,0.16) 0%, transparent 65%), radial-gradient(55% 38% at 88% 12%, rgba(0,240,255,0.11) 0%, transparent 65%), radial-gradient(55% 40% at 50% 95%, rgba(255,42,133,0.10) 0%, transparent 70%)',
+      }}
+    >
       {/* Top Profile Utility Bar */}
-      <header className="sticky top-0 z-30 bg-[#0B0B0D]/95 backdrop-blur-md border-b border-white/8 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
+      <header className="sticky top-0 z-30 bg-[#17132A]/95 backdrop-blur-md border-b border-vybePurple/30 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 inset-x-0 h-[1.5px] bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_52%,#FF2A85_100%)] opacity-85"
+        />
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-display font-extrabold text-base text-white truncate">
             {user.name}
@@ -336,7 +347,7 @@ export function ProfileView({
             }}
             aria-label="Profile views"
             title="Profile views (Footsteps)"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1F1A36] hover:bg-vybePurple/25 border border-vybePurple/35 hover:border-vybeCyan/50 text-zinc-100 hover:text-vybeCyan transition cursor-pointer shrink-0"
           >
             <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
             {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
@@ -348,12 +359,13 @@ export function ProfileView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <VybeRefreshButton size="sm" label="profile" />
           <button
             type="button"
             onClick={onOpenSearch}
             aria-label="Toggle platform search"
             title="Search users, #hashtags, communities"
-            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+            className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
           >
             <Search className="w-4 h-4" />
           </button>
@@ -363,7 +375,7 @@ export function ProfileView({
               onClick={onOpenSettings}
               aria-label="Open settings"
               title="Settings & Privacy"
-              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
               <Settings className="w-4 h-4" />
             </button>
@@ -373,7 +385,7 @@ export function ProfileView({
             onClick={onOpenHub}
             aria-label="Open Shop and platform sections menu"
             title="Shop & All Sections"
-            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+            className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
           >
             <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
               <rect x="2" y="2" width="7" height="7" rx="1.8" />
@@ -405,7 +417,7 @@ export function ProfileView({
               <button
                 type="button"
                 onClick={onOpenEditProfile}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#1F1A36] hover:bg-vybePurple/25 border border-vybePurple/40 hover:border-vybeCyan/60 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
               >
                 <Pencil className="w-3.5 h-3.5 text-vybeCyan" />
                 <span>Edit Profile</span>
@@ -415,7 +427,7 @@ export function ProfileView({
                 <button
                   type="button"
                   onClick={onOpenFriends}
-                  className="relative min-h-[38px] px-4 py-1.5 rounded-xl vybe-gradient-bg hover:brightness-110 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer transition shadow-md whitespace-nowrap"
+                  className="relative min-h-[38px] px-4 py-1.5 rounded-xl vybe-gradient-bg border border-white/15 hover:brightness-110 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer transition shadow-[0_4px_18px_rgba(160,32,240,0.38)] whitespace-nowrap"
                 >
                   <UserPlus className="w-3.5 h-3.5" />
                   <span>Add Friends</span>
@@ -433,7 +445,7 @@ export function ProfileView({
                   onClick={onShareProfile}
                   aria-label="Share profile"
                   title="Share profile"
-                  className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer transition shrink-0"
+                  className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-vybeCyan/60 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer transition shrink-0"
                 >
                   <Share2 className="w-4 h-4" />
                 </button>
@@ -514,7 +526,7 @@ export function ProfileView({
                 {user.interests.map((interest) => (
                   <span
                     key={interest}
-                    className="text-[11px] font-medium text-zinc-300 bg-white/5 border border-white/10 rounded-lg px-2.5 py-0.5"
+                    className="text-[11px] font-medium text-purple-200 bg-vybePurple/15 border border-vybePurple/35 rounded-lg px-2.5 py-0.5"
                   >
                     {interest}
                   </span>
@@ -524,41 +536,41 @@ export function ProfileView({
           </div>
 
           {/* Stats Row (Followers / Following / Likes) */}
-          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 border-y border-white/10">
+          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 px-1 rounded-2xl bg-[#17132A]/85 border border-vybePurple/30 shadow-[0_6px_22px_rgba(0,0,0,0.3)]">
             <button
               type="button"
               onClick={() => setStatsModal('followers')}
               aria-label={`View Followers (${displayFollowers})`}
-              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
+              className="text-center py-1.5 rounded-xl hover:bg-vybePurple/15 active:scale-95 transition cursor-pointer"
             >
               <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
                 {displayFollowers}
               </div>
-              <div className="text-[11px] text-zinc-400">Followers</div>
+              <div className="text-[11px] text-purple-200/80">Followers</div>
             </button>
 
             <button
               type="button"
               onClick={() => setStatsModal('following')}
               aria-label={`View Following (${displayFollowing})`}
-              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer border-x border-white/10"
+              className="text-center py-1.5 rounded-xl hover:bg-vybeCyan/10 active:scale-95 transition cursor-pointer border-x border-vybePurple/25"
             >
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+              <div className="font-display font-extrabold text-base sm:text-lg text-vybeCyan font-mono tabular-nums">
                 {formatNumber(displayFollowing)}
               </div>
-              <div className="text-[11px] text-zinc-400">Following</div>
+              <div className="text-[11px] text-purple-200/80">Following</div>
             </button>
 
             <button
               type="button"
               onClick={() => setStatsModal('likes')}
               aria-label={`View Likes (${displayLikes})`}
-              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
+              className="text-center py-1.5 rounded-xl hover:bg-vybePink/10 active:scale-95 transition cursor-pointer"
             >
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+              <div className="font-display font-extrabold text-base sm:text-lg text-vybePink font-mono tabular-nums">
                 {displayLikes}
               </div>
-              <div className="text-[11px] text-zinc-400">Likes</div>
+              <div className="text-[11px] text-purple-200/80">Likes</div>
             </button>
           </div>
 
@@ -602,10 +614,10 @@ export function ProfileView({
                       }
                     }}
                     className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
-                      active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                      active ? 'text-white' : 'text-zinc-400 hover:text-purple-200'
                     }`}
                   >
-                    <span className="flex items-center justify-center">{t.icon}</span>
+                    <span className={`flex items-center justify-center ${active ? 'text-vybeCyan' : ''}`}>{t.icon}</span>
                     <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
                       {t.label}
                     </span>
@@ -617,7 +629,7 @@ export function ProfileView({
                       {t.count}
                     </span>
                     {active && (
-                      <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
+                      <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_55%,#FF2A85_100%)] shadow-[0_0_10px_rgba(0,240,255,0.5)]" />
                     )}
                   </button>
                 );
@@ -627,7 +639,7 @@ export function ProfileView({
 
           {/* Watch History access cleanly located inside Videos tab */}
           {profileTab === 'videos' && onOpenWatchHistory && (
-            <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl bg-card border border-white/10 px-3.5 py-2.5">
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl bg-[#17132A]/90 border border-vybePurple/30 px-3.5 py-2.5">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-8 h-8 rounded-xl bg-vybeCyan/10 border border-vybeCyan/25 flex items-center justify-center text-vybeCyan shrink-0">
                   <History className="w-4 h-4" />

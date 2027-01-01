@@ -5,7 +5,7 @@ import path from 'node:path';
 function run() {
   const root = process.cwd();
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-  const shellSrc = fs.readFileSync(path.join(root, 'src/components/AppRefreshShell.tsx'), 'utf8');
+  const shellSrc = fs.readFileSync(path.join(root, 'src/components/VybeRefreshSystem.tsx'), 'utf8');
   const firestoreSrc = fs.readFileSync(path.join(root, 'src/lib/vybeFirestore.ts'), 'utf8');
   const pwaSrc = fs.readFileSync(path.join(root, 'src/components/PWAInstallBanner.tsx'), 'utf8');
   const profileSrc = fs.readFileSync(path.join(root, 'src/components/ProfileView.tsx'), 'utf8');
@@ -36,28 +36,27 @@ function run() {
     assert(slice.includes(field), `mapFirestoreVideoDoc must restore ${field}`);
   }
 
-  // 3. AppRefreshShell matches FeedView pull-to-refresh pill, cyan spinner, and retry error banner
-  assert(shellSrc.includes('Pull to refresh'), 'AppRefreshShell must show Pull to refresh');
-  assert(shellSrc.includes('Release to refresh'), 'AppRefreshShell must show Release to refresh');
-  assert(shellSrc.includes('Refreshing ${label}...'), 'AppRefreshShell must show Refreshing state');
-  assert(shellSrc.includes('bg-obsidian/90 border border-white/15 backdrop-blur-md'), 'AppRefreshShell must match Feed glass pill style');
-  assert(shellSrc.includes('text-vybeCyan'), 'AppRefreshShell must use cyan RefreshCw icon');
-  assert(shellSrc.includes('Retry'), 'AppRefreshShell must include Retry action on error');
-  assert(shellSrc.includes('APP_REFRESH_PULL_TRIGGER_PX = 68'), 'AppRefreshShell must match Feed pull threshold');
+  // 3. VybeRefreshSystem implements top-edge sync bar, elastic radial ring, haptic threshold, and retry notice
+  assert(shellSrc.includes('data-testid="vybe-top-sync-bar"'), 'VybeRefreshSystem must render top-edge sync bar');
+  assert(shellSrc.includes('data-testid="vybe-elastic-refresh-indicator"'), 'VybeRefreshSystem must render elastic radial pull ring');
+  assert(shellSrc.includes('VYBE_REFRESH_THRESHOLD_PX = 72'), 'VybeRefreshSystem must define elastic pull threshold');
+  assert(shellSrc.includes('navigator.vibrate'), 'VybeRefreshSystem must support optional Android haptic tick');
+  assert(shellSrc.includes('Updated'), 'VybeRefreshSystem must show brief Updated confirmation');
+  assert(shellSrc.includes('Retry'), 'VybeRefreshSystem must include Retry action on error');
 
-  // 4. App.tsx wraps all non-Feed views in AppRefreshShell backed by handleRefreshAppSection
-  assert(appSrc.includes('<AppRefreshShell'), 'App.tsx must wrap non-home sections in AppRefreshShell');
-  assert(appSrc.includes('handleRefreshAppSection(activeSection)'), 'App.tsx must wire handleRefreshAppSection');
-  assert(appSrc.includes('getSectionRefreshLabel(activeSection)'), 'App.tsx must display section-specific refresh labels');
+  // 4. App.tsx wraps non-Feed views in VybeRefreshSurface backed by handleRefreshSection + background resume sync
+  assert(appSrc.includes('<VybeRefreshSurface'), 'App.tsx must wrap non-home sections in VybeRefreshSurface');
+  assert(appSrc.includes('handleRefreshSection(activeSection)'), 'App.tsx must wire handleRefreshSection');
+  assert(appSrc.includes('getSectionLabel(activeSection)'), 'App.tsx must pass section labels');
+  assert(appSrc.includes('visibilitychange'), 'App.tsx must silently refresh stale content on app resume');
 
-  // 5. Key section headers include FeedStyleRefreshButton
-  assert(profileSrc.includes('<FeedStyleRefreshButton'), 'ProfileView must include FeedStyleRefreshButton');
-  assert(inboxSrc.includes('<FeedStyleRefreshButton'), 'InboxView must include FeedStyleRefreshButton');
-  assert(creatorProfileSrc.includes('<FeedStyleRefreshButton'), 'CreatorProfileView must include FeedStyleRefreshButton');
-  assert(soundsSrc.includes('<FeedStyleRefreshButton'), 'SoundsDiscoverView must include FeedStyleRefreshButton');
+  // 5. Key section headers include VybeRefreshButton
+  assert(profileSrc.includes('<VybeRefreshButton'), 'ProfileView must include VybeRefreshButton');
+  assert(inboxSrc.includes('<VybeRefreshButton'), 'InboxView must include VybeRefreshButton');
+  assert(creatorProfileSrc.includes('<VybeRefreshButton'), 'CreatorProfileView must include VybeRefreshButton');
+  assert(soundsSrc.includes('<VybeRefreshButton'), 'SoundsDiscoverView must include VybeRefreshButton');
 
-  // 6. PWA Update Ready pill matches Feed refresh glass pill style
-  assert(pwaSrc.includes('bg-obsidian/90 border border-white/15 backdrop-blur-md'), 'PWA update pill must match Feed refresh glass pill');
+  // 6. PWA Update Ready pill remains intact
   assert(pwaSrc.includes('text-vybeCyan'), 'PWA update pill must use cyan RefreshCw');
 
   console.log('ALL APP REFRESH & FIRESTORE RESTORE TESTS PASSED (6/6)');

@@ -191,10 +191,20 @@
   mask-image: linear-gradient(to bottom, transparent 0%, black 22%, black 100%);
 }
 
+@keyframes vybe-sync-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-spin-slow,
   .animate-marquee,
-  .animate-pulse-glow {
+  .animate-pulse-glow,
+  [data-testid='vybe-top-sync-bar'] > div {
     animation: none;
   }
 }

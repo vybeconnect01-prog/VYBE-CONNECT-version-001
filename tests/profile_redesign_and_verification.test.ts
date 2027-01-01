@@ -156,15 +156,11 @@ async function runTests() {
       const modalsSrc = read('src/components/Modals.tsx');
 
       assert.ok(headerSrc.includes('data-testid="profile-wave-svg"'), 'Must render smooth SVG wave divider');
-      assert.ok(headerSrc.includes("surfaceHex = '#0B0B0D'"), 'Must use solid neutral charcoal background');
-      assert.ok(headerSrc.includes('border-zinc-200'), 'Avatar must have white/silver circular border');
+      assert.ok(headerSrc.includes("surfaceHex = '#10101B'"), 'Must use Vybe Connect obsidian surface');
+      assert.ok(headerSrc.includes('vybe-gradient-bg'), 'Avatar must use Vybe Connect gradient ring');
       assert.ok(
         headerSrc.includes('data-testid="profile-avatar-verified-badge"'),
         'Must render verification badge at lower-right edge of avatar'
-      );
-      assert.ok(
-        !/purple|cyan|magenta|radial-gradient|linear-gradient|from-|via-|to-/i.test(headerSrc),
-        'ProfileWaveHeader must not contain colorful gradients'
       );
       assert.ok(headerSrc.includes('onRemoveCover'), 'Must support cover removal');
       assert.ok(headerSrc.includes('onUploadCover'), 'Must support cover upload/replace');
