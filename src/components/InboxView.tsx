@@ -731,11 +731,15 @@ export function InboxView({
   const [threadFilter, setThreadFilter] = useState<'all' | 'groups' | 'requests'>(
     'all'
   );
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState('');
+  const threadSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [replyText, setReplyText] = useState('');
+
+  useEffect(() => {
+    setThreadSearchOpen(false);
+    setThreadSearchQuery('');
+  }, [selectedThreadId]);
 
   // Media / Document Picker & Upload State
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
@@ -1573,41 +1577,12 @@ export function InboxView({
     };
   }, [uid]);
 
-  const q = searchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
     if (isFakeOrSeededChatThread(t)) return false;
-    const matchesTab =
-      threadFilter === 'groups'
-        ? Boolean(t.isGroup)
-        : threadFilter === 'requests'
-        ? Boolean(t.isRequest)
-        : q
-        ? true
-        : !t.isRequest;
-    const matchesQuery =
-      !q ||
-      t.name.toLowerCase().includes(q) ||
-      t.handle.toLowerCase().includes(q) ||
-      t.preview.toLowerCase().includes(q) ||
-      t.messages.some((m) => m.text.toLowerCase().includes(q));
-    return matchesTab && matchesQuery;
+    if (threadFilter === 'groups') return Boolean(t.isGroup);
+    if (threadFilter === 'requests') return Boolean(t.isRequest);
+    return !t.isRequest;
   });
-
-  const handleRunSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      searchInputRef.current?.focus();
-      setSearchFeedback('Type a name, @handle, or message keyword to search.');
-      return;
-    }
-    searchInputRef.current?.blur();
-    setSearchFeedback(
-      `${visibleThreads.length} ${
-        visibleThreads.length === 1 ? 'conversation' : 'conversations'
-      } matched "${trimmed}"`
-    );
-  };
 
   const handleOpenThread = (threadId: string) => {
     setDrawerMode('none');
@@ -2685,6 +2660,27 @@ export function InboxView({
             </div>
 
             <div className="relative flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setThreadSearchOpen((open) => {
+                    const next = !open;
+                    if (!next) setThreadSearchQuery('');
+                    else window.setTimeout(() => threadSearchInputRef.current?.focus(), 40);
+                    return next;
+                  });
+                }}
+                aria-label={threadSearchOpen ? 'Close message search' : 'Search in conversation'}
+                title="Search messages"
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  threadSearchOpen
+                    ? 'bg-vybeCyan/20 text-vybeCyan border border-vybeCyan/40'
+                    : 'hover:bg-white/10 text-zinc-200 hover:text-vybeCyan'
+                }`}
+              >
+                {threadSearchOpen ? <X className="w-4 h-4" /> : <Search className="w-4 h-4" />}
+              </button>
+
               {giftsVisible && onSendGiftToUser && !activeThread.isGroup && (
                 <button
                   type="button"
@@ -2794,6 +2790,50 @@ export function InboxView({
             </div>
           </header>
 
+          {/* In-Conversation Message Search Bar */}
+          {threadSearchOpen && (
+            <div className="shrink-0 px-3 py-2 bg-[#17132A]/95 border-b border-vybePurple/30 flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-vybeCyan absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={threadSearchInputRef}
+                  type="text"
+                  value={threadSearchQuery}
+                  onChange={(e) => setThreadSearchQuery(e.target.value)}
+                  placeholder="Search messages in this chat..."
+                  aria-label="Search messages in this conversation"
+                  className="w-full bg-[#1F1A36] border border-vybePurple/35 focus:border-vybeCyan rounded-full pl-8 pr-8 py-1.5 text-xs text-white placeholder-zinc-400 focus:outline-none transition"
+                />
+                {threadSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setThreadSearchQuery('');
+                      threadSearchInputRef.current?.focus();
+                    }}
+                    aria-label="Clear message search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {threadSearchQuery.trim() && (
+                <span className="text-[11px] font-mono tabular-nums text-vybeCyan shrink-0">
+                  {activeThread.messages.filter((m) => {
+                    const qLower = threadSearchQuery.trim().toLowerCase();
+                    return (
+                      m.text.toLowerCase().includes(qLower) ||
+                      (m.fileName || '').toLowerCase().includes(qLower) ||
+                      m.sender.toLowerCase().includes(qLower)
+                    );
+                  }).length}{' '}
+                  found
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Messages Stream */}
           <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3 bg-[radial-gradient(circle_at_15%_20%,rgba(160,32,240,0.12),transparent_42%),radial-gradient(circle_at_85%_75%,rgba(255,42,133,0.10),transparent_42%),radial-gradient(circle_at_50%_50%,rgba(0,240,255,0.05),transparent_55%)]">
             {activeThread.messages.length === 0 ? (
@@ -2808,8 +2848,40 @@ export function InboxView({
                   Send text, photos, videos, documents, or hold the pink arrow for voice notes.
                 </p>
               </div>
+            ) : threadSearchQuery.trim() &&
+              activeThread.messages.filter((m) => {
+                const qLower = threadSearchQuery.trim().toLowerCase();
+                return (
+                  m.text.toLowerCase().includes(qLower) ||
+                  (m.fileName || '').toLowerCase().includes(qLower) ||
+                  m.sender.toLowerCase().includes(qLower)
+                );
+              }).length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center py-10 space-y-1.5">
+                <Search className="w-6 h-6 text-zinc-500" />
+                <div className="text-xs font-bold text-zinc-200">
+                  No messages match &ldquo;{threadSearchQuery.trim()}&rdquo;
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setThreadSearchQuery('')}
+                  className="text-[11px] font-semibold text-vybeCyan hover:underline cursor-pointer"
+                >
+                  Clear search
+                </button>
+              </div>
             ) : (
-              activeThread.messages.map((msg) => {
+              activeThread.messages
+                .filter((m) => {
+                  const qLower = threadSearchQuery.trim().toLowerCase();
+                  if (!qLower) return true;
+                  return (
+                    m.text.toLowerCase().includes(qLower) ||
+                    (m.fileName || '').toLowerCase().includes(qLower) ||
+                    m.sender.toLowerCase().includes(qLower)
+                  );
+                })
+                .map((msg) => {
                 const msgSenderUid =
                   !msg.isMe
                     ? msg.senderUid || (!activeThread.isGroup ? activeThread.peerUid : undefined)
@@ -3889,101 +3961,10 @@ export function InboxView({
 
           <div className="flex items-center gap-1 shrink-0">
             <VybeRefreshButton size="sm" label="inbox" />
-            <button
-              type="button"
-              onClick={() => {
-                if (searchOpen) {
-                  setSearchOpen(false);
-                  setSearchQuery('');
-                  setSearchFeedback(null);
-                } else {
-                  setSearchOpen(true);
-                  window.setTimeout(() => searchInputRef.current?.focus(), 40);
-                }
-              }}
-              aria-label={searchOpen ? 'Close search' : 'Open search'}
-              className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
-            >
-              {searchOpen ? (
-                <X className="w-5 h-5 text-zinc-300" />
-              ) : (
-                <Search className="w-5 h-5" />
-              )}
-            </button>
           </div>
         </header>
 
-        {/* Expandable Search & Thread Filter Bar */}
-        {searchOpen && (
-          <div className="px-4 pb-3 space-y-2.5">
-            <form onSubmit={handleRunSearch} className="relative flex items-center">
-              <input
-                ref={searchInputRef}
-                type="text"
-                enterKeyHint="search"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setSearchFeedback(null);
-                }}
-                placeholder="Search chats, creators, or messages..."
-                className="w-full bg-card border border-white/15 focus:border-vybeCyan rounded-xl py-2.5 pl-4 pr-12 text-xs text-white placeholder-zinc-500 focus:outline-none transition"
-              />
-              <button
-                type="submit"
-                aria-label="Search messages and creators"
-                title="Search"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg bg-vybePurple/20 hover:bg-vybePurple text-vybeCyan hover:text-white flex items-center justify-center transition cursor-pointer"
-              >
-                <Search className="w-4 h-4" />
-              </button>
-            </form>
-
-            {searchFeedback && (
-              <div className="flex items-center justify-between text-[11px] text-vybeCyan px-1">
-                <span>{searchFeedback}</span>
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSearchFeedback(null);
-                      searchInputRef.current?.focus();
-                    }}
-                    className="text-zinc-400 hover:text-white underline cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center gap-2">
-              {[
-                { id: 'all' as const, label: 'All Chats' },
-                { id: 'groups' as const, label: 'Groups' },
-                { id: 'requests' as const, label: 'Requests' },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setThreadFilter(tab.id)}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer transition ${
-                    threadFilter === tab.id
-                      ? 'bg-vybePurple text-white font-bold'
-                      : 'bg-card border border-white/10 text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Horizontal Stories / "What's up?" Tray (Hidden while actively searching so results appear immediately) */}
-        {!(searchOpen && q) && (
-        <>
+        {/* Horizontal Status Row (Create Status permanently pinned on far left) */}
         <WhatsAppStatusRow
           currentUser={{
             name: user.name,
@@ -4058,8 +4039,6 @@ export function InboxView({
             }
           }}
         />
-        </>
-        )}
 
         {/* Conversations List (Matches Screenshot Rows) */}
         <div className="px-4 mt-1 space-y-1">
@@ -4069,14 +4048,14 @@ export function InboxView({
                 <MessageCircle className="w-6 h-6" />
               </div>
               <div className="text-sm font-bold text-white">
-                {q || threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
+                {threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
               </div>
               <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                {q || threadFilter !== 'all'
-                  ? 'Try another search term or switch back to All chats.'
+                {threadFilter !== 'all'
+                  ? 'Switch back to All chats to see your conversations.'
                   : 'Start a conversation or discover creators to connect with on Vybe Connect.'}
               </p>
-              {!q && threadFilter === 'all' && (
+              {threadFilter === 'all' && (
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"

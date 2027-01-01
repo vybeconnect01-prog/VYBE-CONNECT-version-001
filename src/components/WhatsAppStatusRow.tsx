@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Type } from 'lucide-react';
+import { Camera, Plus, Type, X } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -9,10 +9,10 @@ const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
 const VIEWED_STORAGE_KEY = 'vybe_viewed_status_ids_v1';
 
 const TEXT_STATUS_GRADIENTS = [
-  'linear-gradient(135deg, #6d28d9, #db2777)',
-  'linear-gradient(135deg, #0ea5e9, #4f46e5)',
-  'linear-gradient(135deg, #059669, #0891b2)',
-  'linear-gradient(135deg, #18181b, #581c87)',
+  'linear-gradient(135deg, #A020F0 0%, #FF2A85 100%)',
+  'linear-gradient(135deg, #00F0FF 0%, #5B21B6 100%)',
+  'linear-gradient(135deg, #0EA5E9 0%, #A020F0 55%, #FF2A85 100%)',
+  'linear-gradient(135deg, #17132A 0%, #6D28D9 60%, #FF2A85 100%)',
 ];
 
 function readViewedStatusIds(): Set<string> {
@@ -62,17 +62,24 @@ interface ActiveStoryState {
 }
 
 interface SegmentedRingProps {
+  idPrefix: string;
   total: number;
   viewedCount: number;
   size?: number;
 }
 
-function SegmentedRing({ total, viewedCount, size = 68 }: SegmentedRingProps) {
-  const stroke = 2.5;
+/**
+ * Circular segmented ring around each status avatar:
+ * - Unseen segments: colourful Vybe Connect gradient (cyan -> purple -> pink)
+ * - Viewed segments: muted grey (#52525b)
+ */
+function SegmentedRing({ idPrefix, total, viewedCount, size = 68 }: SegmentedRingProps) {
+  const stroke = 2.75;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
-  const gap = total > 1 ? 4 : 0;
+  const gap = total > 1 ? 4.5 : 0;
   const segmentLength = Math.max(2, (circumference - total * gap) / Math.max(1, total));
+  const gradientId = `vybe-status-ring-${idPrefix.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <svg
@@ -81,6 +88,13 @@ function SegmentedRing({ total, viewedCount, size = 68 }: SegmentedRingProps) {
       className="absolute inset-0 -rotate-90 pointer-events-none"
       aria-hidden="true"
     >
+      <defs>
+        <linearGradient id={gradientId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#00F0FF" />
+          <stop offset="52%" stopColor="#A020F0" />
+          <stop offset="100%" stopColor="#FF2A85" />
+        </linearGradient>
+      </defs>
       {Array.from({ length: total }).map((_, idx) => {
         const isViewed = idx < viewedCount;
         return (
@@ -90,7 +104,7 @@ function SegmentedRing({ total, viewedCount, size = 68 }: SegmentedRingProps) {
             cy={size / 2}
             r={radius}
             fill="none"
-            stroke={isViewed ? '#4b5563' : '#d946ef'}
+            stroke={isViewed ? '#52525b' : `url(#${gradientId})`}
             strokeWidth={stroke}
             strokeDasharray={`${segmentLength} ${circumference - segmentLength}`}
             strokeDashoffset={-(idx * (segmentLength + gap))}
@@ -104,7 +118,7 @@ function SegmentedRing({ total, viewedCount, size = 68 }: SegmentedRingProps) {
 
 function WaveformBadge() {
   return (
-    <span className="absolute bottom-0 right-0 h-5 w-5 rounded-full bg-fuchsia-600 flex items-center justify-center border-2 border-[#120d1d]">
+    <span className="absolute bottom-0 right-0 h-5 w-5 rounded-full vybe-gradient-bg flex items-center justify-center border-2 border-[#10101B]">
       <svg
         width="10"
         height="10"
@@ -140,6 +154,7 @@ export function WhatsAppStatusRow({
   onCreateTextStatus,
 }: WhatsAppStatusRowProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewerSwipeStartXRef = useRef<number | null>(null);
   const [viewedIds, setViewedIds] = useState<Set<string>>(() => readViewedStatusIds());
   const [myStatuses, setMyStatuses] = useState<StatusSlide[]>(initialMyStatuses);
   const [creators, setCreators] = useState<StatusCreator[]>(initialCreators);
@@ -148,6 +163,7 @@ export function WhatsAppStatusRow({
   const [isPaused, setIsPaused] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [textModalOpen, setTextModalOpen] = useState(false);
   const [textDraft, setTextDraft] = useState('');
   const [textBgIndex, setTextBgIndex] = useState(0);
@@ -198,6 +214,7 @@ export function WhatsAppStatusRow({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setCreateMenuOpen(false);
 
     let type: 'image' | 'video' | 'audio' = 'image';
     if (file.type.startsWith('video')) type = 'video';
@@ -209,8 +226,8 @@ export function WhatsAppStatusRow({
         const saved = await onCreateMediaStatus(file, type);
         if (saved) {
           setMyStatuses((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
-          return;
         }
+        return;
       } finally {
         setIsUploading(false);
       }
@@ -242,8 +259,8 @@ export function WhatsAppStatusRow({
           setMyStatuses((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
           setTextDraft('');
           setTextModalOpen(false);
-          return;
         }
+        return;
       }
       setMyStatuses((prev) => [
         {
@@ -362,12 +379,7 @@ export function WhatsAppStatusRow({
   useEffect(() => {
     if (!activeStory || isPaused) return;
     const interval = window.setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 100) {
-          return 100;
-        }
-        return prev + 2;
-      });
+      setProgress((prev) => (prev >= 100 ? 100 : prev + 2));
     }, 100);
     return () => window.clearInterval(interval);
   }, [activeStory, isPaused]);
@@ -399,27 +411,25 @@ export function WhatsAppStatusRow({
   const currentSlide =
     activeStory && currentViewerGroup ? currentViewerGroup.slides[activeStory.slideIndex] : undefined;
 
-  return (
-    <div className="px-4 py-2">
-      <div className="flex items-center justify-between mb-2">
-        <div className="text-xs font-medium text-gray-400">Status updates</div>
-        <button
-          type="button"
-          onClick={() => setTextModalOpen(true)}
-          className="inline-flex items-center gap-1 text-[11px] font-semibold text-vybeCyan hover:text-white cursor-pointer"
-        >
-          <Type className="w-3 h-3" />
-          <span>Text</span>
-        </button>
-      </div>
+  const latestMySlide = activeMyStatuses[0];
 
-      {/* Pinned left "Your status" avatar + separate horizontal snap-scroll carousel */}
-      <div className="flex items-start gap-3">
-        {/* Pinned My Status / Create */}
-        <div className="flex flex-col items-center shrink-0">
+  return (
+    <div
+      data-testid="status-row-container"
+      data-no-refresh="true"
+      className="px-4 py-2.5 border-b border-vybePurple/20"
+    >
+      {/* Create Status permanently pinned on far left; other users scroll horizontally beside it */}
+      <div className="flex items-start gap-2.5">
+        {/* Permanently Pinned Far-Left: Create Status / Your Status */}
+        <div
+          data-testid="create-status-pinned"
+          className="relative flex flex-col items-center shrink-0 pr-2 border-r border-white/10"
+        >
           <div className="relative h-[68px] w-[68px] flex items-center justify-center">
             {activeMyStatuses.length > 0 && (
               <SegmentedRing
+                idPrefix="self"
                 total={activeMyStatuses.length}
                 viewedCount={activeMyStatuses.length}
               />
@@ -436,24 +446,32 @@ export function WhatsAppStatusRow({
                     slideIndex: 0,
                   });
                 } else {
-                  fileInputRef.current?.click();
+                  setCreateMenuOpen(true);
                 }
               }}
               aria-label={activeMyStatuses.length > 0 ? 'View my status' : 'Create status'}
-              className="h-14 w-14 rounded-full bg-[#24202e] flex items-center justify-center text-white font-bold text-lg overflow-hidden cursor-pointer border border-white/10"
+              className="h-14 w-14 rounded-full bg-[#1F1A36] flex items-center justify-center text-white font-bold text-lg overflow-hidden cursor-pointer border border-vybePurple/35 hover:border-vybeCyan/60 transition"
             >
-              {activeMyStatuses[0]?.type === 'image' && activeMyStatuses[0]?.url ? (
+              {latestMySlide?.type === 'image' && latestMySlide?.url ? (
                 <img
-                  src={activeMyStatuses[0].url}
+                  src={latestMySlide.url}
                   alt="My status"
                   className="h-full w-full object-cover"
                 />
-              ) : activeMyStatuses[0]?.type === 'text' ? (
+              ) : latestMySlide?.type === 'video' && latestMySlide?.url ? (
+                <video
+                  src={latestMySlide.url}
+                  muted
+                  playsInline
+                  preload="metadata"
+                  className="h-full w-full object-cover pointer-events-none"
+                />
+              ) : latestMySlide?.type === 'text' ? (
                 <span
                   className="h-full w-full flex items-center justify-center text-[9px] font-bold px-1 text-center leading-tight"
-                  style={{ background: activeMyStatuses[0].bgColor || TEXT_STATUS_GRADIENTS[0] }}
+                  style={{ background: latestMySlide.bgColor || TEXT_STATUS_GRADIENTS[0] }}
                 >
-                  {(activeMyStatuses[0].caption || '').slice(0, 14)}
+                  {(latestMySlide.caption || '').slice(0, 16)}
                 </span>
               ) : currentUser.avatarUrl ? (
                 <img
@@ -469,14 +487,15 @@ export function WhatsAppStatusRow({
             <button
               type="button"
               disabled={isUploading}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => setCreateMenuOpen(true)}
               aria-label="Add status"
-              className="absolute bottom-0 right-0 h-6 w-6 rounded-full bg-fuchsia-600 text-white flex items-center justify-center text-base font-bold border-2 border-[#120d1d] cursor-pointer disabled:opacity-50"
+              title="Create photo, video, or text status"
+              className="absolute bottom-0 right-0 h-6 w-6 rounded-full vybe-gradient-bg text-white flex items-center justify-center border-2 border-[#10101B] shadow-[0_2px_10px_rgba(160,32,240,0.45)] cursor-pointer hover:brightness-110 disabled:opacity-50"
             >
-              +
+              <Plus className="w-3.5 h-3.5" strokeWidth={3} />
             </button>
           </div>
-          <span className="mt-1.5 text-xs text-gray-300">
+          <span className="mt-1.5 text-[11px] font-semibold text-zinc-200 whitespace-nowrap max-w-[72px] truncate">
             {isUploading ? 'Posting…' : activeMyStatuses.length > 0 ? 'Your status' : 'Create'}
           </span>
           <input
@@ -488,16 +507,22 @@ export function WhatsAppStatusRow({
           />
         </div>
 
-        {/* Separate Horizontal Snap-Scrolling Container for Friends / Creators */}
-        <div className="flex-1 min-w-0 flex items-center gap-3 overflow-x-auto snap-x snap-mandatory scroll-smooth pb-1 no-scrollbar">
+        {/* Horizontal Swipeable List of Other Users' Statuses (Scrollbar Hidden) */}
+        <div
+          data-testid="status-scroll-track"
+          className="flex-1 min-w-0 flex items-start gap-3 overflow-x-auto overflow-y-hidden snap-x snap-mandatory scroll-smooth touch-pan-x pb-0.5 no-scrollbar"
+        >
           {activeCreators.map((creator, idx) => {
             const viewedCount = creator.slides.filter((s) => s.viewed).length;
+            const allViewed = viewedCount >= creator.slides.length;
             const hasAudio = creator.slides.some((s) => s.type === 'audio');
 
             return (
               <button
                 key={creator.id}
                 type="button"
+                data-status-creator={creator.id}
+                data-status-viewed={allViewed ? 'true' : 'false'}
                 onClick={() => {
                   setProgress(0);
                   setActiveStory({
@@ -506,22 +531,28 @@ export function WhatsAppStatusRow({
                     slideIndex: 0,
                   });
                 }}
-                className="flex flex-col items-center shrink-0 snap-start cursor-pointer"
+                className="flex flex-col items-center shrink-0 snap-start cursor-pointer group"
               >
                 <div className="relative h-[68px] w-[68px] flex items-center justify-center">
                   <SegmentedRing
+                    idPrefix={`${creator.id}-${idx}`}
                     total={creator.slides.length}
                     viewedCount={viewedCount}
                   />
                   <UserAvatar
+                    uid={creator.id}
                     handle={creator.handle}
                     name={creator.name}
                     src={creator.avatar}
-                    sizeClass="h-14 w-14"
+                    sizeClass="h-14 w-14 group-active:scale-95 transition-transform"
                   />
                   {hasAudio && <WaveformBadge />}
                 </div>
-                <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
+                <span
+                  className={`mt-1.5 inline-flex items-center justify-center gap-0.5 text-[11px] max-w-[74px] ${
+                    allViewed ? 'text-zinc-400 font-medium' : 'text-white font-semibold'
+                  }`}
+                >
                   <span className="truncate">{creator.name}</span>
                   {isOfficialVybeAccount({ uid: creator.id, handle: creator.handle }) && (
                     <VerifiedBadge size="xs" isOfficial />
@@ -532,6 +563,66 @@ export function WhatsAppStatusRow({
           })}
         </div>
       </div>
+
+      {/* Create Status Quick Picker (Photo / Video or Text Status) */}
+      {createMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create status"
+          onClick={() => setCreateMenuOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-3xl bg-[#17132A] border border-vybePurple/35 p-4 shadow-2xl space-y-2.5"
+          >
+            <div className="flex items-center justify-between pb-1">
+              <span className="font-display font-extrabold text-sm text-white">Create Status</span>
+              <button
+                type="button"
+                onClick={() => setCreateMenuOpen(false)}
+                aria-label="Close create status menu"
+                className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setCreateMenuOpen(false);
+                fileInputRef.current?.click();
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl bg-[#1F1A36] hover:bg-vybePurple/25 border border-vybePurple/30 flex items-center gap-3 text-left cursor-pointer transition"
+            >
+              <span className="w-9 h-9 rounded-full vybe-gradient-bg flex items-center justify-center text-white shrink-0">
+                <Camera className="w-4.5 h-4.5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-bold text-white">Photo or Video</span>
+                <span className="block text-[11px] text-zinc-400">Upload from your gallery</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreateMenuOpen(false);
+                setTextModalOpen(true);
+              }}
+              className="w-full px-3.5 py-3 rounded-2xl bg-[#1F1A36] hover:bg-vybeCyan/15 border border-vybePurple/30 flex items-center gap-3 text-left cursor-pointer transition"
+            >
+              <span className="w-9 h-9 rounded-full bg-vybeCyan/20 border border-vybeCyan/40 flex items-center justify-center text-vybeCyan shrink-0">
+                <Type className="w-4.5 h-4.5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-bold text-white">Text Status</span>
+                <span className="block text-[11px] text-zinc-400">Share a colourful note</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Text Status Composer Modal */}
       {textModalOpen && (
@@ -585,13 +676,30 @@ export function WhatsAppStatusRow({
       {/* Full-Screen Status Viewer */}
       {activeStory && currentViewerGroup && currentSlide && (
         <div
+          data-testid="status-fullscreen-viewer"
           className="fixed inset-0 z-50 bg-black flex flex-col justify-between select-none"
-          onPointerDown={() => setIsPaused(true)}
-          onPointerUp={() => setIsPaused(false)}
-          onPointerCancel={() => setIsPaused(false)}
+          onPointerDown={(e) => {
+            viewerSwipeStartXRef.current = e.clientX;
+            setIsPaused(true);
+          }}
+          onPointerUp={(e) => {
+            setIsPaused(false);
+            if (viewerSwipeStartXRef.current !== null) {
+              const dx = e.clientX - viewerSwipeStartXRef.current;
+              viewerSwipeStartXRef.current = null;
+              if (Math.abs(dx) > 56) {
+                if (dx < 0) goNext();
+                else goPrev();
+              }
+            }
+          }}
+          onPointerCancel={() => {
+            viewerSwipeStartXRef.current = null;
+            setIsPaused(false);
+          }}
         >
           {/* Progress Bars & Header */}
-          <div className="p-3 pt-4 bg-gradient-to-b from-black/80 to-transparent z-10">
+          <div className="p-3 pt-[max(16px,env(safe-area-inset-top))] bg-gradient-to-b from-black/85 to-transparent z-10">
             <div className="flex gap-1.5 mb-3">
               {currentViewerGroup.slides.map((sl, i) => {
                 const width =
@@ -603,10 +711,10 @@ export function WhatsAppStatusRow({
                 return (
                   <div
                     key={sl.id}
-                    className="h-1 flex-1 rounded-full bg-white/30 overflow-hidden"
+                    className="h-1 flex-1 rounded-full bg-white/25 overflow-hidden"
                   >
                     <div
-                      className="h-full bg-fuchsia-500 transition-all duration-100"
+                      className="h-full bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_55%,#FF2A85_100%)] transition-all duration-100"
                       style={{ width }}
                     />
                   </div>
@@ -615,7 +723,7 @@ export function WhatsAppStatusRow({
             </div>
 
             <div className="flex items-center justify-between text-white">
-              <span className="inline-flex items-center gap-1 font-semibold text-sm min-w-0">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-sm min-w-0">
                 <span className="truncate">{currentViewerGroup.name}</span>
                 {'id' in currentViewerGroup &&
                   isOfficialVybeAccount({
@@ -630,9 +738,9 @@ export function WhatsAppStatusRow({
                   setActiveStory(null);
                 }}
                 aria-label="Close status viewer"
-                className="px-2 py-1 text-sm text-gray-300 hover:text-white cursor-pointer"
+                className="w-9 h-9 rounded-full hover:bg-white/15 flex items-center justify-center text-zinc-200 hover:text-white cursor-pointer"
               >
-                ✕
+                <X className="w-5 h-5" />
               </button>
             </div>
           </div>
@@ -677,8 +785,8 @@ export function WhatsAppStatusRow({
             )}
 
             {currentSlide.type === 'audio' && (
-              <div className="w-full max-w-sm rounded-2xl bg-gradient-to-br from-purple-900/90 to-fuchsia-900/90 p-6 text-center text-white shadow-xl space-y-3">
-                <div className="text-sm font-medium text-fuchsia-200">Voice Status</div>
+              <div className="w-full max-w-sm rounded-2xl bg-gradient-to-br from-[#2B1055]/95 to-[#86198F]/95 p-6 text-center text-white shadow-xl space-y-3 border border-white/15">
+                <div className="text-sm font-medium text-vybeCyan">Voice Status</div>
                 {currentSlide.caption && (
                   <p className="text-sm text-white/90 leading-relaxed">{currentSlide.caption}</p>
                 )}
@@ -714,7 +822,7 @@ export function WhatsAppStatusRow({
             <form
               onSubmit={handleReplySubmit}
               onPointerDown={(e) => e.stopPropagation()}
-              className="p-3 bg-gradient-to-t from-black/90 to-transparent flex gap-2 z-10"
+              className="p-3 pb-[max(14px,env(safe-area-inset-bottom))] bg-gradient-to-t from-black/90 to-transparent flex gap-2 z-10"
             >
               <input
                 type="text"
@@ -723,11 +831,11 @@ export function WhatsAppStatusRow({
                 onBlur={() => setIsPaused(false)}
                 onChange={(e) => setReplyText(e.target.value)}
                 placeholder={`Reply to ${currentViewerGroup.name}...`}
-                className="flex-1 rounded-full bg-white/15 px-4 py-2.5 text-sm text-white placeholder-gray-300 focus:outline-none"
+                className="flex-1 rounded-full bg-white/15 px-4 py-2.5 text-sm text-white placeholder-zinc-300 focus:outline-none focus:ring-2 focus:ring-vybeCyan/50"
               />
               <button
                 type="submit"
-                className="rounded-full bg-fuchsia-600 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+                className="rounded-full vybe-gradient-bg px-5 py-2 text-sm font-semibold text-white cursor-pointer hover:brightness-110"
               >
                 Send
               </button>
