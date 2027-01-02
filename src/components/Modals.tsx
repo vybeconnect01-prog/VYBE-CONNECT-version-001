@@ -56,6 +56,7 @@ import {
   formatKesCurrency,
   formatUsdAmount,
   getVcPerUsd,
+  giftMatchesCategory,
 } from '../data/giftCatalogue';
 import {
   COIN_PACKAGES,
@@ -628,6 +629,8 @@ interface GiftTrayModalProps {
   recipientHandle: string;
   coins: number;
   bonusCoins?: number;
+  demoCoins?: number;
+  canUseDemoVc?: boolean;
   giftCatalog: GiftTier[];
   giftCategories?: GiftCategoryConfig[];
   ageVerified?: boolean;
@@ -648,6 +651,8 @@ export function GiftTrayModal({
   recipientHandle,
   coins,
   bonusCoins = 0,
+  demoCoins = 0,
+  canUseDemoVc = false,
   giftCatalog,
   giftCategories = DEFAULT_GIFT_CATEGORY_CONFIGS,
   ageVerified = true,
@@ -690,12 +695,14 @@ export function GiftTrayModal({
         ? true
         : selectedCategory === 'Favorites'
         ? favSet.has(g.id)
-        : g.category === selectedCategory;
+        : giftMatchesCategory(g, selectedCategory);
     const tierMatch = selectedTier === 'All' || g.rarity === selectedTier;
     const qMatch =
       !q ||
       g.name.toLowerCase().includes(q) ||
       g.category.toLowerCase().includes(q) ||
+      (Array.isArray(g.categories) && g.categories.some((cat) => cat.toLowerCase().includes(q))) ||
+      (g.safariId ? `safari ${g.safariId}`.includes(q) : false) ||
       g.rarity.toLowerCase().includes(q) ||
       (g.animationLevel ? `l${g.animationLevel}` : '').includes(q);
     return catMatch && tierMatch && qMatch;
@@ -708,7 +715,15 @@ export function GiftTrayModal({
     return gift ? { ...bundle, gift } : null;
   }).filter((b): b is NonNullable<typeof b> => Boolean(b));
 
-  const activeBalance = fundingSource === 'bonus' ? bonusCoins : coins;
+  const showDemoOption = canUseDemoVc && demoCoins >= 0;
+  const effectiveFunding: GiftFundingSource =
+    fundingSource === 'demo' && !showDemoOption ? 'purchased' : fundingSource;
+  const activeBalance =
+    effectiveFunding === 'demo'
+      ? demoCoins
+      : effectiveFunding === 'bonus'
+      ? bonusCoins
+      : coins;
   const previewSplit = previewGift
     ? calculateGiftCommission({
         unitCostVc: previewGift.costVc,
@@ -768,29 +783,43 @@ export function GiftTrayModal({
 
         {/* Funding Source (Purchased vs Bonus) + Quantity Selector */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
-          <div className="grid grid-cols-2 gap-1.5 bg-card p-1 rounded-xl border border-white/10">
+          <div className={`grid ${showDemoOption ? 'grid-cols-3' : 'grid-cols-2'} gap-1 bg-card p-1 rounded-xl border border-white/10`}>
             <button
               type="button"
               onClick={() => setFundingSource('purchased')}
-              className={`px-2 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                fundingSource === 'purchased'
-                  ? 'bg-vybePurple text-white'
+              className={`px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold transition cursor-pointer ${
+                effectiveFunding === 'purchased'
+                  ? 'bg-vybeCyan text-[#05080D]'
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              Paid: {coins.toLocaleString()} VC
+              Paid: {coins.toLocaleString()}
             </button>
             <button
               type="button"
               onClick={() => setFundingSource('bonus')}
-              className={`px-2 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
-                fundingSource === 'bonus'
-                  ? 'bg-vybePurple text-white'
+              className={`px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold transition cursor-pointer ${
+                effectiveFunding === 'bonus'
+                  ? 'bg-vybeCyan text-[#05080D]'
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              Bonus: {bonusCoins.toLocaleString()} VC
+              Bonus: {bonusCoins.toLocaleString()}
             </button>
+            {showDemoOption && (
+              <button
+                type="button"
+                data-testid="gift-funding-demo-btn"
+                onClick={() => setFundingSource('demo')}
+                className={`px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-extrabold transition cursor-pointer ${
+                  effectiveFunding === 'demo'
+                    ? 'bg-amber-400 text-black'
+                    : 'text-amber-300 hover:text-amber-200 border border-amber-400/35'
+                }`}
+              >
+                DEMO: {demoCoins.toLocaleString()}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-1 bg-card px-2.5 py-1 rounded-xl border border-white/10">
@@ -851,9 +880,14 @@ export function GiftTrayModal({
           </div>
         )}
 
-        {fundingSource === 'bonus' && (
+        {effectiveFunding === 'bonus' && (
           <p className="text-[10px] text-vybeCyan/90 mb-2">
             Promotional Bonus VC is tracked separately and does not generate redeemable cash commissions.
+          </p>
+        )}
+        {effectiveFunding === 'demo' && (
+          <p className="text-[10px] text-amber-300 font-semibold mb-2">
+            DEMO MODE (@vybeconnect01 testing only) — Isolated from real coins, creator cash earnings, and payouts.
           </p>
         )}
 
@@ -894,6 +928,18 @@ export function GiftTrayModal({
             }`}
           >
             All
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedCategory('Vybe Safari')}
+            data-testid="gift-tab-vybe-safari"
+            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer transition shrink-0 ${
+              selectedCategory === 'Vybe Safari'
+                ? 'bg-vybeCyan text-[#05080D]'
+                : 'bg-[#0D1117] border border-vybeCyan/35 text-vybeCyan hover:bg-vybeCyan/15'
+            }`}
+          >
+            Vybe Safari (150)
           </button>
           <button
             type="button"
@@ -942,10 +988,17 @@ export function GiftTrayModal({
                   </span>
                 </div>
                 <div className="text-[10px] text-emerald-300 font-mono mt-0.5">
-                  {fundingSource === 'bonus'
+                  {effectiveFunding === 'demo'
+                    ? 'DEMO Test Send · $0.00 Real Earnings · Not Withdrawable'
+                    : effectiveFunding === 'bonus'
                     ? 'Bonus Funded · $0.00 USD Cash Commission'
                     : `Creator (${config.creatorSharePercent}%): ${formatUsdAmount(previewSplit.usdValue * (config.creatorSharePercent / 100))} (${formatKesAmount(previewSplit.creatorShareKes)}) · Vybe (${config.platformSharePercent}%): ${formatUsdAmount(previewSplit.usdValue * (config.platformSharePercent / 100))}`}
                 </div>
+                {previewGift.speciesBehavior && (
+                  <div className="text-[10px] text-zinc-300 mt-1 line-clamp-2">
+                    {previewGift.speciesBehavior}
+                  </div>
+                )}
                 {isPreviewMinorBlocked && (
                   <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-rose-300">
                     <Lock className="w-3 h-3 shrink-0" />
@@ -970,11 +1023,13 @@ export function GiftTrayModal({
                   setSendingLock(true);
                   const chosen = previewGift.id;
                   setPreviewGift(null);
-                  onSendGift(chosen, { quantity, fundingSource });
+                  onSendGift(chosen, { quantity, fundingSource: effectiveFunding });
                 }}
                 className={`px-4 py-2 rounded-xl text-xs font-extrabold transition ${
                   !sendingLock && !isPreviewMinorBlocked && activeBalance >= previewSplit.totalVc
-                    ? 'vybe-gradient-bg text-white cursor-pointer hover:brightness-110'
+                    ? effectiveFunding === 'demo'
+                      ? 'bg-amber-400 text-black cursor-pointer hover:brightness-110'
+                      : 'bg-vybeCyan text-[#05080D] cursor-pointer hover:brightness-110'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                 }`}
               >
@@ -983,7 +1038,9 @@ export function GiftTrayModal({
                   : isPreviewMinorBlocked
                   ? '18+ Required'
                   : activeBalance >= previewSplit.totalVc
-                  ? `Confirm & Send (${formatUsdAmount(previewSplit.usdValue)})`
+                  ? effectiveFunding === 'demo'
+                    ? `Send DEMO (${previewSplit.totalVc.toLocaleString()} VC)`
+                    : `Confirm & Send (${formatUsdAmount(previewSplit.usdValue)})`
                   : 'Insufficient Balance'}
               </button>
             </div>

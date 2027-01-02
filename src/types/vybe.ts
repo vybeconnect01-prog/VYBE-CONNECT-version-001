@@ -188,13 +188,19 @@ export type GiftSoundEffect =
   | 'cinematic_boom'
   | 'cosmic_anthem';
 
-export type GiftFundingSource = 'purchased' | 'bonus';
+export type GiftFundingSource = 'purchased' | 'bonus' | 'demo';
 export type GiftAnimationLevel = 1 | 2 | 3 | 4 | 5;
 
 export interface GiftTier {
   id: string;
   name: string;
   category: string;
+  categories?: string[];
+  safariId?: string;
+  collection?: 'A' | 'B' | 'C' | 'D';
+  speciesBehavior?: string;
+  reservedModelPath?: string;
+  reservedArtworkPath?: string;
   emoji: string;
   artworkUrl?: string;
   model3dUrl?: string;
@@ -923,8 +929,10 @@ export interface LivePoll {
 export interface WalletState {
   purchasedCoins: number;
   bonusCoins: number;
+  demoCoins?: number;
   giftSpendingVc: number;
   bonusSpendingVc?: number;
+  demoSpendingVc?: number;
   totalEarningsKes?: number;
   pendingEarningsKes: number;
   availableEarningsKes: number;
@@ -1712,7 +1720,7 @@ export interface CallSessionRecord {
 export interface WalletLedgerEntry {
   id: string;
   uid: string;
-  walletBucket: 'purchased_vc' | 'bonus_vc' | 'creator_earnings';
+  walletBucket: 'purchased_vc' | 'bonus_vc' | 'creator_earnings' | 'demo_vc';
   entryType: string;
   deltaAmount: number;
   balanceAfter: number;

@@ -1074,6 +1074,10 @@ export function getSqlDb(): DatabaseSync {
 
   ensureColumnExists(db, 'wallet_ledger', 'prev_hash', 'TEXT');
   ensureColumnExists(db, 'wallet_ledger', 'entry_hash', 'TEXT');
+  ensureColumnExists(db, 'wallet_ledger', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'wallets', 'demo_coins', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'wallets', 'demo_spending_vc', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'gift_transactions', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'admin_audit_logs', 'prev_hash', 'TEXT');
   ensureColumnExists(db, 'admin_audit_logs', 'entry_hash', 'TEXT');
 

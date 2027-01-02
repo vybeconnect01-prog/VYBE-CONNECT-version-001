@@ -3,8 +3,10 @@ import type { WalletState } from '../types/vybe';
 export const ZERO_WALLET_STATE: WalletState = {
   purchasedCoins: 0,
   bonusCoins: 0,
+  demoCoins: 0,
   giftSpendingVc: 0,
   bonusSpendingVc: 0,
+  demoSpendingVc: 0,
   totalEarningsKes: 0,
   pendingEarningsKes: 0,
   availableEarningsKes: 0,
@@ -62,8 +64,10 @@ export function normalizeWalletState(wallet?: Partial<WalletState> | null): Wall
   return {
     purchasedCoins: toSafeInt(wallet.purchasedCoins),
     bonusCoins: toSafeInt(wallet.bonusCoins),
+    demoCoins: toSafeInt(wallet.demoCoins),
     giftSpendingVc: toSafeInt(wallet.giftSpendingVc),
     bonusSpendingVc: toSafeInt(wallet.bonusSpendingVc),
+    demoSpendingVc: toSafeInt(wallet.demoSpendingVc),
     totalEarningsKes,
     pendingEarningsKes: toSafeCurrency(wallet.pendingEarningsKes),
     availableEarningsKes,

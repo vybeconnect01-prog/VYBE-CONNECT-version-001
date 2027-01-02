@@ -249,13 +249,17 @@ export interface ServerUserAccount {
   updatedAt: string;
 }
 
+export const OFFICIAL_DEMO_VC_ALLOCATION = 1_000_000;
+
 export interface ServerWalletAccount {
   uid: string;
   handle: string;
   purchasedCoins: number;
   bonusCoins: number;
+  demoCoins: number;
   giftSpendingVc: number;
   bonusSpendingVc: number;
+  demoSpendingVc: number;
   totalEarningsKes: number;
   pendingEarningsKes: number;
   availableEarningsKes: number;
@@ -281,6 +285,7 @@ export interface ServerGiftTransaction {
   rarity: GiftTier['rarity'];
   quantity: number;
   fundingSource: GiftFundingSource;
+  isDemo?: boolean;
   unitCostVc: number;
   costVc: number;
   grossKes: number;
@@ -680,8 +685,10 @@ function rowToWallet(row: SqlRow): ServerWalletAccount {
     handle: asStr(row.handle),
     purchasedCoins: asNum(row.purchased_coins),
     bonusCoins: asNum(row.bonus_coins),
+    demoCoins: asNum(row.demo_coins),
     giftSpendingVc: asNum(row.gift_spending_vc),
     bonusSpendingVc: asNum(row.bonus_spending_vc),
+    demoSpendingVc: asNum(row.demo_spending_vc),
     totalEarningsKes: asNum(row.total_earnings_kes),
     pendingEarningsKes: asNum(row.pending_earnings_kes),
     availableEarningsKes: asNum(row.available_earnings_kes),
@@ -695,6 +702,8 @@ function rowToWallet(row: SqlRow): ServerWalletAccount {
 }
 
 function rowToGiftTx(row: SqlRow): ServerGiftTransaction {
+  const fundingSource = asStr(row.funding_source, 'purchased') as GiftFundingSource;
+  const isDemo = asNum(row.is_demo, 0) === 1 || fundingSource === 'demo';
   return {
     id: asStr(row.id),
     clientRequestId: asStr(row.client_request_id),
@@ -708,7 +717,8 @@ function rowToGiftTx(row: SqlRow): ServerGiftTransaction {
     emoji: asStr(row.emoji),
     rarity: normalizeGiftRarity(asStr(row.rarity, 'Starter')),
     quantity: asNum(row.quantity, 1),
-    fundingSource: asStr(row.funding_source, 'purchased') as GiftFundingSource,
+    fundingSource,
+    isDemo,
     unitCostVc: asNum(row.unit_cost_vc),
     costVc: asNum(row.cost_vc),
     grossKes: asNum(row.gross_kes),
@@ -2320,6 +2330,7 @@ function assertNonNegativeWallet(wallet: ServerWalletAccount) {
   if (
     wallet.purchasedCoins < 0 ||
     wallet.bonusCoins < 0 ||
+    wallet.demoCoins < 0 ||
     wallet.totalEarningsKes < -0.0001 ||
     wallet.pendingEarningsKes < -0.0001 ||
     wallet.availableEarningsKes < -0.0001 ||
@@ -2327,6 +2338,71 @@ function assertNonNegativeWallet(wallet: ServerWalletAccount) {
   ) {
     throw new Error('FINANCIAL_INTEGRITY_NEGATIVE_BALANCE');
   }
+}
+
+export function isAuthorizedDemoAccount(uid: string, handle?: string): boolean {
+  if (!uid) return false;
+  if (uid === OFFICIAL_VYBE_UID || isUidOfficialVybeAccount(uid)) return true;
+  const acctRow = getSqlDb()
+    .prepare('SELECT email, handle, role FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(uid) as SqlRow | undefined;
+  if (!acctRow) return false;
+  const email = asStr(acctRow.email).toLowerCase();
+  const role = asStr(acctRow.role).toLowerCase();
+  const acctHandle = asStr(acctRow.handle).toLowerCase();
+  const officialEmail = OFFICIAL_VYBE_EMAIL.toLowerCase();
+  const officialHandle = OFFICIAL_VYBE_HANDLE.toLowerCase();
+  if (email === officialEmail && role === 'admin') return true;
+  if (
+    acctHandle === officialHandle &&
+    email === officialEmail &&
+    (!handle || handle.toLowerCase() === officialHandle)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function provisionOfficialDemoVc(
+  uid: string,
+  handle: string,
+  targetDemoVc = OFFICIAL_DEMO_VC_ALLOCATION
+): { ok: true; wallet: ServerWalletAccount } | { ok: false; error: string } {
+  if (!isAuthorizedDemoAccount(uid, handle)) {
+    return {
+      ok: false,
+      error: 'Demo VC allocation is strictly restricted to the official @vybeconnect01 account.',
+    };
+  }
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const wallet = ensureServerWallet(uid, handle);
+    const safeTarget = Math.max(0, Math.min(OFFICIAL_DEMO_VC_ALLOCATION, Math.round(targetDemoVc)));
+    const delta = roundVc(safeTarget - wallet.demoCoins);
+    const nowIso = new Date().toISOString();
+    wallet.demoCoins = safeTarget;
+    wallet.updatedAt = nowIso;
+    assertNonNegativeWallet(wallet);
+    db.prepare('UPDATE wallets SET demo_coins = ?, updated_at = ? WHERE uid = ?').run(
+      wallet.demoCoins,
+      wallet.updatedAt,
+      wallet.uid
+    );
+    if (delta !== 0) {
+      recordWalletLedgerEntry({
+        uid: wallet.uid,
+        walletBucket: 'demo_vc',
+        entryType: 'demo_vc_allocation',
+        deltaAmount: delta,
+        balanceAfter: wallet.demoCoins,
+        usdEquivalent: 0,
+        reference: `demo_alloc_${wallet.uid}`,
+        idempotencyKey: `demo_alloc_${wallet.uid}_${safeTarget}`,
+        metadata: { isDemo: true, label: 'DEMO' },
+      });
+    }
+    return { ok: true as const, wallet };
+  });
 }
 
 export function appendWithdrawalAuditLog(params: {
@@ -3592,12 +3668,13 @@ export function recordWalletLedgerEntry(params: {
     `${id}|${params.uid}|${params.walletBucket}|${params.entryType}|${deltaRounded}|${balanceRounded}|${params.reference}|${params.idempotencyKey}|${createdAt}`
   );
 
+  const isDemoEntry = params.walletBucket === 'demo_vc' ? 1 : 0;
   const res = db
     .prepare(
       `INSERT OR IGNORE INTO wallet_ledger (
         id, uid, wallet_bucket, entry_type, delta_amount, balance_after, usd_equivalent,
-        reference, idempotency_key, metadata_json, created_at, prev_hash, entry_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        reference, idempotency_key, metadata_json, created_at, prev_hash, entry_hash, is_demo
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -3612,7 +3689,8 @@ export function recordWalletLedgerEntry(params: {
       metadataStr,
       createdAt,
       prevHash,
-      entryHash
+      entryHash,
+      isDemoEntry
     );
 
   if (Number(res.changes ?? 0) === 0) return null;
@@ -4437,8 +4515,10 @@ export function ensureServerWallet(
       handle: normalizedHandle,
       purchasedCoins: initialPurchasedCoins,
       bonusCoins: 0,
+      demoCoins: 0,
       giftSpendingVc: 0,
       bonusSpendingVc: 0,
+      demoSpendingVc: 0,
       totalEarningsKes: 0,
       pendingEarningsKes: 0,
       availableEarningsKes: 0,
@@ -4451,17 +4531,19 @@ export function ensureServerWallet(
     };
     db.prepare(
       `INSERT INTO wallets (
-        uid, handle, purchased_coins, bonus_coins, gift_spending_vc, bonus_spending_vc,
+        uid, handle, purchased_coins, bonus_coins, demo_coins, gift_spending_vc, bonus_spending_vc, demo_spending_vc,
         total_earnings_kes, pending_earnings_kes, available_earnings_kes, withdrawn_kes,
         daily_spent_vc, daily_reset_key, monthly_spent_vc, monthly_reset_key, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       w.uid,
       w.handle,
       w.purchasedCoins,
       w.bonusCoins,
+      w.demoCoins,
       w.giftSpendingVc,
       w.bonusSpendingVc,
+      w.demoSpendingVc,
       w.totalEarningsKes,
       w.pendingEarningsKes,
       w.availableEarningsKes,
@@ -5548,7 +5630,10 @@ export function getCreatorGiftDashboard(uid: string, handle: string): CreatorGif
   const rows = db
     .prepare(
       `SELECT * FROM gift_transactions
-       WHERE status = 'completed' AND (recipient_uid = ? OR lower(recipient_handle) = ?)
+       WHERE status = 'completed'
+         AND COALESCE(is_demo, 0) = 0
+         AND funding_source != 'demo'
+         AND (recipient_uid = ? OR lower(recipient_handle) = ?)
        ORDER BY created_at DESC`
     )
     .all(uid, normHandle) as SqlRow[];
@@ -5875,7 +5960,25 @@ export function sendAuthoritativeGift(params: {
       };
     }
 
-    if (params.fundingSource === 'bonus') {
+    const isDemoSend = params.fundingSource === 'demo';
+    if (isDemoSend) {
+      if (!isAuthorizedDemoAccount(params.senderUid, senderWallet.handle)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'Demo VC is strictly restricted to the official @vybeconnect01 demo account.',
+        };
+      }
+      if (senderWallet.demoCoins < totalVc) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'Insufficient DEMO Vybe Coins balance.',
+        };
+      }
+      senderWallet.demoCoins = roundVc(Math.max(0, senderWallet.demoCoins - totalVc));
+      senderWallet.demoSpendingVc = roundVc(senderWallet.demoSpendingVc + totalVc);
+    } else if (params.fundingSource === 'bonus') {
       if (senderWallet.bonusCoins < totalVc) {
         recordSuspiciousActivity({
           uid: params.senderUid,
@@ -5903,21 +6006,27 @@ export function sendAuthoritativeGift(params: {
       senderWallet.giftSpendingVc = roundVc(senderWallet.giftSpendingVc + totalVc);
     }
 
+    assertNonNegativeWallet(senderWallet);
     const nowIso = new Date().toISOString();
-    senderWallet.dailySpentVc = roundVc(senderWallet.dailySpentVc + totalVc);
-    senderWallet.monthlySpentVc = roundVc(senderWallet.monthlySpentVc + totalVc);
+    if (!isDemoSend) {
+      senderWallet.dailySpentVc = roundVc(senderWallet.dailySpentVc + totalVc);
+      senderWallet.monthlySpentVc = roundVc(senderWallet.monthlySpentVc + totalVc);
+    }
     senderWallet.updatedAt = nowIso;
 
     db.prepare(
       `UPDATE wallets
-       SET purchased_coins = ?, bonus_coins = ?, gift_spending_vc = ?, bonus_spending_vc = ?,
+       SET purchased_coins = ?, bonus_coins = ?, demo_coins = ?,
+           gift_spending_vc = ?, bonus_spending_vc = ?, demo_spending_vc = ?,
            daily_spent_vc = ?, monthly_spent_vc = ?, updated_at = ?
        WHERE uid = ?`
     ).run(
       senderWallet.purchasedCoins,
       senderWallet.bonusCoins,
+      senderWallet.demoCoins,
       senderWallet.giftSpendingVc,
       senderWallet.bonusSpendingVc,
+      senderWallet.demoSpendingVc,
       senderWallet.dailySpentVc,
       senderWallet.monthlySpentVc,
       senderWallet.updatedAt,
@@ -5979,6 +6088,7 @@ export function sendAuthoritativeGift(params: {
       rarity: gift.rarity,
       quantity: qty,
       fundingSource: params.fundingSource,
+      isDemo: isDemoSend,
       unitCostVc: gift.costVc,
       costVc: split.totalVc,
       grossKes: split.grossKes,
@@ -5993,14 +6103,18 @@ export function sendAuthoritativeGift(params: {
 
     recordWalletLedgerEntry({
       uid: senderWallet.uid,
-      walletBucket: params.fundingSource === 'bonus' ? 'bonus_vc' : 'purchased_vc',
+      walletBucket: isDemoSend ? 'demo_vc' : params.fundingSource === 'bonus' ? 'bonus_vc' : 'purchased_vc',
       entryType: 'gift_sent',
       deltaAmount: -split.totalVc,
-      balanceAfter: params.fundingSource === 'bonus' ? senderWallet.bonusCoins : senderWallet.purchasedCoins,
-      usdEquivalent: -split.usdValue,
+      balanceAfter: isDemoSend
+        ? senderWallet.demoCoins
+        : params.fundingSource === 'bonus'
+        ? senderWallet.bonusCoins
+        : senderWallet.purchasedCoins,
+      usdEquivalent: isDemoSend ? 0 : -split.usdValue,
       reference: giftEvent.id,
       idempotencyKey: `${giftEvent.id}_sender_${params.fundingSource}`,
-      metadata: { giftId: gift.id, recipientHandle: normalizedRecipientHandle, qty },
+      metadata: { giftId: gift.id, recipientHandle: normalizedRecipientHandle, qty, isDemo: isDemoSend },
     });
 
     if (params.fundingSource === 'purchased' && split.creatorShareKes > 0) {
@@ -6089,8 +6203,8 @@ export function sendAuthoritativeGift(params: {
         id, client_request_id, sender_uid, sender_handle, recipient_uid, recipient_handle,
         gift_id, gift_name, category, emoji, rarity, quantity, funding_source, unit_cost_vc,
         cost_vc, gross_kes, usd_value, creator_share_kes, platform_share_kes,
-        context_type, context_id, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        context_type, context_id, status, created_at, is_demo
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       giftEvent.id,
       giftEvent.clientRequestId,
@@ -6114,37 +6228,40 @@ export function sendAuthoritativeGift(params: {
       giftEvent.contextType,
       giftEvent.contextId,
       giftEvent.status,
-      giftEvent.createdAt
+      giftEvent.createdAt,
+      isDemoSend ? 1 : 0
     );
 
-    insertWalletTransaction({
-      uid: giftEvent.senderUid,
-      transactionType: 'gift_sent',
-      amount: giftEvent.grossKes,
-      currency: 'KES',
-      coinAmount: -giftEvent.costVc,
-      bonusCoinAmount: 0,
-      reference: giftEvent.id,
-      provider: params.fundingSource === 'bonus' ? 'bonus_coins' : 'vybe_wallet',
-      status: 'successful',
-      description: `Sent ${qty}x ${gift.name} ${gift.emoji} to ${normalizedRecipientHandle}`,
-    });
+    if (!isDemoSend) {
+      insertWalletTransaction({
+        uid: giftEvent.senderUid,
+        transactionType: 'gift_sent',
+        amount: giftEvent.grossKes,
+        currency: 'KES',
+        coinAmount: -giftEvent.costVc,
+        bonusCoinAmount: 0,
+        reference: giftEvent.id,
+        provider: params.fundingSource === 'bonus' ? 'bonus_coins' : 'vybe_wallet',
+        status: 'successful',
+        description: `Sent ${qty}x ${gift.name} ${gift.emoji} to ${normalizedRecipientHandle}`,
+      });
 
-    insertWalletTransaction({
-      uid: resolvedRecipientUid,
-      transactionType: params.fundingSource === 'purchased' ? 'creator_earning' : 'gift_received',
-      amount: giftEvent.creatorShareKes,
-      currency: 'KES',
-      coinAmount: 0,
-      bonusCoinAmount: 0,
-      reference: `${giftEvent.id}_rcpt`,
-      provider: 'creator_split_70_30',
-      status: 'successful',
-      description:
-        params.fundingSource === 'purchased'
-          ? `Creator Earnings (70%): ${qty}x ${gift.name} from ${senderWallet.handle}`
-          : `Gift Received (Bonus Coins): ${qty}x ${gift.name} from ${senderWallet.handle}`,
-    });
+      insertWalletTransaction({
+        uid: resolvedRecipientUid,
+        transactionType: params.fundingSource === 'purchased' ? 'creator_earning' : 'gift_received',
+        amount: giftEvent.creatorShareKes,
+        currency: 'KES',
+        coinAmount: 0,
+        bonusCoinAmount: 0,
+        reference: `${giftEvent.id}_rcpt`,
+        provider: 'creator_split_70_30',
+        status: 'successful',
+        description:
+          params.fundingSource === 'purchased'
+            ? `Creator Earnings (70%): ${qty}x ${gift.name} from ${senderWallet.handle}`
+            : `Gift Received (Bonus Coins): ${qty}x ${gift.name} from ${senderWallet.handle}`,
+      });
+    }
 
     return {
       ok: true,
@@ -7183,7 +7300,10 @@ export function getGiftLeaderboard(period: 'live' | 'weekly' | 'monthly'): {
   const rows = getSqlDb()
     .prepare(
       `SELECT * FROM gift_transactions
-       WHERE status = 'completed' AND created_at >= ?
+       WHERE status = 'completed'
+         AND COALESCE(is_demo, 0) = 0
+         AND funding_source != 'demo'
+         AND created_at >= ?
        ORDER BY created_at ASC`
     )
     .all(cutoffIso) as SqlRow[];
@@ -12437,7 +12557,9 @@ export function getMonetizationOverview(uid?: string, handle?: string): Monetiza
 
   // Platform-wide TikTok revenue summary (USD)
   const giftCommissionRow = db
-    .prepare("SELECT COALESCE(SUM(platform_share_kes), 0) AS ps FROM gift_transactions WHERE status = 'completed'")
+    .prepare(
+      "SELECT COALESCE(SUM(platform_share_kes), 0) AS ps FROM gift_transactions WHERE status = 'completed' AND COALESCE(is_demo, 0) = 0 AND funding_source != 'demo'"
+    )
     .get() as SqlRow | undefined;
   const giftCommissionUsd = roundCurrency2(asNum(giftCommissionRow?.ps, 0) / kesPerUsd);
 

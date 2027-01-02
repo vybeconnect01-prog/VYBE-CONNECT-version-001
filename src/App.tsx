@@ -390,8 +390,10 @@ import {
 const EMPTY_WALLET: WalletState = {
   purchasedCoins: 0,
   bonusCoins: 0,
+  demoCoins: 0,
   giftSpendingVc: 0,
   bonusSpendingVc: 0,
+  demoSpendingVc: 0,
   totalEarningsKes: 0,
   pendingEarningsKes: 0,
   availableEarningsKes: 0,
@@ -6173,9 +6175,15 @@ export default function App() {
             const costVc = Number(giftEvent.totalVc ?? 0);
             const quantity = Math.max(1, Number(giftEvent.quantity ?? 1));
             const contextType = String(giftEvent.contextType || 'video');
+            const isDemoDelivery =
+              Boolean(giftEvent.isDemo) ||
+              String(giftEvent.fundingSource || '') === 'demo' ||
+              Boolean(rawPayload.isDemo);
 
             if (contextType === 'live' && costVc > 0) {
-              setLiveDiamonds((d) => d + costVc);
+              if (!isDemoDelivery) {
+                setLiveDiamonds((d) => d + costVc);
+              }
               const giftMsgId = `ws-gift-${eventId || clientReqId || Date.now()}`;
               setLiveMessages((prev) =>
                 prev.some((m) => m.id === giftMsgId)
@@ -6185,7 +6193,7 @@ export default function App() {
                       {
                         id: giftMsgId,
                         user: sender,
-                        text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                        text: `${isDemoDelivery ? '[DEMO] ' : ''}sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} ${isDemoDelivery ? 'DEMO ' : ''}VC)`,
                         highlight: true,
                       },
                     ]
@@ -6193,6 +6201,7 @@ export default function App() {
             }
 
             if (
+              !isDemoDelivery &&
               recipientHandle.toLowerCase() === userHandleRef.current.toLowerCase()
             ) {
               void refreshServerWallet(auth.currentUser, userHandleRef.current);
@@ -6226,14 +6235,22 @@ export default function App() {
             const model3dUrl =
               (typeof giftMeta.model3dUrl === 'string' && giftMeta.model3dUrl) ||
               matchedGift?.model3dUrl;
+            const safariId =
+              matchedGift?.safariId ||
+              (typeof giftMeta.safariId === 'string' ? giftMeta.safariId : undefined) ||
+              (typeof giftEvent.safariId === 'string' ? giftEvent.safariId : undefined);
             const duration = animLevel >= 4 ? 4600 : 3600;
 
             vybeSoundEngine.playGiftEffect(soundEff);
             enqueueCelebration({
               id: `delivered-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              safariId,
+              isDemo: isDemoDelivery,
               emoji,
               title: matchedGift?.name || giftName,
-              sub: `${costVc.toLocaleString()} VC 3D Gift`,
+              sub: isDemoDelivery
+                ? `${costVc.toLocaleString()} DEMO VC · Test preview (no real earnings)`
+                : `${costVc.toLocaleString()} VC 3D Gift`,
               senderHandle: sender,
               recipientHandle,
               rarity:
@@ -6269,8 +6286,9 @@ export default function App() {
             const quantity = Math.max(1, Number(msg.payload.quantity ?? 1));
 
             // Avoid double-applying diamonds/chat/3D overlay on the sender's own tab
+            const isDemoLiveMsg = Boolean(msg.payload.isDemo);
             if (senderClientId !== clientSessionIdRef.current) {
-              if (costVc > 0) {
+              if (costVc > 0 && !isDemoLiveMsg) {
                 setLiveDiamonds((d) => d + costVc);
               }
               setLiveMessages((prev) => [
@@ -6278,7 +6296,7 @@ export default function App() {
                 {
                   id: `ws-gift-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
                   user: sender,
-                  text: `sent ${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                  text: `${isDemoLiveMsg ? '[DEMO] ' : ''}sent ${emoji} ${giftName}! (${costVc.toLocaleString()} ${isDemoLiveMsg ? 'DEMO ' : ''}VC)`,
                   highlight: true,
                 },
               ]);
@@ -6306,14 +6324,21 @@ export default function App() {
                 ((typeof msg.payload.soundEffect === 'string'
                   ? msg.payload.soundEffect
                   : 'fanfare') as GiftTier['soundEffect']);
+              const safariId =
+                matchedGift?.safariId ||
+                (typeof msg.payload.safariId === 'string' ? msg.payload.safariId : undefined);
               const duration = animLevel >= 4 ? 4600 : 3600;
 
               vybeSoundEngine.playGiftEffect(soundEff);
               enqueueCelebration({
                 id: `recv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                safariId,
+                isDemo: isDemoLiveMsg,
                 emoji,
                 title: matchedGift?.name || giftName,
-                sub: `${costVc.toLocaleString()} VC Live Gift`,
+                sub: isDemoLiveMsg
+                  ? `${costVc.toLocaleString()} DEMO VC · Test preview`
+                  : `${costVc.toLocaleString()} VC Live Gift`,
                 senderHandle: sender,
                 recipientHandle,
                 rarity:
@@ -9592,8 +9617,20 @@ export default function App() {
     }
 
     const quantity = Math.max(1, Math.min(99, Math.floor(options?.quantity ?? 1)));
+    const isOfficialDemoUser = Boolean(
+      fbUser?.emailVerified && fbUser?.email?.toLowerCase() === ADMIN_EMAIL
+    );
     const fundingSource: GiftFundingSource =
-      options?.fundingSource === 'bonus' ? 'bonus' : 'purchased';
+      options?.fundingSource === 'demo'
+        ? 'demo'
+        : options?.fundingSource === 'bonus'
+        ? 'bonus'
+        : 'purchased';
+    const isDemoSend = fundingSource === 'demo';
+    if (isDemoSend && !isOfficialDemoUser) {
+      showToast('DEMO VC is restricted to the verified @vybeconnect01 account.', '🛡️');
+      return;
+    }
     const totalCostVc = Math.round(gift.costVc * quantity);
     const resolvedContextType: 'video' | 'live' | 'profile' | 'chat' =
       options?.contextType ?? (isLive ? 'live' : 'video');
@@ -9609,12 +9646,17 @@ export default function App() {
       return;
     }
 
-    const availableSourceBalance =
-      fundingSource === 'bonus' ? wallet.bonusCoins ?? 0 : wallet.purchasedCoins;
+    const availableSourceBalance = isDemoSend
+      ? wallet.demoCoins ?? 0
+      : fundingSource === 'bonus'
+      ? wallet.bonusCoins ?? 0
+      : wallet.purchasedCoins;
     if (availableSourceBalance < totalCostVc) {
       setGiftTarget(null);
       showToast(
-        fundingSource === 'bonus'
+        isDemoSend
+          ? 'Insufficient isolated DEMO VC balance for this test gift.'
+          : fundingSource === 'bonus'
           ? 'Insufficient Promotional Bonus Coins for this gift.'
           : 'Insufficient Purchased Vybe Coins (VC). Top up via Paystack or PayPal.',
         '🪙'
@@ -9623,12 +9665,12 @@ export default function App() {
       return;
     }
 
-    if (dailySpentVc + totalCostVc > economyConfig.dailySpendingLimitVc) {
+    if (!isDemoSend && dailySpentVc + totalCostVc > economyConfig.dailySpendingLimitVc) {
       showToast('Daily gift spending safety limit reached. Try again later.', '🛡️');
       return;
     }
     const monthlyLimit = economyConfig.monthlySpendingLimitVc ?? 100000000;
-    if (monthlySpentVc + totalCostVc > monthlyLimit) {
+    if (!isDemoSend && monthlySpentVc + totalCostVc > monthlyLimit) {
       showToast('Monthly gift spending safety limit reached.', '🛡️');
       return;
     }
@@ -9714,7 +9756,7 @@ export default function App() {
           return;
         }
 
-        if (fbUser.emailVerified) {
+        if (fbUser.emailVerified && !isDemoSend) {
           // Best-effort Firestore audit mirror only; SQLite holds authoritative wallet balance.
           void persistGiftEventAndWallet({
             senderUid: fbUser.uid,
@@ -9730,31 +9772,39 @@ export default function App() {
           }).catch(() => {});
         }
         void refreshServerWallet(fbUser);
-        void refreshCreatorGiftDashboard(fbUser);
+        if (!isDemoSend) {
+          void refreshCreatorGiftDashboard(fbUser);
+        }
       } else {
         showToast('Sign in required before sending virtual gifts.', '🔒');
         return;
       }
-    setDailySpentVc((prev) => prev + totalCostVc);
-    setMonthlySpentVc((prev) => prev + totalCostVc);
+    if (!isDemoSend) {
+      setDailySpentVc((prev) => prev + totalCostVc);
+      setMonthlySpentVc((prev) => prev + totalCostVc);
+    }
 
     const newTx: LedgerTransaction = {
       id: `tx_${Date.now()}`,
       txType: 'gift_sent',
       amountVc: totalCostVc,
-      amountKes: split.grossKes,
-      usdAmount: split.usdValue,
-      creatorEarningsKes: split.creatorShareKes,
-      platformCommissionKes: split.platformShareKes,
+      amountKes: isDemoSend ? 0 : split.grossKes,
+      usdAmount: isDemoSend ? 0 : split.usdValue,
+      creatorEarningsKes: isDemoSend ? 0 : split.creatorShareKes,
+      platformCommissionKes: isDemoSend ? 0 : split.platformShareKes,
       fundingSource,
       quantity,
       recipientHandle,
       reference: txRef,
-      provider: fundingSource === 'bonus' ? 'vybe_bonus_wallet' : 'vybe_wallet',
+      provider: isDemoSend
+        ? 'vybe_demo_wallet'
+        : fundingSource === 'bonus'
+        ? 'vybe_bonus_wallet'
+        : 'vybe_wallet',
       status: 'completed',
       createdAt: 'Just now',
       description: `Sent ${quantity}x ${gift.emoji} ${gift.name} to ${recipientHandle}${
-        fundingSource === 'bonus' ? ' (Bonus VC)' : ''
+        isDemoSend ? ' (DEMO VC)' : fundingSource === 'bonus' ? ' (Bonus VC)' : ''
       }`,
     };
     setTransactions((prev) => [newTx, ...prev]);
@@ -9763,14 +9813,16 @@ export default function App() {
       if (clientRequestId) {
         processedGiftIdsRef.current.add(clientRequestId);
       }
-      const nextDiamonds = liveDiamonds + totalCostVc;
-      setLiveDiamonds(nextDiamonds);
+      const nextDiamonds = isDemoSend ? liveDiamonds : liveDiamonds + totalCostVc;
+      if (!isDemoSend) {
+        setLiveDiamonds(nextDiamonds);
+      }
       setLiveMessages((prev) => [
         ...prev.slice(-30),
         {
           id: `gift-${clientRequestId || Date.now()}`,
           user: user.handle,
-          text: `sent ${quantity}x ${gift.emoji} ${gift.name}! (${totalCostVc.toLocaleString()} VC)`,
+          text: `${isDemoSend ? '[DEMO] ' : ''}sent ${quantity}x ${gift.emoji} ${gift.name}! (${totalCostVc.toLocaleString()} ${isDemoSend ? 'DEMO ' : ''}VC)`,
           highlight: true,
         },
       ]);
@@ -9786,6 +9838,8 @@ export default function App() {
               recipientHandle,
               user: user.handle,
               giftId: gift.id,
+              safariId: gift.safariId,
+              isDemo: isDemoSend,
               giftName: gift.name,
               emoji: gift.emoji,
               quantity,
@@ -9800,7 +9854,7 @@ export default function App() {
           })
         );
       }
-      if (liveBroadcast.id !== 'global-live') {
+      if (!isDemoSend && liveBroadcast.id !== 'global-live') {
         void incrementLiveStreamGiftsIfRemote(
           liveBroadcast.id,
           nextDiamonds,
@@ -9813,14 +9867,17 @@ export default function App() {
     const duration = gift.animationLevel === 5 || gift.animationLevel === 4 ? 4600 : 3600;
     enqueueCelebration({
       id: `celeb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      safariId: gift.safariId,
+      isDemo: isDemoSend,
       emoji: gift.emoji,
       title: gift.name,
-      sub:
-        fundingSource === 'bonus'
-          ? `${totalCostVc.toLocaleString()} Bonus VC · Non-cashable promotional gift`
-          : `${totalCostVc.toLocaleString()} VC (${val.formattedUsd} USD) · Creator ${formatKesAmount(
-              split.creatorShareKes
-            )}`,
+      sub: isDemoSend
+        ? `${totalCostVc.toLocaleString()} DEMO VC · Isolated test gift (no real earnings)`
+        : fundingSource === 'bonus'
+        ? `${totalCostVc.toLocaleString()} Bonus VC · Non-cashable promotional gift`
+        : `${totalCostVc.toLocaleString()} VC (${val.formattedUsd} USD) · Creator ${formatKesAmount(
+            split.creatorShareKes
+          )}`,
       senderHandle: user.handle,
       recipientHandle,
       rarity: gift.rarity,
@@ -14120,6 +14177,10 @@ export default function App() {
         recipientHandle={giftTarget?.handle ?? '@creator'}
         coins={wallet.purchasedCoins}
         bonusCoins={wallet.bonusCoins ?? 0}
+        demoCoins={wallet.demoCoins ?? 0}
+        canUseDemoVc={Boolean(
+          fbUser?.emailVerified && fbUser?.email?.toLowerCase() === ADMIN_EMAIL
+        )}
         giftCatalog={giftCatalog}
         giftCategories={giftCategories}
         ageVerified={Boolean(user.ageVerified)}
@@ -14172,12 +14233,18 @@ export default function App() {
                 </span>{' '}
                 ({confirmGiftPending.gift.rarity}) to{' '}
                 <span className="font-bold text-vybeCyan">{confirmGiftPending.recipientHandle}</span>
-                {confirmGiftPending.fundingSource === 'bonus' ? ' using Bonus Coins' : ''}.
+                {confirmGiftPending.fundingSource === 'demo'
+                  ? ' using isolated DEMO VC (no real earnings)'
+                  : confirmGiftPending.fundingSource === 'bonus'
+                  ? ' using Bonus Coins'
+                  : ''}
+                .
               </p>
             </div>
             <div className="bg-card border border-white/10 rounded-2xl p-3 font-mono tabular-nums space-y-1">
               <div className="text-base font-extrabold text-vybeCyan">
-                {(confirmGiftPending.gift.costVc * confirmGiftPending.quantity).toLocaleString()} VC
+                {(confirmGiftPending.gift.costVc * confirmGiftPending.quantity).toLocaleString()}{' '}
+                {confirmGiftPending.fundingSource === 'demo' ? 'DEMO VC' : 'VC'}
               </div>
               <div className="text-xs text-zinc-300">
                 {

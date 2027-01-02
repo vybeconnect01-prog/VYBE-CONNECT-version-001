@@ -53,6 +53,7 @@ import {
   formatKesCurrency,
   formatUsdAmount,
   formatVc,
+  giftMatchesCategory,
   internalUnitToUsd,
 } from '../data/giftCatalogue';
 import {
@@ -2241,12 +2242,15 @@ export function AdminDashboardView({
   const filteredGifts = useMemo(() => {
     const q = giftSearch.trim().toLowerCase();
     return giftCatalog.filter((g) => {
-      const catOk = giftCatFilter === 'All' || g.category === giftCatFilter;
+      const catOk = giftCatFilter === 'All' || giftMatchesCategory(g, giftCatFilter);
       const qOk =
         !q ||
         g.name.toLowerCase().includes(q) ||
         g.id.toLowerCase().includes(q) ||
-        g.category.toLowerCase().includes(q);
+        (g.safariId && g.safariId.toLowerCase().includes(q)) ||
+        g.category.toLowerCase().includes(q) ||
+        (g.categories && g.categories.some((c) => c.toLowerCase().includes(q))) ||
+        (g.speciesBehavior && g.speciesBehavior.toLowerCase().includes(q));
       return catOk && qOk;
     });
   }, [giftCatalog, giftCatFilter, giftSearch]);

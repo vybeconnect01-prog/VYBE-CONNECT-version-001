@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { GiftAnimationLevel, GiftAnimationType, GiftRarity } from '../types/vybe';
 import { normalizeGiftRarity, resolveGiftCollectionKey } from '../data/giftCatalogue';
+import { getSafariAnimationSpec } from '../data/vybeSafariAnimations';
+import { BuiltSafariRig, buildSafariSpeciesRig } from './Safari3DRigBuilder';
 
 export interface BuiltGiftStage {
   heroGroup: THREE.Group;
@@ -18,6 +20,8 @@ export interface BuiltGiftStage {
 }
 
 export interface GiftBuildSpec {
+  id?: string;
+  safariId?: string;
   title: string;
   emoji: string;
   category: string;
@@ -285,6 +289,12 @@ export function buildGift3DStage(
     materials.push(m);
     return m;
   };
+  const trackTex = <T extends THREE.Texture>(t: T): T => {
+    textures.push(t);
+    return t;
+  };
+  const safariSpec = getSafariAnimationSpec(spec.safariId || spec.id);
+  let safariRig: BuiltSafariRig | null = null;
 
   // Three-Point Cinematic Studio Lighting Rig + Twin Orbiting Rim Lights
   const hemi = new THREE.HemisphereLight(0x99f6ff, 0x1e0b36, 1.4);
@@ -454,7 +464,15 @@ export function buildGift3DStage(
   const proceduralGroup = new THREE.Group();
   heroGroup.add(proceduralGroup);
 
-  if (archetype === 'royal_crown') {
+  if (safariSpec) {
+    // Pure species-specific 3D rig on transparent stage (no medallion, plinth, or beam clutter)
+    medallionGroup.visible = false;
+    plinth.visible = false;
+    plinthGlowRing.visible = false;
+    beamCone.visible = false;
+    safariRig = buildSafariSpeciesRig(safariSpec, { trackGeo, trackMat, trackTex });
+    proceduralGroup.add(safariRig.group);
+  } else if (archetype === 'royal_crown') {
     // Imperial Velvet Dome + 8-Spire Gold Crown + Floating Royal Gem Crest
     const velvetCore = new THREE.Mesh(
       trackGeo(new THREE.SphereGeometry(0.44, 24, 18)),
@@ -942,8 +960,8 @@ export function buildGift3DStage(
     });
   }
 
-  // Tier-Scaled Orbital Halo Boosters for L3+ and L4+ gifts
-  if (level >= 3) {
+  // Tier-Scaled Orbital Halo Boosters for non-Safari L3+ and L4+ gifts
+  if (!safariSpec && level >= 3) {
     const tierRing1 = new THREE.Mesh(
       trackGeo(new THREE.TorusGeometry(1.72, 0.022, 10, 64)),
       secondaryMat
@@ -955,7 +973,7 @@ export function buildGift3DStage(
       tierRing1.rotation.z = t * (1.8 + level * 0.35);
     });
   }
-  if (level >= 4) {
+  if (!safariSpec && level >= 4) {
     const tierRing2 = new THREE.Mesh(
       trackGeo(new THREE.TorusGeometry(1.98, 0.024, 10, 64)),
       goldMat
@@ -1087,18 +1105,22 @@ export function buildGift3DStage(
     progress: number,
     camera?: THREE.PerspectiveCamera
   ) => {
+    if (safariRig) {
+      safariRig.update(elapsedSec, progress, false);
+    }
+
     if (spec.staticShowcase) {
-      heroGroup.scale.setScalar(1.02);
-      heroGroup.position.set(0, Math.sin(elapsedSec * 2.2) * 0.06, 0);
-      heroGroup.rotation.y = elapsedSec * 1.15;
-      heroGroup.rotation.x = Math.sin(elapsedSec * 1.6) * 0.08;
+      heroGroup.scale.setScalar(safariRig ? 1.18 : 1.02);
+      heroGroup.position.set(0, Math.sin(elapsedSec * 2.2) * (safariRig ? 0.03 : 0.06), 0);
+      heroGroup.rotation.y = safariRig ? Math.sin(elapsedSec * 0.55) * 0.22 : elapsedSec * 1.15;
+      heroGroup.rotation.x = safariRig ? 0 : Math.sin(elapsedSec * 1.6) * 0.08;
 
       innerHoloRing.rotation.z = -elapsedSec * 2.0;
       plinthGlowRing.rotation.z = elapsedSec * 1.5;
-      beamMat.opacity = 0.12;
-      faceMat.opacity = 1;
+      beamMat.opacity = safariRig ? 0 : 0.12;
+      faceMat.opacity = safariRig ? 0 : 1;
 
-      pMat.opacity = 0.75;
+      pMat.opacity = safariRig ? 0 : 0.75;
       for (let i = 0; i < particleCount; i++) {
         const s = seeds[i];
         const a = s.angle + elapsedSec * 0.85;

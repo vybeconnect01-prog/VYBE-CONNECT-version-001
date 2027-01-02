@@ -8,7 +8,7 @@ import { GiftArtwork } from './GiftArtwork';
 interface Gift3DPreviewProps {
   gift: Pick<
     GiftTier,
-    'id' | 'name' | 'emoji' | 'category' | 'rarity' | 'animationType' | 'animationLevel' | 'artworkUrl' | 'model3dUrl'
+    'id' | 'safariId' | 'name' | 'emoji' | 'category' | 'rarity' | 'animationType' | 'animationLevel' | 'artworkUrl' | 'model3dUrl'
   >;
   height?: number;
 }
@@ -102,6 +102,8 @@ export function Gift3DPreview({ gift, height = 140 }: Gift3DPreviewProps) {
       const stage = buildGift3DStage(
         scene,
         {
+          id: gift.id,
+          safariId: gift.safariId,
           title: gift.name,
           emoji: gift.emoji,
           category: gift.category,

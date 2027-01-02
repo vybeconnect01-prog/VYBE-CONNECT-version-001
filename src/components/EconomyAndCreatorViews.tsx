@@ -50,6 +50,7 @@ import {
   formatUsdAmount,
   formatVc,
   getVcPerUsd,
+  giftMatchesCategory,
   internalUnitToUsd,
   usdToVc,
   vcToUsd,
@@ -412,7 +413,7 @@ export function WalletAndGiftStoreView({
           ? true
           : giftCategory === 'Favorites'
           ? favSet.has(g.id)
-          : g.category === giftCategory;
+          : giftMatchesCategory(g, giftCategory);
       const rarOk = rarityFilter === 'All' || g.rarity === rarityFilter;
       const lvlOk =
         levelFilter === 'All' || Number(g.animationLevel || 1) === Number(levelFilter);
@@ -420,6 +421,8 @@ export function WalletAndGiftStoreView({
         !q ||
         g.name.toLowerCase().includes(q) ||
         g.category.toLowerCase().includes(q) ||
+        (Array.isArray(g.categories) && g.categories.some((cat) => cat.toLowerCase().includes(q))) ||
+        (g.safariId ? `safari ${g.safariId}`.includes(q) : false) ||
         g.description.toLowerCase().includes(q);
       return catOk && rarOk && lvlOk && qOk;
     });
@@ -2034,6 +2037,17 @@ export function WalletAndGiftStoreView({
           </button>
           <button
             type="button"
+            onClick={() => setGiftCategory('Vybe Safari')}
+            className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap cursor-pointer transition shrink-0 ${
+              giftCategory === 'Vybe Safari'
+                ? 'bg-vybeCyan text-[#05080D]'
+                : 'bg-[#0D1117] border border-vybeCyan/35 text-vybeCyan hover:bg-vybeCyan/15'
+            }`}
+          >
+            Vybe Safari (150)
+          </button>
+          <button
+            type="button"
             onClick={() => setGiftCategory('Favorites')}
             className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold whitespace-nowrap cursor-pointer transition shrink-0 ${
               giftCategory === 'Favorites'
@@ -2084,6 +2098,11 @@ export function WalletAndGiftStoreView({
                     ? 'Bonus Coin Send · Non-cashable ($0.00 USD Commission)'
                     : `Creator (${config.creatorSharePercent}%): ${formatKesAmount(storePreviewSplit.creatorShareKes, config)} · Vybe Connect (${config.platformSharePercent}%): ${formatKesAmount(storePreviewSplit.platformShareKes, config)}`}
                 </div>
+                {previewGift.speciesBehavior && (
+                  <div className="text-[11px] text-zinc-300 mt-1 line-clamp-2">
+                    {previewGift.speciesBehavior}
+                  </div>
+                )}
                 {isStorePreviewMinorBlocked && (
                   <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-bold text-rose-300">
                     <Lock className="w-3 h-3 shrink-0" />

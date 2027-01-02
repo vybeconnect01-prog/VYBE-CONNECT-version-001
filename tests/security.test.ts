@@ -394,12 +394,12 @@ async function runTests() {
         sendAuthoritativeGift,
       } = await import('../server/store');
 
-      assert.equal(GIFT_CATEGORIES.length, 6);
+      assert.equal(GIFT_CATEGORIES.length, 16);
       assert.equal(GIFT_VALUE_TIERS.length, 7);
       assert.ok(GIFT_BUNDLE_PRESETS.length >= 5);
 
       const serverCats = listGiftCategories();
-      assert.equal(serverCats.length, 6);
+      assert.equal(serverCats.length, 16);
       for (const c of serverCats) {
         assert.ok(GIFT_CATEGORIES.includes(c.name), `Unexpected category ${c.name}`);
       }

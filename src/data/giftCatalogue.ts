@@ -8,6 +8,20 @@ import {
   GiftSoundEffect,
   GiftTier,
 } from '../types/vybe';
+import {
+  VYBE_SAFARI_CATEGORY_CONFIGS,
+  VYBE_SAFARI_CATEGORY_NAMES,
+  buildVybeSafariGifts,
+  giftMatchesCategory,
+  isSafariGift,
+} from './vybeSafariCatalogue';
+
+export {
+  VYBE_SAFARI_CATEGORY_CONFIGS,
+  VYBE_SAFARI_CATEGORY_NAMES,
+  giftMatchesCategory,
+  isSafariGift,
+};
 
 export const MIN_WITHDRAWAL_KES = 500;
 export const MAX_WITHDRAWAL_KES = 500_000;
@@ -123,6 +137,7 @@ export const GIFT_CATEGORIES: string[] = [
   'Music & Entertainment',
   'Achievement & Status',
   'Special Animals',
+  ...VYBE_SAFARI_CATEGORY_NAMES,
 ];
 
 export const DEFAULT_GIFT_CATEGORY_CONFIGS = [
@@ -174,6 +189,7 @@ export const DEFAULT_GIFT_CATEGORY_CONFIGS = [
     sortOrder: 6,
     active: true,
   },
+  ...VYBE_SAFARI_CATEGORY_CONFIGS,
 ];
 
 export interface GiftValueTierSpec {
@@ -378,19 +394,19 @@ export function calculateGiftCommission(params: {
   const grossKes = roundCurrency4(unitValuationKes * qty);
   const usdValue = roundCurrency2(grossKes / Math.max(1, config.kesPerUsd));
 
-  // Promotional bonus coins are tracked separately and do NOT generate redeemable cash earnings
-  if (fundingSource === 'bonus') {
+  // Promotional bonus coins and isolated Demo VC do NOT generate redeemable cash earnings
+  if (fundingSource === 'bonus' || fundingSource === 'demo') {
     return {
       quantity: qty,
       totalVc,
-      grossKes,
+      grossKes: fundingSource === 'demo' ? 0 : grossKes,
       eligibleKes: 0,
-      usdValue,
+      usdValue: fundingSource === 'demo' ? 0 : usdValue,
       creatorShareKes: 0,
       platformShareKes: 0,
       creatorShareUsd: 0,
       platformShareUsd: 0,
-      fundingSource: 'bonus' as GiftFundingSource,
+      fundingSource: fundingSource as GiftFundingSource,
     };
   }
 
@@ -614,4 +630,14 @@ const GIFT_SEEDS: GiftSeedTuple[] = [
   ['ani_celestial_phoenix', 'Celestial Gold Phoenix', 'Special Animals', '🦅', 48000, 'Solar rebirth winged storm ($480)'],
 ];
 
-export const INITIAL_GIFT_CATALOGUE: GiftTier[] = GIFT_SEEDS.map(makeGiftTier);
+export const VYBE_SAFARI_GIFTS: GiftTier[] = buildVybeSafariGifts({
+  vcPerUsd: DEFAULT_ECONOMY_CONFIG.vcPerUsd ?? 100,
+  coinToKesRate: DEFAULT_ECONOMY_CONFIG.coinToKesRate,
+  creatorSharePercent: DEFAULT_ECONOMY_CONFIG.creatorSharePercent,
+  getTierSpecForCost,
+});
+
+export const INITIAL_GIFT_CATALOGUE: GiftTier[] = [
+  ...GIFT_SEEDS.map(makeGiftTier),
+  ...VYBE_SAFARI_GIFTS,
+];

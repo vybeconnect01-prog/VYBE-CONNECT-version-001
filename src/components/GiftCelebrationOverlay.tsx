@@ -7,6 +7,8 @@ import { buildGift3DStage } from './Gift3DSceneBuilder';
 
 export interface GiftCelebrationState {
   id?: string;
+  safariId?: string;
+  isDemo?: boolean;
   emoji: string;
   title: string;
   sub: string;
@@ -131,6 +133,8 @@ export function GiftCelebrationOverlay({
       const stage = buildGift3DStage(
         scene,
         {
+          id: celebration.id,
+          safariId: celebration.safariId,
           title: celebration.title,
           emoji: celebration.emoji,
           category: celebration.category,
@@ -296,6 +300,11 @@ export function GiftCelebrationOverlay({
             </button>
           )}
           <div className="flex items-center justify-center gap-2 text-[11px] font-semibold text-amber-300">
+            {celebration.isDemo ? (
+              <span className="px-1.5 py-0.5 rounded bg-vybeCyan/20 border border-vybeCyan/50 text-vybeCyan text-[10px] font-extrabold tracking-wider">
+                DEMO
+              </span>
+            ) : null}
             <span>{celebration.category}</span>
             {celebration.animationLevel ? (
               <>

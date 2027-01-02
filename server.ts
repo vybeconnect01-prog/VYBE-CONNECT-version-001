@@ -215,6 +215,7 @@ import {
   saveUploadedPhoneSound,
   searchPublicVybeUsers,
   searchVybeUsers,
+  provisionOfficialDemoVc,
   sendAuthoritativeGift,
   sendFriendRequest,
   setCoinPackages,
@@ -4857,7 +4858,12 @@ export async function startServer(options?: StartServerOptions) {
         recipientHandle,
         giftId,
         quantity: Number(quantity ?? 1),
-        fundingSource: fundingSource === 'bonus' ? 'bonus' : 'purchased',
+        fundingSource:
+          fundingSource === 'demo'
+            ? 'demo'
+            : fundingSource === 'bonus'
+            ? 'bonus'
+            : 'purchased',
         contextType:
           contextType === 'live' || contextType === 'profile' || contextType === 'chat'
             ? contextType
@@ -4882,6 +4888,7 @@ export async function startServer(options?: StartServerOptions) {
             gift: resolvedGift
               ? {
                   id: resolvedGift.id,
+                  safariId: resolvedGift.safariId,
                   name: resolvedGift.name,
                   emoji: resolvedGift.emoji,
                   category: resolvedGift.category,
@@ -4891,6 +4898,7 @@ export async function startServer(options?: StartServerOptions) {
                   soundEffect: resolvedGift.soundEffect,
                   artworkUrl: resolvedGift.artworkUrl,
                   model3dUrl: resolvedGift.model3dUrl,
+                  isDemo: Boolean(result.giftEvent.isDemo),
                 }
               : undefined,
           },
@@ -4926,9 +4934,14 @@ export async function startServer(options?: StartServerOptions) {
               giftName: result.giftEvent.giftName,
               quantity: result.giftEvent.quantity,
               creatorShareKes: result.giftEvent.creatorShareKes,
+              isDemo: Boolean(result.giftEvent.isDemo),
             },
-            title: `${resolvedGift?.emoji || '🎁'} Gift received from ${senderName}`,
-            body: `${senderName} sent ${result.giftEvent.quantity}x ${result.giftEvent.giftName} (+KES ${Number(result.giftEvent.creatorShareKes || 0).toFixed(2)} creator earnings)`,
+            title: result.giftEvent.isDemo
+              ? `[DEMO] ${resolvedGift?.emoji || '🎁'} Test gift from ${senderName}`
+              : `${resolvedGift?.emoji || '🎁'} Gift received from ${senderName}`,
+            body: result.giftEvent.isDemo
+              ? `${senderName} sent ${result.giftEvent.quantity}x ${result.giftEvent.giftName} (DEMO — no cash earnings)`
+              : `${senderName} sent ${result.giftEvent.quantity}x ${result.giftEvent.giftName} (+KES ${Number(result.giftEvent.creatorShareKes || 0).toFixed(2)} creator earnings)`,
           });
         }
       }
@@ -4941,6 +4954,33 @@ export async function startServer(options?: StartServerOptions) {
         recipientCreatorShareKes: result.giftEvent.creatorShareKes,
         platformCommissionKes: result.giftEvent.platformShareKes,
       });
+    }
+  );
+
+  // Authorized Demo VC pool provisioning (strictly restricted to verified official @vybeconnect01 account)
+  app.post(
+    '/api/wallet/demo/provision',
+    createRateLimiter(10, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid || '';
+      const isVerifiedOfficialAdmin = Boolean(
+        req.authUser?.emailVerified &&
+          req.authUser?.email?.toLowerCase() === ADMIN_EMAIL
+      );
+      if (!isVerifiedOfficialAdmin) {
+        res.status(403).json({
+          error:
+            'Demo VC allocation is strictly restricted to the verified official @vybeconnect01 account.',
+        });
+        return;
+      }
+      const result = provisionOfficialDemoVc(uid, '@vybeconnect01');
+      if (!result.ok) {
+        res.status(403).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, wallet: result.wallet });
     }
   );
 

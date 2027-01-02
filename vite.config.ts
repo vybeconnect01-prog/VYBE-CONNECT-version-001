@@ -258,6 +258,13 @@ export default defineConfig(() => {
             ) {
               return 'vybe-i18n';
             }
+            if (
+              id.includes('/src/data/vybeSafariCatalogue') ||
+              id.includes('/src/data/vybeSafariAnimations') ||
+              id.includes('/src/components/Safari3DRigBuilder')
+            ) {
+              return 'vybe-safari';
+            }
             if (id.includes('/src/components/FeedView')) return 'vybe-feed';
             if (id.includes('/src/components/Modals')) return 'vybe-modals';
             return undefined;

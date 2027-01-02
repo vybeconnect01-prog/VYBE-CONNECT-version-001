@@ -58,6 +58,8 @@ export function GiftArtwork({ gift, size = 'md', showTierBadge = false }: GiftAr
           <img
             src={gift.artworkUrl}
             alt={gift.name}
+            loading="lazy"
+            decoding="async"
             onError={() => setImgFailed(true)}
             className="w-full h-full object-cover rounded-[inherit]"
           />
