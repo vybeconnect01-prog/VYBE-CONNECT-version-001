@@ -1,7 +1,7 @@
 import React from 'react';
 
 export const OFFICIAL_VYBE_LOGO_SRC =
-  '/assets/aistudio/file_000000004df88230a6b0c228d7c031ad_e77270cc.webp';
+  '/assets/aistudio/file_000000003eb89210b639f86ed9683275_c35009be.png';
 
 export type VybeLogoSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'splash';
 
@@ -46,9 +46,9 @@ export function VybeLogo({
       width={px}
       height={px}
       draggable={false}
-      className={`${cls} shrink-0 object-contain bg-black select-none ${ROUNDED_CLASSES[rounded]} ${
+      className={`${cls} shrink-0 object-contain bg-transparent select-none ${ROUNDED_CLASSES[rounded]} ${
         glow
-          ? 'shadow-[0_0_28px_rgba(160,32,240,0.48),0_0_46px_rgba(0,240,255,0.24)] ring-1 ring-white/15'
+          ? 'drop-shadow-[0_0_22px_rgba(160,32,240,0.58)] drop-shadow-[0_0_32px_rgba(0,240,255,0.28)]'
           : ''
       } ${className}`}
     />

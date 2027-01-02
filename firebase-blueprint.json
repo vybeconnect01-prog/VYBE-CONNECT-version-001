@@ -58,6 +58,11 @@
         "isOfficialAccount": { "type": "boolean" },
         "caption": { "type": "string", "minLength": 1, "maxLength": 300 },
         "sound": { "type": "string", "maxLength": 120 },
+        "soundId": { "type": "string", "maxLength": 128 },
+        "soundUrl": { "type": "string", "maxLength": 2000 },
+        "soundCoverUrl": { "type": "string", "maxLength": 2000 },
+        "soundArtist": { "type": "string", "maxLength": 80 },
+        "isOriginalSound": { "type": "boolean" },
         "category": { "type": "string", "maxLength": 40 },
         "mediaUrl": { "type": "string", "maxLength": 2000 },
         "posterUrl": { "type": "string", "maxLength": 200000 },
@@ -239,6 +244,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["threadId", "senderUid", "senderHandle", "text", "messageType", "createdAt"]
+    },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "Ephemeral 24-hour photo, video, audio, or text status update.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "authorHandle": { "type": "string", "maxLength": 40 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 2000 },
+        "isOfficialAccount": { "type": "boolean" },
+        "type": { "type": "string", "enum": ["image", "video", "audio", "text"] },
+        "mediaUrl": { "type": "string", "maxLength": 2000 },
+        "caption": { "type": "string", "maxLength": 500 },
+        "bgColor": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "type", "createdAt", "expiresAt"]
     },
     "LiveStreamSession": {
       "title": "LiveStreamSession",
@@ -449,6 +473,67 @@
         "viewedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["viewerUid", "viewerHandle", "targetUid", "viewedAt"]
+    },
+    "SoundTrack": {
+      "title": "SoundTrack",
+      "description": "Uploaded or original creator sound metadata synced to Firestore for discovery and video-to-sound linking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "artist": { "type": "string", "maxLength": 80 },
+        "album": { "type": "string", "maxLength": 80 },
+        "coverUrl": { "type": "string", "maxLength": 2000 },
+        "description": { "type": "string", "maxLength": 300 },
+        "genre": { "type": "string", "maxLength": 40 },
+        "tags": { "type": "array", "description": "Max 10 genre or mood tags." },
+        "durationSec": { "type": "number" },
+        "allowReuse": { "type": "boolean" },
+        "rightsDeclared": { "type": "boolean" },
+        "isOriginalSound": { "type": "boolean" },
+        "audioUrl": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "uploaderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uploaderHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "playsCount": { "type": "integer" },
+        "savesCount": { "type": "integer" },
+        "usesCount": { "type": "integer" },
+        "moderationStatus": { "type": "string", "enum": ["active", "restricted", "removed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "label", "audioUrl", "uploaderUid", "uploaderHandle", "moderationStatus", "createdAt"]
+    },
+    "SavedSound": {
+      "title": "SavedSound",
+      "description": "User-owned saved sound bookmark keyed by sound ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "soundId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "artist": { "type": "string", "maxLength": 80 },
+        "coverUrl": { "type": "string", "maxLength": 2000 },
+        "audioUrl": { "type": "string", "maxLength": 2000 },
+        "uploaderHandle": { "type": "string", "maxLength": 40 },
+        "isOriginalSound": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "soundId", "title", "createdAt"]
+    },
+    "UserLanguagePreferences": {
+      "title": "UserLanguagePreferences",
+      "description": "Owner-only global translation and subtitle display preferences across the 100-language catalogue.",
+      "type": "object",
+      "properties": {
+        "preferredLanguage": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "originalLanguage": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "autoTranslateComments": { "type": "boolean" },
+        "autoTranslateSubtitles": { "type": "boolean" },
+        "defaultSubtitlesOn": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["preferredLanguage", "originalLanguage", "autoTranslateComments", "autoTranslateSubtitles", "defaultSubtitlesOn"]
     }
   },
   "firestore": {
@@ -551,6 +636,22 @@
     "/users/{userId}/profileViews/{viewId}": {
       "schema": { "$ref": "#/entities/ProfileViewRecord" },
       "description": "Privacy-enforced profile view history records owned by the visited user."
+    },
+    "/sounds/{soundId}": {
+      "schema": { "$ref": "#/entities/SoundTrack" },
+      "description": "Audio metadata, artwork, and creator attribution for Music Discovery and video-to-sound linking."
+    },
+    "/users/{userId}/savedSounds/{soundId}": {
+      "schema": { "$ref": "#/entities/SavedSound" },
+      "description": "Private owner-only saved sounds library keyed by sound ID."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "Ephemeral 24-hour photo, video, audio, and text status updates."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/UserLanguagePreferences" },
+      "description": "Owner-only global language, comment translation, and subtitle preferences."
     }
   }
 }

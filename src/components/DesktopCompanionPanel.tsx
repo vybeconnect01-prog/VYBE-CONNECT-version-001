@@ -5,6 +5,7 @@ import { INITIAL_GIFT_CATALOGUE } from '../data/giftCatalogue';
 import { FeedMode, GiftTier, VybePost } from '../types/vybe';
 import { VerifiedBadge } from './VerifiedBadge';
 import { isOfficialVybeAccount } from '../utils/verification';
+import { CommentTranslateControl } from './CommentTranslateControl';
 
 interface DesktopCompanionPanelProps {
   feedMode: FeedMode;
@@ -128,6 +129,7 @@ export function DesktopCompanionPanel({
                       <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
                     </div>
                     <p className="text-xs text-white mt-0.5 leading-snug">{c.text}</p>
+                    <CommentTranslateControl commentId={c.id} text={c.text} compact />
                   </div>
                 </div>
               ))

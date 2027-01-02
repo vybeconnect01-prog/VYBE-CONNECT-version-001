@@ -1,9 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
-
-const DATA_DIR = path.resolve(process.cwd(), '.vybe-data');
-const DEFAULT_DB_FILE = path.resolve(DATA_DIR, 'vybe.sqlite');
+import { getVybeDataDir, warnIfSplitDatabaseFiles } from './dataDir';
 
 let dbInstance: DatabaseSync | null = null;
 let dbInstancePath: string | null = null;
@@ -22,12 +20,16 @@ export function resolveAppEnvironment(): VybeAppEnvironment {
 let warnedMalformedDbPath = false;
 
 export function getSqlDbPath(): string {
+  const dataDir = getVybeDataDir();
+  const defaultDbFile = path.resolve(dataDir, 'vybe.sqlite');
   const override = process.env.VYBE_DB_PATH?.trim();
   if (override) {
     const looksMalformedAssignment =
       /\s/.test(override) && (override.includes('=') || override.includes('://'));
     if (!looksMalformedAssignment) {
-      return path.resolve(override);
+      const resolved = path.resolve(override);
+      warnIfSplitDatabaseFiles(resolved, dataDir);
+      return resolved;
     }
     if (!warnedMalformedDbPath) {
       warnedMalformedDbPath = true;
@@ -37,8 +39,13 @@ export function getSqlDbPath(): string {
     }
   }
   const env = resolveAppEnvironment();
-  if (env === 'staging') return path.resolve(DATA_DIR, 'vybe.staging.sqlite');
-  return DEFAULT_DB_FILE;
+  const stagingDbFile = path.resolve(dataDir, 'vybe.staging.sqlite');
+  const selected =
+    env === 'staging' && (!fs.existsSync(defaultDbFile) || fs.existsSync(stagingDbFile))
+      ? stagingDbFile
+      : defaultDbFile;
+  warnIfSplitDatabaseFiles(selected, dataDir);
+  return selected;
 }
 
 function ensureColumnExists(
@@ -1308,6 +1315,65 @@ export function getSqlDb(): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_diag_issues_status_seen
       ON system_diagnostic_issues(status, last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS translation_cache (
+      cache_key TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL,
+      source_language_code TEXT NOT NULL,
+      source_language_name TEXT NOT NULL,
+      target_language_code TEXT NOT NULL,
+      target_language_name TEXT NOT NULL,
+      translated_text TEXT NOT NULL,
+      same_language INTEGER NOT NULL DEFAULT 0,
+      support_status TEXT NOT NULL DEFAULT 'verified',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_translation_cache_target
+      ON translation_cache(target_language_code, created_at DESC);
+    CREATE TABLE IF NOT EXISTS video_subtitle_tracks (
+      id TEXT PRIMARY KEY,
+      video_id TEXT NOT NULL,
+      language_code TEXT NOT NULL,
+      language_name TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      source_language_code TEXT,
+      is_original INTEGER NOT NULL DEFAULT 0,
+      cues_json TEXT NOT NULL,
+      vtt_content TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT '',
+      created_by_uid TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE(video_id, language_code, is_original)
+    );
+    CREATE INDEX IF NOT EXISTS idx_video_subtitle_tracks_video
+      ON video_subtitle_tracks(video_id, is_original DESC, language_code ASC);
+    CREATE TABLE IF NOT EXISTS subtitle_jobs (
+      id TEXT PRIMARY KEY,
+      video_id TEXT NOT NULL,
+      requested_by_uid TEXT NOT NULL,
+      language_hint TEXT NOT NULL DEFAULT 'auto',
+      status TEXT NOT NULL DEFAULT 'queued',
+      detected_language_code TEXT,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_subtitle_jobs_video
+      ON subtitle_jobs(video_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS media_safety_scans (
+      media_id TEXT PRIMARY KEY,
+      media_type TEXT NOT NULL DEFAULT 'image',
+      status TEXT NOT NULL DEFAULT 'pending',
+      confidence REAL NOT NULL DEFAULT 0,
+      categories_json TEXT NOT NULL DEFAULT '[]',
+      blurred_regions_json TEXT NOT NULL DEFAULT '[]',
+      explanation TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL DEFAULT '',
+      reviewed_by_admin INTEGER NOT NULL DEFAULT 0,
+      reviewed_by_uid TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_safety_scans_status
+      ON media_safety_scans(status, updated_at DESC);
   `);
 
   dbInstance = db;

@@ -460,7 +460,7 @@ export function setMediaSessionMetadata(meta: {
               { src: meta.artworkUrl, sizes: '192x192', type: 'image/png' },
               { src: meta.artworkUrl, sizes: '512x512', type: 'image/png' },
             ]
-          : [{ src: '/pwa-192x192.png?v=2', sizes: '192x192', type: 'image/png' }],
+          : [{ src: '/pwa-192x192.png?v=3', sizes: '192x192', type: 'image/png' }],
       });
     }
     if (meta.playbackState) {
@@ -478,12 +478,465 @@ export function setMediaSessionMetadata(meta: {
 export function clearMediaSession(): void {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
   try {
-    navigator.mediaSession.playbackState = 'none';
-    navigator.mediaSession.setActionHandler('play', null);
-    navigator.mediaSession.setActionHandler('pause', null);
-    navigator.mediaSession.setActionHandler('nexttrack', null);
-    navigator.mediaSession.setActionHandler('previoustrack', null);
+    navigator.mediaSession.metadata = null;
   } catch {
     // ignore
   }
+  try {
+    navigator.mediaSession.playbackState = 'none';
+  } catch {
+    // ignore
+  }
+  const actions: MediaSessionAction[] = [
+    'play',
+    'pause',
+    'stop',
+    'seekbackward',
+    'seekforward',
+    'seekto',
+    'previoustrack',
+    'nexttrack',
+  ];
+  for (const action of actions) {
+    try {
+      navigator.mediaSession.setActionHandler(action, null);
+    } catch {
+      // ignore unsupported mediaSession actions
+    }
+  }
 }
+
+/**
+ * Applies browser attributes and properties that keep video/audio playback strictly inside
+ * the app (disables Cast/Remote Playback, Picture-in-Picture, AirPlay, and download chrome).
+ */
+const hardenedMediaElements = new WeakSet<HTMLMediaElement>();
+
+export function hardenInAppMediaElement(el: HTMLMediaElement | null | undefined): void {
+  if (!el) return;
+  try {
+    (el as HTMLMediaElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+  } catch {
+    // ignore
+  }
+  try {
+    el.setAttribute('controlsList', 'nodownload noplaybackrate noremoteplayback');
+    el.setAttribute('x-webkit-airplay', 'deny');
+    el.setAttribute('playsInline', '');
+  } catch {
+    // ignore
+  }
+  if (el.tagName === 'VIDEO') {
+    const vid = el as HTMLVideoElement;
+    try {
+      vid.playsInline = true;
+      vid.disablePictureInPicture = true;
+      vid.setAttribute('disablePictureInPicture', '');
+    } catch {
+      // ignore
+    }
+  }
+  if (!hardenedMediaElements.has(el)) {
+    hardenedMediaElements.add(el);
+    const suppressExternalSession = () => {
+      clearMediaSession();
+    };
+    try {
+      el.addEventListener('play', suppressExternalSession, { passive: true });
+      el.addEventListener('playing', suppressExternalSession, { passive: true });
+      el.addEventListener('pause', suppressExternalSession, { passive: true });
+      el.addEventListener('ended', suppressExternalSession, { passive: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+let sharedInAppAudioCtx: AudioContext | null = null;
+let audioUnlockListenerAttached = false;
+const inAppAudioNodes = new WeakMap<
+  HTMLMediaElement,
+  { ctx: AudioContext; source: MediaElementAudioSourceNode; gain: GainNode }
+>();
+
+export function isSameOriginMediaUrl(rawUrl?: string | null): boolean {
+  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!url) return false;
+  if (url.startsWith('blob:') || url.startsWith('data:')) return true;
+  if (url.startsWith('/') && !url.startsWith('//')) return true;
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    return parsed.origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true for same-origin media URLs and trusted CORS-enabled Firebase Storage HTTPS URLs
+ * so createInAppBufferPlayer can decode and play audio inside the app via Web Audio API
+ * (preventing Chrome from showing external OS Media Output controls).
+ */
+export function isInAppDecodableMediaUrl(rawUrl?: string | null): boolean {
+  if (isSameOriginMediaUrl(rawUrl)) return true;
+  const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'firebasestorage.googleapis.com' ||
+      host.endsWith('.firebasestorage.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getOrCreateInAppAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (!sharedInAppAudioCtx) {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      sharedInAppAudioCtx = new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+  return sharedInAppAudioCtx;
+}
+
+export function attachInAppAudioUnlockListener(): void {
+  if (audioUnlockListenerAttached || typeof window === 'undefined') return;
+  audioUnlockListenerAttached = true;
+  const unlockOnce = () => {
+    const ctx = getOrCreateInAppAudioContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+  };
+  window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+  window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
+}
+
+export function isInAppAudioRunning(): boolean {
+  return Boolean(sharedInAppAudioCtx && sharedInAppAudioCtx.state === 'running');
+}
+
+export function unlockInAppAudioSync(): boolean {
+  attachInAppAudioUnlockListener();
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'suspended') {
+    try {
+      void ctx.resume().catch(() => {});
+    } catch {
+      return false;
+    }
+  }
+  return ctx.state === 'running';
+}
+
+export async function unlockInAppAudio(): Promise<boolean> {
+  attachInAppAudioUnlockListener();
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'suspended') {
+    try {
+      await ctx.resume();
+    } catch {
+      return false;
+    }
+  }
+  return ctx.state === 'running';
+}
+
+export function syncInAppAudioVolume(
+  el: HTMLMediaElement | null | undefined,
+  volume: number,
+  muted = false
+): void {
+  if (!el) return;
+  const clamped = muted ? 0 : Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+  const node = inAppAudioNodes.get(el);
+  if (node) {
+    try {
+      node.gain.gain.setTargetAtTime(clamped, node.ctx.currentTime, 0.015);
+    } catch {
+      node.gain.gain.value = clamped;
+    }
+    el.muted = false;
+    el.volume = 1;
+    return;
+  }
+  el.muted = muted || clamped === 0;
+  el.volume = clamped;
+}
+
+/**
+ * Routes a single-source keyed same-origin (e.g. blob: upload) media element through the
+ * app's own Web Audio API graph ONLY when AudioContext is ALREADY running synchronously.
+ * NEVER call this on a reusable <audio>/<video> element that might later switch to a
+ * cross-origin URL (like Firebase Storage), or Chromium will permanently silence that element.
+ */
+export function routeElementToInAppAudio(
+  el: HTMLMediaElement | null | undefined,
+  options?: { volume?: number; muted?: boolean; srcOverride?: string }
+): boolean {
+  if (!el) return false;
+  hardenInAppMediaElement(el);
+  const volume =
+    typeof options?.volume === 'number' && Number.isFinite(options.volume)
+      ? Math.max(0, Math.min(1, options.volume))
+      : el.volume;
+  const muted = options?.muted === true || volume === 0;
+
+  const existing = inAppAudioNodes.get(el);
+  if (existing) {
+    if (existing.ctx.state === 'suspended') {
+      void existing.ctx.resume().catch(() => {});
+    }
+    syncInAppAudioVolume(el, volume, muted);
+    return true;
+  }
+
+  const candidateSrc = options?.srcOverride || el.currentSrc || el.getAttribute('src') || el.src;
+  if (!isSameOriginMediaUrl(candidateSrc)) {
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+
+  const ctx = getOrCreateInAppAudioContext();
+  if (!ctx || ctx.state !== 'running') {
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+
+  try {
+    const source = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    gain.gain.value = muted ? 0 : volume;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    inAppAudioNodes.set(el, { ctx, source, gain });
+    // Keep element unmuted at unity gain; loudness is controlled solely inside the Web Audio graph
+    el.muted = false;
+    el.volume = 1;
+    return true;
+  } catch {
+    // Graceful fallback to normal HTML5 element audio if Web Audio routing is unsupported
+    syncInAppAudioVolume(el, volume, muted);
+    return false;
+  }
+}
+
+export function isElementRoutedInApp(el: HTMLMediaElement | null | undefined): boolean {
+  return Boolean(el && inAppAudioNodes.has(el));
+}
+
+const decodedBufferCache = new Map<string, AudioBuffer>();
+const MAX_DECODED_AUDIO_CACHE = 8;
+
+function cacheDecodedBuffer(url: string, buffer: AudioBuffer): void {
+  if (decodedBufferCache.has(url)) {
+    decodedBufferCache.delete(url);
+  }
+  decodedBufferCache.set(url, buffer);
+  if (decodedBufferCache.size > MAX_DECODED_AUDIO_CACHE) {
+    const oldestKey = decodedBufferCache.keys().next().value;
+    if (oldestKey) decodedBufferCache.delete(oldestKey);
+  }
+}
+
+export interface InAppBufferPlayer {
+  play: (opts: {
+    url: string;
+    offsetSec?: number;
+    loop?: boolean;
+    volume?: number;
+    onEnded?: () => void;
+    onFallback: () => void;
+  }) => void;
+  stop: () => void;
+  setVolume: (volume: number) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  isPlaying: () => boolean;
+}
+
+/**
+ * Pure Web Audio API player for same-origin uploaded music (blob: or /api/sounds/file/...).
+ * Uses fetch -> decodeAudioData -> AudioBufferSourceNode so Chrome does NOT create an
+ * external Media Output notification card and NEVER locks any <audio> element.
+ * Calls onFallback() cleanly if decoding fails or URL is cross-origin.
+ */
+export function createInAppBufferPlayer(): InAppBufferPlayer {
+  let activeSource: AudioBufferSourceNode | null = null;
+  let activeGain: GainNode | null = null;
+  let activeBuffer: AudioBuffer | null = null;
+  let activeLoop = false;
+  let activeVolume = 0.85;
+  let startedAtCtxTime = 0;
+  let startedOffsetSec = 0;
+  let playing = false;
+  let playSeq = 0;
+
+  const stopInternal = () => {
+    playSeq += 1;
+    playing = false;
+    if (activeSource) {
+      activeSource.onended = null;
+      try {
+        activeSource.stop();
+      } catch {
+        // ignore if already stopped
+      }
+      try {
+        activeSource.disconnect();
+      } catch {
+        // ignore
+      }
+      activeSource = null;
+    }
+    if (activeGain) {
+      try {
+        activeGain.disconnect();
+      } catch {
+        // ignore
+      }
+      activeGain = null;
+    }
+  };
+
+  const startBufferNow = (
+    ctx: AudioContext,
+    buffer: AudioBuffer,
+    offsetSec: number,
+    loop: boolean,
+    volume: number,
+    onEnded?: () => void
+  ) => {
+    const clampedVol = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+    const safeOffset =
+      buffer.duration > 0 ? Math.max(0, offsetSec % buffer.duration) : Math.max(0, offsetSec);
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    source.buffer = buffer;
+    source.loop = loop;
+    gain.gain.setValueAtTime(clampedVol, ctx.currentTime);
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    activeSource = source;
+    activeGain = gain;
+    activeBuffer = buffer;
+    activeLoop = loop;
+    activeVolume = clampedVol;
+    startedAtCtxTime = ctx.currentTime;
+    startedOffsetSec = safeOffset;
+    playing = true;
+    source.onended = () => {
+      if (activeSource === source) {
+        activeSource = null;
+        playing = false;
+        if (!loop) onEnded?.();
+      }
+    };
+    source.start(0, safeOffset);
+    clearMediaSession();
+  };
+
+  return {
+    play: ({ url, offsetSec = 0, loop = false, volume = 0.85, onEnded, onFallback }) => {
+      stopInternal();
+      if (!isInAppDecodableMediaUrl(url)) {
+        onFallback();
+        return;
+      }
+      clearMediaSession();
+      unlockInAppAudioSync();
+      const ctx = getOrCreateInAppAudioContext();
+      if (!ctx || typeof fetch !== 'function' || typeof ctx.decodeAudioData !== 'function') {
+        onFallback();
+        return;
+      }
+
+      const seq = playSeq;
+      const cached = decodedBufferCache.get(url);
+      if (cached) {
+        if (ctx.state === 'suspended') {
+          void ctx.resume().then(() => {
+            if (playSeq !== seq) return;
+            if (ctx.state === 'running') {
+              startBufferNow(ctx, cached, offsetSec, loop, volume, onEnded);
+            } else {
+              onFallback();
+            }
+          }).catch(() => {
+            if (playSeq === seq) onFallback();
+          });
+          return;
+        }
+        startBufferNow(ctx, cached, offsetSec, loop, volume, onEnded);
+        return;
+      }
+
+      const fetchInit: RequestInit = isSameOriginMediaUrl(url) ? {} : { mode: 'cors' };
+      void fetch(url, fetchInit)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((arr) => ctx.decodeAudioData(arr))
+        .then((decoded) => {
+          if (playSeq !== seq) return;
+          cacheDecodedBuffer(url, decoded);
+          if (ctx.state === 'suspended') {
+            return ctx.resume().then(() => {
+              if (playSeq !== seq) return;
+              if (ctx.state === 'running') {
+                startBufferNow(ctx, decoded, offsetSec, loop, volume, onEnded);
+              } else {
+                onFallback();
+              }
+            });
+          }
+          startBufferNow(ctx, decoded, offsetSec, loop, volume, onEnded);
+        })
+        .catch(() => {
+          if (playSeq === seq) onFallback();
+        });
+    },
+    stop: stopInternal,
+    setVolume: (volume: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+      activeVolume = clamped;
+      if (activeGain && sharedInAppAudioCtx) {
+        try {
+          activeGain.gain.setTargetAtTime(clamped, sharedInAppAudioCtx.currentTime, 0.015);
+        } catch {
+          activeGain.gain.value = clamped;
+        }
+      }
+    },
+    getCurrentTime: () => {
+      if (!playing || !sharedInAppAudioCtx) return startedOffsetSec;
+      const raw = startedOffsetSec + Math.max(0, sharedInAppAudioCtx.currentTime - startedAtCtxTime);
+      if (activeLoop && activeBuffer && activeBuffer.duration > 0) {
+        return raw % activeBuffer.duration;
+      }
+      return activeBuffer && activeBuffer.duration > 0 ? Math.min(activeBuffer.duration, raw) : raw;
+    },
+    getDuration: () => activeBuffer?.duration || 0,
+    isPlaying: () => playing,
+  };
+}
+
+

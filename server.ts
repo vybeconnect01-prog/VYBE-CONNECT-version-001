@@ -20,6 +20,7 @@ import {
   verifyWebAuthnAssertionSignature,
 } from './server/crypto';
 import { closeSqlDb, getSqlDb, getSqlDbPath } from './server/sqlDb';
+import { resolvePrivateUploadsDir, resolveUploadsDir } from './server/dataDir';
 import {
   buildPasswordResetEmailContent,
   buildTestEmailContent,
@@ -46,6 +47,7 @@ import {
 } from './server/antiBot';
 import {
   enqueueVideoRenditionLadder,
+  extractMonoAudioForSubtitles,
   processPrivateVideo,
   processUploadedVideo,
   resolveInsideDirectory,
@@ -203,7 +205,9 @@ import {
   resetAllVolatileOnlinePresence,
   resolvePublicVybeUser,
   respondToFriendRequest,
+  normalizeSubscriptionPlanId,
   restoreUserSubscription,
+  scheduleMembershipDowngrade,
   reverseGiftTransactionsForWithdrawal,
   reviewPendingDepositTransaction,
   reviewVipLimitRequest,
@@ -253,6 +257,15 @@ import {
   verifyLedgerAndAuditIntegrity,
   verifySecurityPinHash,
   verifyUserTotpOrRecovery,
+  getCachedTranslation,
+  saveCachedTranslation,
+  listVideoSubtitleTracks,
+  getVideoSubtitleTrack,
+  upsertVideoSubtitleTrack,
+  getLatestSubtitleJob,
+  enqueueSubtitleJob,
+  updateSubtitleJobStatus,
+  getSocialPostOwnerAndMedia,
   type DirectMessageStatusUpdate,
   type DirectMessageType,
   type ServerDirectMessageRecord,
@@ -312,8 +325,27 @@ import {
   updateDiscoveryPreferences,
 } from './server/recommendationEngine';
 import { COIN_PACKAGES } from './src/data/giftCatalogue';
-import { buildOfficialVybePlusPlans } from './src/data/premiumConfig';
+import {
+  MEMBERSHIP_TIER_DEFINITIONS,
+  REGIONAL_DISPLAY_PRICES,
+  SUPPORTED_DISPLAY_CURRENCIES,
+  buildOfficialVybePlusPlans,
+} from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
+import {
+  getLanguageEntry,
+  normalizeLanguageCode,
+} from './src/data/languageCatalogue';
+import {
+  cuesToWebVtt,
+  parseSubtitles,
+} from './src/utils/subtitles';
+import {
+  getLanguageCatalogueWithCapabilities,
+  getSpeechToTextProvider,
+  getTranslationProvider,
+  translateTextDeduplicated,
+} from './server/translationService';
 import {
   AdminFinancialRangePreset,
   CallMode,
@@ -823,14 +855,15 @@ export async function startServer(options?: StartServerOptions) {
     return Array.from(new Set(matches.map((m) => m.toLowerCase()))).slice(0, 8);
   }
 
-  const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
+  const roomHostUid = new Map<string, string>();
+  const uploadsDir = resolveUploadsDir();
   const uploadOriginalsDir = path.resolve(uploadsDir, 'originals');
   const uploadThumbsDir = path.resolve(uploadsDir, 'thumbs');
   fs.mkdirSync(uploadsDir, { recursive: true });
   fs.mkdirSync(uploadOriginalsDir, { recursive: true });
   fs.mkdirSync(uploadThumbsDir, { recursive: true });
 
-  const privateUploadsDir = path.resolve(process.cwd(), '.vybe-data/private-uploads');
+  const privateUploadsDir = resolvePrivateUploadsDir();
   fs.mkdirSync(privateUploadsDir, { recursive: true, mode: 0o700 });
 
   const ATTACHMENT_DOWNLOAD_EXTS = new Set([
@@ -2273,6 +2306,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/sounds/:id',
+    createRateLimiter(60, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -4045,6 +4079,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/notifications/fcm-token',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -4134,6 +4169,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/presence/offline',
+    createRateLimiter(60, 60_000),
     express.text({ type: '*/*', limit: '16kb' }),
     async (req: Request, res: Response) => {
       let bodyObj: Record<string, unknown> = {};
@@ -4481,6 +4517,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/economy/profile-sync',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -4779,6 +4816,33 @@ export async function startServer(options?: StartServerOptions) {
       if (!giftId || !recipientHandle) {
         res.status(400).json({ error: 'giftId and recipientHandle are required.' });
         return;
+      }
+
+      const resolvedContextType =
+        contextType === 'live' || contextType === 'profile' || contextType === 'chat'
+          ? contextType
+          : 'video';
+      const resolvedContextId = String(contextId || 'feed');
+      if (resolvedContextType === 'live') {
+        const activeHostUid =
+          roomHostUid.get(resolvedContextId) || roomHostUid.get('global-live');
+        if (activeHostUid) {
+          if (uid === activeHostUid) {
+            res.status(403).json({
+              error: 'Hosts cannot send virtual gifts during their own Live stream.',
+            });
+            return;
+          }
+          const targetAcct =
+            (recipientUid ? getUserAccountByUid(recipientUid) : undefined) ||
+            getUserAccountByHandle(recipientHandle);
+          if (!targetAcct || targetAcct.uid !== activeHostUid) {
+            res.status(403).json({
+              error: 'In Live streams, virtual gifts can only be sent to the active host.',
+            });
+            return;
+          }
+        }
       }
 
       const result = sendAuthoritativeGift({
@@ -5143,9 +5207,10 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       const allowedStatuses = ['ended', 'rejected', 'unanswered', 'failed'] as const;
+      type CallEndStatus = (typeof allowedStatuses)[number];
       const requestedStatus = String(req.body?.status || 'ended');
-      const finalStatus = allowedStatuses.includes(requestedStatus as any)
-        ? (requestedStatus as 'ended' | 'rejected' | 'unanswered' | 'failed')
+      const finalStatus: CallEndStatus = (allowedStatuses as readonly string[]).includes(requestedStatus)
+        ? (requestedStatus as CallEndStatus)
         : 'ended';
       const result = endCallSession({
         sessionId: String(req.params.id),
@@ -5242,7 +5307,7 @@ export async function startServer(options?: StartServerOptions) {
   });
 
   // Personalized Multi-Signal For You Recommendation Engine
-  app.post('/api/recommendations', async (req: Request, res: Response) => {
+  app.post('/api/recommendations', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
     const userInterests: string[] = Array.isArray(req.body?.userInterests)
@@ -5284,7 +5349,7 @@ export async function startServer(options?: StartServerOptions) {
     res.json(rankForYouFeed({ uid, userInterests, offset, limit }));
   });
 
-  app.post('/api/recommendations/feed', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/feed', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
     const userInterests: string[] = Array.isArray(req.body?.userInterests)
@@ -5327,7 +5392,7 @@ export async function startServer(options?: StartServerOptions) {
     res.json(getDiscoverCreators({ uid, userHandle, userInterests, query, limit }));
   });
 
-  app.post('/api/recommendations/creators', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/creators', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     res.json(
       getDiscoverCreators({
@@ -5363,7 +5428,7 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
-  app.post('/api/recommendations/match', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/match', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     const sortMode =
       req.body?.sortMode === 'shared_interests' || req.body?.sortMode === 'recent_active'
@@ -5407,7 +5472,7 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
-  app.post('/api/recommendations/music', async (req: Request, res: Response) => {
+  app.post('/api/recommendations/music', createRateLimiter(60, 60_000), async (req: Request, res: Response) => {
     const uid = await resolveOptionalAuthUid(req);
     res.json(
       getMusicRecommendations({
@@ -5525,6 +5590,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/watch-history/:id',
+    createRateLimiter(60, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5548,6 +5614,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/watch-history',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5576,6 +5643,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/discovery/preferences',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5633,6 +5701,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/discovery/reset',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5715,6 +5784,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/discovery/feedback',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -5872,6 +5942,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/moderation/reports/:id',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6048,6 +6119,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payments/paypal/capture-order/:orderId',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -6102,6 +6174,7 @@ export async function startServer(options?: StartServerOptions) {
   // Explicit User Cancellation / Abandonment Endpoint (Never Credits Coins)
   app.post(
     '/api/payments/cancel',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -6250,6 +6323,7 @@ export async function startServer(options?: StartServerOptions) {
   // Admin Refund & Chargeback Reconciliation Endpoint
   app.post(
     '/api/payments/reconcile',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6708,6 +6782,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/anti-bot/review',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6774,6 +6849,7 @@ export async function startServer(options?: StartServerOptions) {
   // Non-destructive media repair pass (restores from SQLite mirror, relinks broken refs, flags missing)
   app.post(
     '/api/admin/storage/repair',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6805,6 +6881,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/storage/cleanup-orphans',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6856,6 +6933,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/status',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6898,6 +6976,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/age-verified',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -6924,6 +7003,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/verified',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -6970,6 +7050,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/users/:uid/kyc',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7016,6 +7097,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/coin-packages',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7038,6 +7120,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/economy-config',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7056,6 +7139,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/gift-catalog',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7096,6 +7180,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/gift-categories',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7128,6 +7213,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.delete(
     '/api/admin/gift-categories/:id',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7157,6 +7243,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/sounds/:id/moderate',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -7250,6 +7337,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/payout-methods/:uid/verify',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7274,6 +7362,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/payouts/run-monthly-cycle',
+    createRateLimiter(5, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7295,6 +7384,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.patch(
     '/api/admin/payouts/:reference',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7517,6 +7607,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/deposits/:reference/review',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -7579,6 +7670,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/vip-limit-requests/:id/review',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -8699,6 +8791,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/method',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -8772,6 +8865,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/retry/:reference',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -8869,6 +8963,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/payouts/reconcile/:reference',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid || '';
@@ -9134,7 +9229,33 @@ export async function startServer(options?: StartServerOptions) {
   });
 
   // WebSocket Server for Real-Time Live Streams, WebRTC Signaling, Games & Moderation
-  const wss = new WebSocketServer({ noServer: true });
+  const MAX_WS_CONNECTIONS_PER_IP = Math.max(
+    1,
+    Number(process.env.WS_MAX_CONNECTIONS_PER_IP || 25) || 25
+  );
+  const wsConnectionsByIp = new Map<string, number>();
+  const wsClientIps = new WeakMap<WebSocket, { ip: string; released: boolean }>();
+
+  function getWsClientIp(request: http.IncomingMessage): string {
+    const xff = request.headers['x-forwarded-for'];
+    const raw = Array.isArray(xff) ? xff[0] : typeof xff === 'string' ? xff.split(',')[0] : '';
+    const candidate = (raw || request.socket?.remoteAddress || 'unknown').trim();
+    return candidate || 'unknown';
+  }
+
+  function releaseWsIpSlot(ws: WebSocket) {
+    const entry = wsClientIps.get(ws);
+    if (!entry || entry.released) return;
+    entry.released = true;
+    const next = (wsConnectionsByIp.get(entry.ip) ?? 1) - 1;
+    if (next <= 0) {
+      wsConnectionsByIp.delete(entry.ip);
+    } else {
+      wsConnectionsByIp.set(entry.ip, next);
+    }
+  }
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
   server.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(
@@ -9142,7 +9263,27 @@ export async function startServer(options?: StartServerOptions) {
         `http://${request.headers.host || 'localhost'}`
       );
       if (reqUrl.pathname === '/ws') {
+        const clientIp = getWsClientIp(request);
+        const currentCount = wsConnectionsByIp.get(clientIp) ?? 0;
+        if (currentCount >= MAX_WS_CONNECTIONS_PER_IP) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wsConnectionsByIp.set(clientIp, currentCount + 1);
+        let handedOff = false;
+        const releaseReserved = () => {
+          if (handedOff) return;
+          handedOff = true;
+          const next = (wsConnectionsByIp.get(clientIp) ?? 1) - 1;
+          if (next <= 0) wsConnectionsByIp.delete(clientIp);
+          else wsConnectionsByIp.set(clientIp, next);
+        };
+        socket.once('close', releaseReserved);
+        socket.once('error', releaseReserved);
         wss.handleUpgrade(request, socket, head, (ws) => {
+          handedOff = true;
+          wsClientIps.set(ws, { ip: clientIp, released: false });
           wss.emit('connection', ws, request);
         });
       } else if (process.env.NODE_ENV === 'production') {
@@ -9155,7 +9296,6 @@ export async function startServer(options?: StartServerOptions) {
   const liveRooms = new Map<string, Set<WebSocket>>();
   const peerSockets = new Map<string, WebSocket>();
   const roomHostPeer = new Map<string, string>();
-  const roomHostUid = new Map<string, string>();
   const roomMutedHandles = new Map<string, Set<string>>();
   const roomKickedHandles = new Map<string, Set<string>>();
   const wsMessageRate = new Map<WebSocket, number[]>();
@@ -9520,11 +9660,16 @@ export async function startServer(options?: StartServerOptions) {
 
         if (msg.type === 'chat:register' && msg.payload) {
           const meta = wsChatMeta.get(ws) ?? { threads: new Set<string>() };
+          // Never trust client-supplied thread IDs before verifying Firebase identity & membership.
+          meta.threads.clear();
+          const requestedGroupThreads: string[] = [];
           if (Array.isArray(msg.payload.threadIds)) {
-            meta.threads.clear();
+            const seen = new Set<string>();
             for (const tid of msg.payload.threadIds.slice(0, 100)) {
-              if (typeof tid === 'string' && tid.trim().startsWith('grp-')) {
-                meta.threads.add(tid.trim().slice(0, 80));
+              const cleanTid = typeof tid === 'string' ? tid.trim().slice(0, 80) : '';
+              if (cleanTid.startsWith('grp-') && !seen.has(cleanTid)) {
+                seen.add(cleanTid);
+                requestedGroupThreads.push(cleanTid);
               }
             }
           }
@@ -9537,57 +9682,77 @@ export async function startServer(options?: StartServerOptions) {
             : [];
           const invisibleOverride =
             typeof msg.payload.invisible === 'boolean' ? msg.payload.invisible : undefined;
+          const rawToken = typeof msg.payload.token === 'string' ? msg.payload.token.trim() : '';
           wsChatMeta.set(ws, meta);
-          if (typeof msg.payload.token === 'string' && msg.payload.token.trim()) {
-            void verifyFirebaseIdToken(msg.payload.token.trim())
-              .then((decoded) => {
-                const cur = wsChatMeta.get(ws);
-                if (cur) {
-                  cur.uid = decoded.uid;
-                  cur.isAdmin = isVerifiedAdmin(decoded);
-                  cur.sessionId = requestedSessionId;
-                  const acct = getUserAccountByUid(decoded.uid);
-                  const authHandle = acct?.handle?.trim().toLowerCase()
-                    || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
-                  if (authHandle) cur.handle = authHandle;
-                  const presence = touchPresenceHeartbeat?.(
-                    decoded.uid,
-                    requestedSessionId,
-                    ws,
-                    invisibleOverride
-                  );
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(
-                      JSON.stringify({
-                        type: 'chat:registered',
-                        ok: true,
-                        uid: decoded.uid,
-                        handle: authHandle,
-                        sessionId: requestedSessionId,
-                        presence,
-                      })
-                    );
-                    if (watchUids.length > 0) {
-                      ws.send(
-                        JSON.stringify({
-                          type: 'presence:state',
-                          payload: { presence: getUsersPresenceMap(watchUids) },
-                        })
-                      );
-                    }
+          if (!rawToken) {
+            meta.uid = undefined;
+            meta.handle = undefined;
+            meta.isAdmin = false;
+            meta.threads.clear();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'chat:registered', ok: false, error: 'Authentication required.' }));
+            }
+            return;
+          }
+          void verifyFirebaseIdToken(rawToken)
+            .then((decoded) => {
+              const cur = wsChatMeta.get(ws);
+              if (cur) {
+                cur.uid = decoded.uid;
+                cur.isAdmin = isVerifiedAdmin(decoded);
+                cur.sessionId = requestedSessionId;
+                const acct = getUserAccountByUid(decoded.uid);
+                const authHandle = acct?.handle?.trim().toLowerCase()
+                  || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
+                if (authHandle) cur.handle = authHandle;
+                cur.threads.clear();
+                for (const cleanTid of requestedGroupThreads) {
+                  if (cur.isAdmin || isUserParticipantInThread(cleanTid, decoded.uid, authHandle)) {
+                    cur.threads.add(cleanTid);
                   }
                 }
-              })
-              .catch(() => {
-                // Reject spoofed handles when Firebase token verification fails
-                const cur = wsChatMeta.get(ws);
-                if (cur) {
-                  cur.uid = undefined;
-                  cur.handle = undefined;
-                  cur.isAdmin = false;
+                const presence = touchPresenceHeartbeat?.(
+                  decoded.uid,
+                  requestedSessionId,
+                  ws,
+                  invisibleOverride
+                );
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'chat:registered',
+                      ok: true,
+                      uid: decoded.uid,
+                      handle: authHandle,
+                      sessionId: requestedSessionId,
+                      authorizedThreads: Array.from(cur.threads),
+                      presence,
+                    })
+                  );
+                  if (watchUids.length > 0) {
+                    ws.send(
+                      JSON.stringify({
+                        type: 'presence:state',
+                        payload: { presence: getUsersPresenceMap(watchUids) },
+                      })
+                    );
+                  }
                 }
-              });
-          }
+              }
+            })
+            .catch(() => {
+              // Reject spoofed handles & group subscriptions when Firebase token verification fails
+              const cur = wsChatMeta.get(ws);
+              if (cur) {
+                cur.uid = undefined;
+                cur.handle = undefined;
+                cur.isAdmin = false;
+                cur.threads.clear();
+              }
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'chat:registered', ok: false, error: 'Invalid authentication token.' }));
+              }
+            });
           return;
         }
 
@@ -9642,8 +9807,19 @@ export async function startServer(options?: StartServerOptions) {
         }
 
         if (msg.type === 'room:join' && typeof msg.roomId === 'string') {
+          const requestedRoom = msg.roomId.trim().slice(0, 120);
+          if (!requestedRoom) return;
+          if (requestedRoom.startsWith('grp-') || requestedRoom.startsWith('dm_')) {
+            const cur = wsChatMeta.get(ws);
+            if (!cur?.uid || (!cur.isAdmin && !isUserParticipantInThread(requestedRoom, cur.uid, cur.handle))) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'call:error', code: 'FORBIDDEN', error: 'Not authorized to join this private room.' }));
+              }
+              return;
+            }
+          }
           liveRooms.get(joinedRoom)?.delete(ws);
-          joinedRoom = msg.roomId;
+          joinedRoom = requestedRoom;
           if (!liveRooms.has(joinedRoom)) liveRooms.set(joinedRoom, new Set());
           liveRooms.get(joinedRoom)!.add(ws);
 
@@ -10717,6 +10893,14 @@ export async function startServer(options?: StartServerOptions) {
             const senderNorm = resolvedSenderHandle.toLowerCase();
             const recipientNorm = recipientHandle.toLowerCase();
             const isGroupThread = threadId.startsWith('grp-');
+            if (
+              isGroupThread &&
+              !callerMeta.threads.has(threadId) &&
+              !callerMeta.isAdmin &&
+              !isUserParticipantInThread(threadId, callerMeta.uid, callerMeta.handle)
+            ) {
+              return;
+            }
             const eventRaw = JSON.stringify({
               type: 'chat:message',
               roomId: threadId,
@@ -10749,10 +10933,34 @@ export async function startServer(options?: StartServerOptions) {
           }
 
           if (msg.type === 'live:comment') {
+            const callerMeta = wsChatMeta.get(ws);
+            if (!callerMeta?.uid) {
+              return;
+            }
+            const rawPayload = (msg.payload && typeof msg.payload === 'object'
+              ? msg.payload
+              : {}) as Record<string, unknown>;
+            const rawClientId = String(
+              rawPayload.clientCommentId || rawPayload.commentId || ''
+            )
+              .trim()
+              .slice(0, 120);
+            const canonicalCommentId =
+              rawClientId || `srv-cmt-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+            const safeText = String(rawPayload.text || '').trim().slice(0, 500);
+            if (!safeText) {
+              return;
+            }
             broadcastToRoom(targetRoom, {
               type: msg.type,
               roomId: targetRoom,
-              payload: msg.payload ?? {},
+              payload: {
+                ...rawPayload,
+                commentId: canonicalCommentId,
+                clientCommentId: canonicalCommentId,
+                senderUid: callerMeta.uid,
+                text: safeText,
+              },
               serverTime: new Date().toISOString(),
             });
             return;
@@ -10765,11 +10973,14 @@ export async function startServer(options?: StartServerOptions) {
           msg.type === 'live:start' ||
           msg.type === 'system:notification'
         ) {
+          const callerMeta = wsChatMeta.get(ws);
+          if (!callerMeta?.uid) {
+            return;
+          }
+          if (msg.type === 'system:notification' && !callerMeta.isAdmin) {
+            return;
+          }
           if (msg.type === 'live:start') {
-            const callerMeta = wsChatMeta.get(ws);
-            if (!callerMeta?.uid) {
-              return;
-            }
             const existingHostPeer = roomHostPeer.get(targetRoom);
             const existingHostUid = roomHostUid.get(targetRoom);
             if (
@@ -10786,40 +10997,9 @@ export async function startServer(options?: StartServerOptions) {
           }
 
           if (msg.type === 'live:gift' && msg.payload) {
-            const room = gameRooms.get(targetRoom);
-            const sender = String(msg.payload.user || '@supporter').trim();
-            const costVc = Math.max(0, Number(msg.payload.costVc ?? 0));
-            const bonus = Math.max(10, Math.round(costVc / 5));
-            if (room && room.active && costVc > 0) {
-              const key = sender.toLowerCase();
-              const existing = room.scores.get(key) ?? {
-                handle: sender,
-                score: 0,
-                team: 'A' as const,
-              };
-              existing.score += bonus;
-              room.scores.set(key, existing);
-              room.giftBoostsCount += 1;
-              if (room.gameType === 'pk') {
-                if (existing.team === 'B') room.pkTeams.teamBScore += bonus;
-                else room.pkTeams.teamAScore += bonus;
-              }
-              broadcastToRoom(targetRoom, {
-                type: 'game:state',
-                roomId: targetRoom,
-                payload: serializeGameRoom(room),
-              });
-              broadcastToRoom(targetRoom, {
-                type: 'game:gift-boost',
-                roomId: targetRoom,
-                payload: {
-                  sender,
-                  emoji: String(msg.payload.emoji || '🎁'),
-                  giftName: String(msg.payload.giftName || 'Gift'),
-                  bonusPoints: bonus,
-                },
-              });
-            }
+            // Do not allow unverified WS clients to inflate game/PK scores or spoof Live gifts.
+            // Authoritative Live gift broadcasts are emitted by /api/gifts/send via gift:delivered.
+            return;
           }
 
           broadcastToRoom(targetRoom, {
@@ -10835,6 +11015,7 @@ export async function startServer(options?: StartServerOptions) {
     });
 
     ws.on('close', () => {
+      releaseWsIpSlot(ws);
       const closingMeta = wsChatMeta.get(ws);
       peerSockets.delete(peerId);
       wsMessageRate.delete(ws);
@@ -10892,6 +11073,9 @@ export async function startServer(options?: StartServerOptions) {
     res.json({
       planConfig,
       plans,
+      tiers: MEMBERSHIP_TIER_DEFINITIONS,
+      displayCurrencies: SUPPORTED_DISPLAY_CURRENCIES,
+      regionalPrices: REGIONAL_DISPLAY_PRICES,
       annualSavingsKes,
       kesPerUsd,
       preferredGateway: 'paypal',
@@ -10925,6 +11109,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/premium/notifications/read',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
@@ -11038,6 +11223,480 @@ export async function startServer(options?: StartServerOptions) {
         message: result.message,
         subscription: result.state,
       });
+    }
+  );
+
+  app.post(
+    '/api/premium/schedule-downgrade',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const rawPlanId = typeof req.body?.planId === 'string' ? req.body.planId : '';
+      if (!rawPlanId.trim()) {
+        res.status(400).json({ error: 'Target planId is required.' });
+        return;
+      }
+      const targetPlanId = normalizeSubscriptionPlanId(rawPlanId);
+      const result = scheduleMembershipDowngrade({ uid, targetPlanId });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error, subscription: result.state });
+        return;
+      }
+      res.json({ ok: true, subscription: result.state });
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Global Translation & Automatic Video Subtitles API
+  // -------------------------------------------------------------------------
+
+  const activeSubtitleVideoJobs = new Set<string>();
+  const ALLOWED_REMOTE_SUBTITLE_HOSTS = new Set([
+    'firebasestorage.googleapis.com',
+    'storage.googleapis.com',
+  ]);
+  const MAX_REMOTE_SUBTITLE_VIDEO_BYTES = 40 * 1024 * 1024; // 40 MB safety cap
+
+  const resolveVideoFileForSubtitleExtraction = async (
+    mediaUrlRaw: string | null | undefined
+  ): Promise<{ filePath: string; isTemp: boolean } | null> => {
+    const raw = String(mediaUrlRaw || '').trim();
+    if (!raw) return null;
+
+    // Case 1: Local uploads path (/uploads/...)
+    if (raw.startsWith('/uploads/')) {
+      try {
+        const relativePart = raw.slice('/uploads/'.length).split('?')[0];
+        if (!relativePart || relativePart.includes('..')) return null;
+        const localPath = resolveInsideDirectory(uploadsDir, relativePart);
+        if (localPath && fs.existsSync(localPath)) {
+          return { filePath: localPath, isTemp: false };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+
+    // Case 2: Trusted Firebase Storage HTTPS URL (download to temp dir, remove in finally)
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' || !ALLOWED_REMOTE_SUBTITLE_HOSTS.has(parsed.hostname)) {
+        return null;
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const response = await fetch(parsed.toString(), { signal: controller.signal });
+        if (!response.ok) return null;
+        const contentLength = Number(response.headers.get('content-length') || 0);
+        if (contentLength > MAX_REMOTE_SUBTITLE_VIDEO_BYTES) return null;
+        const arrayBuf = await response.arrayBuffer();
+        if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_REMOTE_SUBTITLE_VIDEO_BYTES) {
+          return null;
+        }
+        const tmpDir = path.join(uploadsDir, '.subtitle_tmp');
+        fs.mkdirSync(tmpDir, { recursive: true });
+        const tempFile = resolveInsideDirectory(
+          tmpDir,
+          `remote_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`
+        );
+        if (!tempFile) return null;
+        fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
+        return { filePath: tempFile, isTemp: true };
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      return null;
+    }
+  };
+
+  app.get('/api/languages', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      ...getLanguageCatalogueWithCapabilities(),
+    });
+  });
+
+  app.post(
+    '/api/translate/comment',
+    createRateLimiter(30, 60_000),
+    async (req: Request, res: Response) => {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const rawTarget = typeof req.body?.targetLanguage === 'string' ? req.body.targetLanguage.trim() : '';
+      const sourceHint =
+        typeof req.body?.sourceLanguageHint === 'string' && req.body.sourceLanguageHint.trim()
+          ? req.body.sourceLanguageHint.trim()
+          : null;
+
+      if (!text) {
+        res.status(400).json({ ok: false, errorCode: 'invalid_input', error: 'Comment text is required.' });
+        return;
+      }
+      const normalizedTarget = normalizeLanguageCode(rawTarget);
+      if (!normalizedTarget) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawTarget || 'unknown'}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const result = await translateTextDeduplicated({
+        text,
+        targetLanguageCode: normalizedTarget,
+        sourceLanguageHint: sourceHint,
+        readCache: (cacheKey) => {
+          const hit = getCachedTranslation(cacheKey);
+          if (!hit) return null;
+          return {
+            ok: true,
+            translatedText: hit.translatedText,
+            sourceLanguageCode: hit.sourceLanguageCode,
+            sourceLanguageName: hit.sourceLanguageName,
+            targetLanguageCode: hit.targetLanguageCode,
+            targetLanguageName: hit.targetLanguageName,
+            provider: hit.providerId,
+            cached: true,
+            sameLanguage: hit.sameLanguage,
+            supportStatus: hit.supportStatus,
+          };
+        },
+        writeCache: (cacheKey, entry) => {
+          if (!entry.ok || !entry.translatedText) return;
+          saveCachedTranslation({
+            cacheKey,
+            providerId: entry.provider,
+            sourceLanguageCode: entry.sourceLanguageCode || 'auto',
+            sourceLanguageName: entry.sourceLanguageName || entry.sourceLanguageCode || 'Unknown',
+            targetLanguageCode: entry.targetLanguageCode || normalizedTarget,
+            targetLanguageName: entry.targetLanguageName || normalizedTarget,
+            translatedText: entry.translatedText,
+            sameLanguage: entry.sameLanguage,
+            supportStatus: entry.supportStatus,
+          });
+        },
+      });
+
+      if (!result.ok) {
+        const status =
+          result.errorCode === 'unsupported_language'
+            ? 422
+            : result.errorCode === 'provider_unconfigured'
+              ? 503
+              : result.errorCode === 'invalid_input'
+                ? 400
+                : 502;
+        res.status(status).json(result);
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.get('/api/videos/:videoId/subtitles', (req: Request, res: Response) => {
+    const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+    if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+      res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+      return;
+    }
+    const tracks = listVideoSubtitleTracks(videoId);
+    const latestJob = getLatestSubtitleJob(videoId);
+    res.json({
+      ok: true,
+      videoId,
+      tracks,
+      latestJob,
+      asrConfigured: getSpeechToTextProvider().isConfigured(),
+      translationConfigured: getTranslationProvider().isConfigured(),
+    });
+  });
+
+  app.post(
+    '/api/videos/:videoId/subtitles/upload',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const postMeta = getSocialPostOwnerAndMedia(videoId);
+      const isAdmin = Boolean(
+        req.authUser?.emailVerified && req.authUser?.email?.toLowerCase() === ADMIN_EMAIL
+      );
+      if (postMeta && postMeta.authorUid !== uid && !isAdmin) {
+        res.status(403).json({ ok: false, error: 'Only the video creator can upload subtitles for this post.' });
+        return;
+      }
+
+      const rawContent = typeof req.body?.content === 'string' ? req.body.content : '';
+      const rawLang = typeof req.body?.languageCode === 'string' ? req.body.languageCode : 'en';
+      const normalizedLang = normalizeLanguageCode(rawLang);
+      if (!normalizedLang) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawLang}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const parsed = parseSubtitles(rawContent);
+      if (!parsed.ok) {
+        res.status(400).json({ ok: false, error: parsed.error || 'Invalid SRT/WebVTT subtitle file.' });
+        return;
+      }
+
+      const entry = getLanguageEntry(normalizedLang);
+      const vttContent = cuesToWebVtt(parsed.cues);
+      const track = upsertVideoSubtitleTrack({
+        videoId,
+        languageCode: normalizedLang,
+        languageName: entry?.name || normalizedLang,
+        sourceType: 'creator',
+        sourceLanguageCode: normalizedLang,
+        isOriginal: true,
+        cues: parsed.cues,
+        vttContent,
+        provider: 'creator-upload',
+        createdByUid: uid,
+      });
+
+      res.status(201).json({
+        ok: true,
+        detectedFormat: parsed.detectedFormat,
+        track,
+      });
+    }
+  );
+
+  app.post(
+    '/api/videos/:videoId/subtitles/generate',
+    createRateLimiter(10, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const asr = getSpeechToTextProvider();
+      if (!asr.isConfigured()) {
+        res.status(503).json({
+          ok: false,
+          errorCode: 'provider_unconfigured',
+          error: 'Automatic subtitle generation is temporarily unavailable on the server.',
+        });
+        return;
+      }
+
+      const rawHint =
+        typeof req.body?.languageHint === 'string' && req.body.languageHint.trim()
+          ? req.body.languageHint.trim()
+          : 'auto';
+      if (rawHint !== 'auto') {
+        const normHint = normalizeLanguageCode(rawHint);
+        if (!normHint || asr.supportsLanguage(normHint) === 'unsupported') {
+          res.status(422).json({
+            ok: false,
+            errorCode: 'unsupported_language',
+            error: `Speech recognition for "${rawHint}" is not supported.`,
+          });
+          return;
+        }
+      }
+
+      if (activeSubtitleVideoJobs.has(videoId)) {
+        const existingJob = getLatestSubtitleJob(videoId);
+        res.status(202).json({ ok: true, alreadyRunning: true, job: existingJob });
+        return;
+      }
+
+      const postMeta = getSocialPostOwnerAndMedia(videoId);
+      const providedMediaUrl =
+        typeof req.body?.mediaUrl === 'string' && req.body.mediaUrl.trim()
+          ? req.body.mediaUrl.trim()
+          : null;
+      const targetMediaUrl = postMeta?.mediaUrl || providedMediaUrl;
+      if (!targetMediaUrl) {
+        res.status(404).json({ ok: false, error: 'Video media source could not be found for subtitle generation.' });
+        return;
+      }
+
+      const durationSec = Number(req.body?.durationSec) || undefined;
+      const job = enqueueSubtitleJob({ videoId, requestedByUid: uid, languageHint: rawHint });
+      activeSubtitleVideoJobs.add(videoId);
+
+      // Process asynchronously so uploads and video playback stay completely responsive.
+      setImmediate(async () => {
+        let resolved: { filePath: string; isTemp: boolean } | null = null;
+        try {
+          updateSubtitleJobStatus({ jobId: job.id, status: 'processing' });
+          resolved = await resolveVideoFileForSubtitleExtraction(targetMediaUrl);
+          if (!resolved) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: 'Source video could not be accessed for audio extraction.',
+            });
+            return;
+          }
+
+          const extracted = await extractMonoAudioForSubtitles({
+            videoFilePath: resolved.filePath,
+            maxDurationSec: 180,
+          });
+          if (!extracted.ok || !extracted.audioBuffer) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: extracted.error || 'Could not extract audio track.',
+            });
+            return;
+          }
+
+          const result = await asr.transcribeAudioToCues({
+            audioBuffer: extracted.audioBuffer,
+            mimeType: extracted.mimeType || 'audio/mp3',
+            durationSec,
+            languageHint: rawHint === 'auto' ? null : rawHint,
+          });
+
+          if (!result.ok || !result.cues || result.cues.length === 0) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: result.error || 'No spoken dialogue detected.',
+            });
+            return;
+          }
+
+          const langCode = result.detectedLanguageCode || 'en';
+          upsertVideoSubtitleTrack({
+            videoId,
+            languageCode: langCode,
+            languageName: result.detectedLanguageName,
+            sourceType: 'auto',
+            sourceLanguageCode: langCode,
+            isOriginal: true,
+            cues: result.cues,
+            vttContent: cuesToWebVtt(result.cues),
+            provider: result.provider,
+            createdByUid: uid,
+          });
+
+          updateSubtitleJobStatus({
+            jobId: job.id,
+            status: 'ready',
+            detectedLanguageCode: langCode,
+            errorMessage: null,
+          });
+        } catch (err) {
+          updateSubtitleJobStatus({
+            jobId: job.id,
+            status: 'failed',
+            errorMessage: err instanceof Error ? err.message.slice(0, 180) : 'Subtitle job failed.',
+          });
+        } finally {
+          if (resolved?.isTemp && resolved.filePath) {
+            try {
+              if (fs.existsSync(resolved.filePath)) fs.unlinkSync(resolved.filePath);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+          activeSubtitleVideoJobs.delete(videoId);
+        }
+      });
+
+      res.status(202).json({ ok: true, job });
+    }
+  );
+
+  app.post(
+    '/api/videos/:videoId/subtitles/translate',
+    createRateLimiter(20, 60_000),
+    async (req: Request, res: Response) => {
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const rawTarget = typeof req.body?.targetLanguage === 'string' ? req.body.targetLanguage.trim() : '';
+      const targetLang = normalizeLanguageCode(rawTarget);
+      if (!targetLang) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawTarget || 'unknown'}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const existing = getVideoSubtitleTrack(videoId, targetLang);
+      if (existing) {
+        res.json({ ok: true, cached: true, track: existing });
+        return;
+      }
+
+      const allTracks = listVideoSubtitleTracks(videoId);
+      const original = allTracks.find((t) => t.isOriginal) || allTracks[0];
+      if (!original || original.cues.length === 0) {
+        res.status(404).json({ ok: false, error: 'No base subtitle track is available to translate yet.' });
+        return;
+      }
+
+      const provider = getTranslationProvider();
+      const translated = await provider.translateCues({
+        cues: original.cues,
+        sourceLanguageCode: original.languageCode,
+        targetLanguageCode: targetLang,
+      });
+
+      if (!translated.ok || !translated.cues) {
+        const status =
+          translated.errorCode === 'unsupported_language'
+            ? 422
+            : translated.errorCode === 'provider_unconfigured'
+              ? 503
+              : 502;
+        res.status(status).json(translated);
+        return;
+      }
+
+      const targetEntry = getLanguageEntry(targetLang);
+      const saved = upsertVideoSubtitleTrack({
+        videoId,
+        languageCode: targetLang,
+        languageName: targetEntry?.name || targetLang,
+        sourceType: 'translated',
+        sourceLanguageCode: original.languageCode,
+        isOriginal: false,
+        cues: translated.cues,
+        vttContent: cuesToWebVtt(translated.cues),
+        provider: translated.provider,
+      });
+
+      res.json({ ok: true, cached: false, track: saved });
     }
   );
 
@@ -11196,6 +11855,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/premium/config',
+    createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -11211,6 +11871,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/premium/refund',
+    createRateLimiter(15, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!requireAdminStepUp(req, res)) return;
@@ -11292,6 +11953,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/diagnostics/issues/:fingerprint/resolve',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -11313,6 +11975,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/diagnostics/safe-repair',
+    createRateLimiter(10, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {
@@ -11383,6 +12046,7 @@ export async function startServer(options?: StartServerOptions) {
 
   app.post(
     '/api/admin/impersonation/review',
+    createRateLimiter(30, 60_000),
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       if (!isVerifiedAdmin(req.authUser)) {

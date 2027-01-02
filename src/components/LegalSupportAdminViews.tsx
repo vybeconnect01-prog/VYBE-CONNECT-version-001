@@ -29,6 +29,7 @@ import {
   Pencil,
   PlayCircle,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
@@ -41,7 +42,6 @@ import {
   Trash2,
   TrendingUp,
   Upload,
-  UserPlus,
   Users,
   Wifi,
 } from 'lucide-react';
@@ -63,6 +63,9 @@ import {
   TERMS_META,
 } from '../data/legalDocuments';
 import { COIN_PACKAGES, HELP_FAQS } from '../data/seedData';
+import { LanguageSettingsPanel } from './LanguageSettingsPanel';
+import { NotificationSoundsSettings } from './NotificationSoundsSettings';
+import { ShareAppQrModal } from './ShareAppQrModal';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
 import { VerifiedBadge } from './VerifiedBadge';
 import { isOfficialVybeAccount } from '../utils/verification';
@@ -414,6 +417,8 @@ export function HelpAndSafetyView({
   const [category, setCategory] = useState('Payment Assistance');
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
+  const [paymentRef, setPaymentRef] = useState('');
+  const [appealHandle, setAppealHandle] = useState('');
 
   useEffect(() => {
     setTab(initialTab);
@@ -422,13 +427,30 @@ export function HelpAndSafetyView({
   const handleTicketSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!subject.trim() || !message.trim()) return;
+    const extras: string[] = [];
+    if (
+      (category === 'Payment Assistance' || category === 'Withdrawal Support') &&
+      paymentRef.trim()
+    ) {
+      extras.push(`Payment/Payout Ref: ${paymentRef.trim()}`);
+    }
+    if (
+      (category === 'Moderation Appeal' || category === 'Account Recovery') &&
+      appealHandle.trim()
+    ) {
+      extras.push(`Account Handle: ${appealHandle.trim()}`);
+    }
+    const finalMessage =
+      extras.length > 0 ? `${extras.join(' · ')}\n\n${message.trim()}` : message.trim();
     onSubmitTicket({
       category,
       subject: subject.trim(),
-      message: message.trim(),
+      message: finalMessage,
     });
     setSubject('');
     setMessage('');
+    setPaymentRef('');
+    setAppealHandle('');
   };
 
   return (
@@ -599,6 +621,24 @@ export function HelpAndSafetyView({
                     </div>
                   );
                 })()}
+                {(category === 'Payment Assistance' || category === 'Withdrawal Support') && (
+                  <input
+                    type="text"
+                    value={paymentRef}
+                    onChange={(e) => setPaymentRef(e.target.value)}
+                    placeholder="Optional Paystack / M-Pesa / Payout reference..."
+                    className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                  />
+                )}
+                {(category === 'Moderation Appeal' || category === 'Account Recovery') && (
+                  <input
+                    type="text"
+                    value={appealHandle}
+                    onChange={(e) => setAppealHandle(e.target.value)}
+                    placeholder="Account @handle or email for human review..."
+                    className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                  />
+                )}
                 <input
                   type="text"
                   required
@@ -762,7 +802,9 @@ export function SettingsAndHelpView({
   );
   const [language, setLanguage] = useState(user.language);
   const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [soundsOpen, setSoundsOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [shareQrOpen, setShareQrOpen] = useState(false);
   const [freedLabel, setFreedLabel] = useState<string | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -1059,6 +1101,32 @@ export function SettingsAndHelpView({
             <div>
               <button
                 type="button"
+                data-testid="settings-sounds-vibration-toggle"
+                onClick={() => setSoundsOpen((v) => !v)}
+                className="w-full px-4 py-3 min-h-[48px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left pl-8"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-zinc-100">Sounds &amp; Vibration</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    12 alert categories, signature chime, DND &amp; call vibration
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform ${
+                    soundsOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {soundsOpen && (
+                <div className="px-4 pb-3">
+                  <NotificationSoundsSettings />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <button
+                type="button"
                 onClick={() => setPrivacyOpen((o) => !o)}
                 aria-expanded={privacyOpen}
                 className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
@@ -1196,6 +1264,10 @@ export function SettingsAndHelpView({
                   </button>
                 </form>
               )}
+            </div>
+
+            <div className="px-4 py-3">
+              <LanguageSettingsPanel />
             </div>
 
             {isAuthenticated && onExportPrivacyData && (
@@ -1585,17 +1657,21 @@ export function SettingsAndHelpView({
 
             <button
               type="button"
-              onClick={onInviteFriends}
+              data-testid="settings-share-app-qr-btn"
+              onClick={() => {
+                setShareQrOpen(true);
+                onInviteFriends?.();
+              }}
               className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
             >
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-vybePurple/15 border border-vybePurple/30 flex items-center justify-center shrink-0">
-                  <UserPlus className="w-4 h-4 text-vybePurple" />
+                <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/35 flex items-center justify-center shrink-0">
+                  <QrCode className="w-4 h-4 text-vybeCyan" />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-xs font-bold text-white">Invite Friends</div>
+                  <div className="text-xs font-bold text-white">Share App &amp; QR Code</div>
                   <div className="text-[11px] text-zinc-400 truncate">
-                    Share your Vybe Connect invite link
+                    Show QR code, copy link, or invite friends to Vybe Connect
                   </div>
                 </div>
               </div>
@@ -1646,6 +1722,11 @@ export function SettingsAndHelpView({
           </div>
         </div>
       </div>
+
+      <ShareAppQrModal
+        open={shareQrOpen}
+        onClose={() => setShareQrOpen(false)}
+      />
     </section>
   );
 }

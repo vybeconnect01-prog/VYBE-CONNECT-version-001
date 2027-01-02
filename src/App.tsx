@@ -28,8 +28,8 @@ import {
   type SearchFilter,
   type SearchUserSelectionMeta,
 } from './components/GlobalSearchBar';
-import { FeedView } from './components/FeedView';
-import { AppRefreshShell } from './components/AppRefreshShell';
+import { FeedView, type FeedAudioTarget } from './components/FeedView';
+import { VybeRefreshSurface } from './components/VybeRefreshSystem';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
 import type { SelectedStudioSound } from './components/CameraCreateStudio';
@@ -166,9 +166,13 @@ import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
 import { uploadMediaWithFallback } from './lib/mediaUpload';
 import {
   claimAudioFocus,
+  clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
   getSectionActivePostId,
   getSectionScrollTop,
+  hardenInAppMediaElement,
+  isInAppDecodableMediaUrl,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
@@ -178,6 +182,7 @@ import {
   setSectionActivePostId,
   setSectionScrollTop,
   stopAllPlayback,
+  subscribeVolumeChange,
   unregisterMediaElement,
 } from './lib/mediaPlaybackManager';
 import {
@@ -233,6 +238,8 @@ import {
   subscribeForegroundFcmMessages,
   unregisterFcmToken,
 } from './lib/notifications';
+import { notificationFeedback } from './lib/notificationFeedback';
+import { getCurrentNotificationPreferences } from './hooks/useNotificationPreferences';
 import { formatFirebaseAuthError } from './lib/authErrors';
 import { createOrResumeAccount, withAuthRetry } from './lib/authRetry';
 import {
@@ -265,6 +272,7 @@ import {
   isSeedPostId,
   loadGiftCatalogAndEconomyConfig,
   loadLatestPublishedVideosFromFirestore,
+  loadLatestPublishedVideosWithStatus,
   loadReceivedGiftsForUser,
   loadUserAccountCollections,
   markFirestoreConversationRead,
@@ -299,6 +307,8 @@ import {
   type FirestoreNotificationDoc,
 } from './lib/vybeFirestore';
 import { createWalletSyncController } from './lib/walletSync';
+import { isFakeOrSeededChatMessage } from './utils/chatIntegrity';
+import { comparePostsNewestFirst } from './utils/postTimestamp';
 import {
   ActiveLiveBroadcast,
   AppSection,
@@ -554,10 +564,14 @@ export default function App() {
   const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
   const [feedRefreshing, setFeedRefreshing] = useState(false);
   const [feedRefreshError, setFeedRefreshError] = useState<string | null>(null);
+  const [feedLoadState, setFeedLoadState] = useState<
+    'loading' | 'cached' | 'refreshing' | 'loaded' | 'empty' | 'error'
+  >('loading');
   const feedRefreshingRef = useRef(false);
   const [sectionRefreshing, setSectionRefreshing] = useState(false);
   const [sectionRefreshError, setSectionRefreshError] = useState<string | null>(null);
   const sectionRefreshingRef = useRef(false);
+  const lastVisibleAtRef = useRef<number>(Date.now());
   const prevActiveSectionRef = useRef<AppSection>(activeSection);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
@@ -677,7 +691,30 @@ export default function App() {
     { id: string; action: string; targetId: string; time: string }[]
   >([]);
 
-  const [posts, setPosts] = useState<VybePost[]>(INITIAL_POSTS);
+  const [posts, setPosts] = useState<VybePost[]>(() => {
+    try {
+      const raw = localStorage.getItem('vybe_feed_cache_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as VybePost[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const valid = parsed.filter(
+            (p) =>
+              p &&
+              typeof p.id === 'string' &&
+              !p.isPrivate &&
+              !p.mediaUrl?.startsWith('blob:')
+          );
+          if (valid.length > 0) {
+            const seen = new Set(valid.map((p) => p.id));
+            return [...valid, ...INITIAL_POSTS.filter((s) => !seen.has(s.id))];
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache and fall back cleanly
+    }
+    return INITIAL_POSTS;
+  });
   const [humanChallenge, setHumanChallenge] = useState<HumanChallengeData | null>(null);
   const [humanChallengeReason, setHumanChallengeReason] = useState<string>('');
   const pendingChallengeRetryRef = useRef<(() => void) | null>(null);
@@ -715,6 +752,9 @@ export default function App() {
   const [videoOriginScope, setVideoOriginScope] = useState<'discover' | 'profile' | null>(null);
   const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
   const [discoverQuery, setDiscoverQuery] = useState(initialRoute.query ?? '');
+  const [requestedSoundTarget, setRequestedSoundTarget] = useState<
+    (FeedAudioTarget & { seq: number }) | null
+  >(null);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paypalConfigured, setPaypalConfigured] = useState(false);
@@ -1082,7 +1122,8 @@ export default function App() {
     visible: boolean;
     text: string;
     icon: string;
-  }>({ visible: false, text: '', icon: '✨' });
+    tone?: 'info' | 'progress' | 'warning' | 'error';
+  }>({ visible: false, text: '', icon: '✨', tone: 'info' });
   const toastTimerRef = useRef<number | null>(null);
 
   const [celebration, setCelebration] = useState<GiftCelebrationState | null>(null);
@@ -1383,6 +1424,7 @@ export default function App() {
   const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
   const [activePhoneAudioUrl, setActivePhoneAudioUrl] = useState<string | null>(null);
   const phoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const homeBufferPlayerRef = useRef(createInAppBufferPlayer());
   const uploadedObjectUrlsRef = useRef<string[]>([]);
 
   useEffect(() => {
@@ -1396,13 +1438,23 @@ export default function App() {
     Boolean(fbUser?.emailVerified) &&
     fbUser?.email?.toLowerCase() === ADMIN_EMAIL;
 
-  const showToast = useCallback((text: string, icon = '✨') => {
-    setToast({ visible: true, text, icon });
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast((prev) => ({ ...prev, visible: false }));
-    }, 3200);
-  }, []);
+  const showToast = useCallback(
+    (text: string, icon = '✨', tone?: 'info' | 'progress' | 'warning' | 'error') => {
+      const inferredTone: 'info' | 'progress' | 'warning' | 'error' =
+        tone ??
+        (icon === '⚠️' || icon === '🔐'
+          ? 'warning'
+          : icon === '❌' || icon === '🚨'
+          ? 'error'
+          : 'info');
+      setToast({ visible: true, text, icon, tone: inferredTone });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast((prev) => ({ ...prev, visible: false }));
+      }, 3200);
+    },
+    []
+  );
 
   const requestBiometricProof = useCallback(
     (purpose: BiometricPurpose, title: string, description: string): Promise<string | null> => {
@@ -1416,6 +1468,12 @@ export default function App() {
   const pushSystemOsNotification = useCallback(
     (title: string, body: string, tag?: string, threadId?: string) => {
       const dedupKey = tag || `${title}:${body}`;
+      notificationFeedback.notify({
+        category: threadId ? 'direct_message' : 'system_announcement',
+        eventId: dedupKey,
+        threadId: threadId || null,
+        prefs: getCurrentNotificationPreferences(),
+      });
       showSystemMessageNotification({
         dedupKey,
         title,
@@ -1431,6 +1489,29 @@ export default function App() {
     },
     []
   );
+
+  // Unlock Web Audio API on first gesture and drive incoming video/voice call ringtones.
+  useEffect(() => {
+    const unlock = () => notificationFeedback.unlockAudio();
+    window.addEventListener('pointerdown', unlock, { passive: true, once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, []);
+
+  useEffect(() => {
+    const inActiveCall = Boolean(acceptedInboxCall || acceptedDiscoverCall);
+    notificationFeedback.setInActiveCall(inActiveCall);
+    if (incomingCall && !inActiveCall) {
+      notificationFeedback.startIncomingRingtone(
+        incomingCall.mode === 'video' ? 'video' : 'voice',
+        getCurrentNotificationPreferences()
+      );
+      return () => {
+        notificationFeedback.stopIncomingRingtone();
+      };
+    }
+    notificationFeedback.stopIncomingRingtone();
+    return undefined;
+  }, [incomingCall, acceptedInboxCall, acceptedDiscoverCall]);
 
   const showInAppMessageBanner = useCallback(
     (params: {
@@ -1845,6 +1926,7 @@ export default function App() {
         }));
 
         for (const r of records) {
+          if (isFakeOrSeededChatMessage(r)) continue;
           const rawThreadId = String(r.conversationId || r.threadId || '').trim();
           if (!rawThreadId) continue;
           const isGroup = isGroupConversationId(rawThreadId);
@@ -2333,7 +2415,10 @@ export default function App() {
         };
         if (!Array.isArray(mData.messages) || mData.messages.length === 0) return;
 
-        const ordered = [...mData.messages].reverse();
+        const ordered = [...mData.messages]
+          .reverse()
+          .filter((m) => !isFakeOrSeededChatMessage(m));
+        if (ordered.length === 0) return;
         const resolvedTexts = new Map<
           string,
           {
@@ -2568,14 +2653,33 @@ export default function App() {
     [handleOpenChatInbox, resolvePublicUserAccount]
   );
 
-  const getAuthToken = useCallback(async (): Promise<string | null> => {
-    if (!fbUser) return null;
-    try {
-      return await fbUser.getIdToken();
-    } catch {
-      return null;
-    }
-  }, [fbUser]);
+  const getAuthToken = useCallback(
+    async (options?: { forceRefresh?: boolean }): Promise<string | null> => {
+      let activeUser: FirebaseUser | null = auth.currentUser || fbUser;
+      if (!activeUser && typeof auth.authStateReady === 'function') {
+        try {
+          await auth.authStateReady();
+        } catch {
+          // ignore transient auth readiness error
+        }
+        activeUser = auth.currentUser || fbUser;
+      }
+      if (!activeUser) return null;
+      try {
+        return await activeUser.getIdToken(Boolean(options?.forceRefresh));
+      } catch {
+        if (!options?.forceRefresh) {
+          try {
+            return await activeUser.getIdToken(true);
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+    },
+    [fbUser]
+  );
 
   const refreshPremiumStatus = useCallback(
     async (authUser: FirebaseUser | null = fbUser) => {
@@ -3658,10 +3762,13 @@ export default function App() {
         const controller = new AbortController();
         const timeoutId = window.setTimeout(() => controller.abort(), 12000);
         let postsRes: Response;
-        const firestoreVideosPromise: Promise<VybePost[]> = Promise.race([
-          loadLatestPublishedVideosFromFirestore(activeUid, 100),
-          new Promise<VybePost[]>((resolve) => {
-            window.setTimeout(() => resolve([]), 6000);
+        setFeedLoadState((prev) => (prev === 'loaded' || prev === 'cached' ? 'refreshing' : 'loading'));
+        const firestoreVideosPromise: Promise<
+          { ok: true; posts: VybePost[] } | { ok: false; error: string }
+        > = Promise.race([
+          loadLatestPublishedVideosWithStatus(activeUid, 100),
+          new Promise<{ ok: false; error: string }>((resolve) => {
+            window.setTimeout(() => resolve({ ok: false, error: 'Cloud feed request timed out.' }), 6000);
           }),
         ]);
         const feedFetchStartedAt = performance.now();
@@ -3689,6 +3796,7 @@ export default function App() {
           if (showErrors) {
             setFeedRefreshError(msg);
           }
+          setFeedLoadState('error');
           return { ok: false, addedCount: 0, error: msg };
         }
 
@@ -3705,9 +3813,13 @@ export default function App() {
           .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
           .map((sp) => mapServerSocialPost(sp, activeUid));
 
-        const firestoreVideos = await firestoreVideosPromise;
+        const firestoreResult = await firestoreVideosPromise;
         if (seq !== feedHydrationSeqRef.current) {
           return { ok: true, addedCount: 0 };
+        }
+        const firestoreVideos = firestoreResult.ok ? firestoreResult.posts : [];
+        if (!firestoreResult.ok && serverRows.length === 0 && showErrors) {
+          setFeedRefreshError(firestoreResult.error);
         }
 
         const mergedById = new Map<string, VybePost>();
@@ -3724,11 +3836,7 @@ export default function App() {
           }
         }
 
-        const uniqueServer = Array.from(mergedById.values()).sort((a, b) => {
-          const dateDiff = (b.publishedAt || '').localeCompare(a.publishedAt || '');
-          if (dateDiff !== 0) return dateDiff;
-          return b.id.localeCompare(a.id);
-        });
+        const uniqueServer = Array.from(mergedById.values()).sort(comparePostsNewestFirst);
         latestPostId = uniqueServer[0]?.id;
         currentPool = [...uniqueServer, ...INITIAL_POSTS];
 
@@ -3797,6 +3905,17 @@ export default function App() {
         });
 
         setFeedRefreshError(null);
+        setFeedLoadState(currentPool.length > 0 ? 'loaded' : 'empty');
+        try {
+          const cacheable = uniqueServer
+            .filter((p) => !p.isPrivate && !p.mediaUrl?.startsWith('blob:'))
+            .slice(0, 40);
+          if (cacheable.length > 0) {
+            localStorage.setItem('vybe_feed_cache_v1', JSON.stringify(cacheable));
+          }
+        } catch {
+          // Ignore storage quota errors
+        }
         if (isManual) {
           setPendingNewPosts([]);
           feedScrollTopRef.current = 0;
@@ -3817,6 +3936,7 @@ export default function App() {
         if (showErrors) {
           setFeedRefreshError(msg);
         }
+        setFeedLoadState('error');
         return { ok: false, addedCount: 0, error: msg };
       } finally {
         if (isManual) {
@@ -3879,7 +3999,7 @@ export default function App() {
             const aRank = order.get(a.id) ?? (aIsFreshUpload ? -1 : 999);
             const bRank = order.get(b.id) ?? (bIsFreshUpload ? -1 : 999);
             if (aRank !== bRank) return aRank - bRank;
-            return (b.publishedAt || '').localeCompare(a.publishedAt || '');
+            return comparePostsNewestFirst(a, b);
           })
         );
       } catch {
@@ -3912,73 +4032,58 @@ export default function App() {
     return false;
   }, [fbUser, hydrateServerFeed]);
 
-  const getSectionRefreshLabel = useCallback((section: AppSection): string => {
+  const getSectionLabel = useCallback((section: AppSection): string => {
     switch (section) {
-      case 'home':
-        return 'feed';
-      case 'discover':
-        return 'discover';
-      case 'recommendations':
-        return 'picks';
-      case 'friends':
-        return 'friends';
-      case 'sounds':
-        return 'music';
-      case 'match':
-        return 'matches';
-      case 'communities':
-        return 'communities';
-      case 'inbox':
-        return 'inbox';
-      case 'profile':
-        return 'profile';
-      case 'creator_profile':
-        return 'creator profile';
-      case 'wallet':
-        return 'wallet';
-      case 'giftstore':
-        return 'gift store';
-      case 'creator':
-        return 'studio';
-      case 'insights':
-        return 'insights';
-      case 'leaderboard':
-        return 'leaderboard';
-      case 'premium':
-        return 'premium';
-      case 'settings':
-        return 'settings';
-      case 'help':
-        return 'help';
-      case 'legal':
-        return 'legal';
-      case 'admin':
-        return 'admin';
-      default:
-        return 'page';
+      case 'home': return 'feed';
+      case 'discover': return 'discover';
+      case 'recommendations': return 'picks';
+      case 'friends': return 'friends';
+      case 'sounds': return 'music';
+      case 'match': return 'matches';
+      case 'communities': return 'communities';
+      case 'inbox': return 'inbox';
+      case 'profile': return 'profile';
+      case 'creator_profile': return 'creator profile';
+      case 'wallet': return 'wallet';
+      case 'giftstore': return 'gift store';
+      case 'creator': return 'studio';
+      case 'insights': return 'insights';
+      case 'leaderboard': return 'leaderboard';
+      case 'premium': return 'premium';
+      case 'settings': return 'settings';
+      case 'help': return 'help';
+      case 'legal': return 'legal';
+      case 'admin': return 'admin';
+      default: return 'page';
     }
   }, []);
 
-  const handleRefreshAppSection = useCallback(
-    async (section: AppSection = activeSection): Promise<boolean> => {
+  const handleRefreshSection = useCallback(
+    async (section: AppSection = activeSection, silent = false): Promise<boolean> => {
       if (section === 'home') {
+        if (silent) {
+          const r = await hydrateServerFeed(auth.currentUser || fbUser, {
+            manual: false,
+            showErrors: false,
+            rankWithRecs: false,
+          });
+          return r.ok;
+        }
         return handleRefreshFeed();
       }
-      if (sectionRefreshingRef.current) {
-        return false;
-      }
+      if (sectionRefreshingRef.current) return false;
       sectionRefreshingRef.current = true;
-      setSectionRefreshing(true);
-      setSectionRefreshError(null);
+      if (!silent) {
+        setSectionRefreshing(true);
+        setSectionRefreshError(null);
+      }
       const activeUser = auth.currentUser || fbUser;
       const tasks: Promise<unknown>[] = [];
 
       try {
         if (section === 'discover' || section === 'recommendations') {
           tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: true }));
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
+          if (activeUser) tasks.push(refreshPendingFriendRequests(activeUser));
         } else if (section === 'sounds') {
           tasks.push(
             fetch('/api/sounds', { cache: 'no-store' })
@@ -3995,9 +4100,7 @@ export default function App() {
           );
           tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
         } else if (section === 'friends') {
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
+          if (activeUser) tasks.push(refreshPendingFriendRequests(activeUser));
           tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
         } else if (section === 'inbox') {
           if (activeUser) {
@@ -4007,9 +4110,7 @@ export default function App() {
           }
         } else if (section === 'profile' || section === 'creator_profile') {
           tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
-          if (activeUser) {
-            tasks.push(refreshPendingFriendRequests(activeUser));
-          }
+          if (activeUser) tasks.push(refreshPendingFriendRequests(activeUser));
         } else if (section === 'wallet' || section === 'giftstore') {
           if (activeUser) {
             tasks.push(refreshServerWallet(activeUser));
@@ -4026,9 +4127,7 @@ export default function App() {
           }
           tasks.push(refreshMonetizationOverview(activeUser));
         } else if (section === 'premium') {
-          if (activeUser) {
-            tasks.push(refreshPremiumStatus(activeUser));
-          }
+          if (activeUser) tasks.push(refreshPremiumStatus(activeUser));
         } else if (section === 'match' || section === 'communities' || section === 'leaderboard') {
           tasks.push(hydrateServerFeed(activeUser, { showErrors: false, rankWithRecs: false }));
         } else {
@@ -4040,35 +4139,33 @@ export default function App() {
         }
 
         if (tasks.length === 0) {
-          await new Promise((r) => window.setTimeout(r, 250));
+          await new Promise((r) => window.setTimeout(r, 200));
         } else {
           const results = await Promise.allSettled(tasks);
           const allFailed =
             results.length > 0 && results.every((res) => res.status === 'rejected');
-          if (allFailed) {
-            const label = getSectionRefreshLabel(section);
-            const msg = `Could not refresh ${label}. Check your connection and try again.`;
-            setSectionRefreshError(msg);
-            showToast(msg, '⚠️');
+          if (allFailed && !silent) {
+            const label = getSectionLabel(section);
+            setSectionRefreshError(`Couldn't refresh ${label}. Try again.`);
             return false;
           }
         }
         return true;
       } catch {
-        const label = getSectionRefreshLabel(section);
-        const msg = `Could not refresh ${label}. Check your connection and try again.`;
-        setSectionRefreshError(msg);
-        showToast(msg, '⚠️');
+        if (!silent) {
+          const label = getSectionLabel(section);
+          setSectionRefreshError(`Couldn't refresh ${label}. Try again.`);
+        }
         return false;
       } finally {
         sectionRefreshingRef.current = false;
-        setSectionRefreshing(false);
+        if (!silent) setSectionRefreshing(false);
       }
     },
     [
       activeSection,
       fbUser,
-      getSectionRefreshLabel,
+      getSectionLabel,
       handleRefreshFeed,
       hydrateServerFeed,
       hydrateThreadsPresence,
@@ -4086,6 +4183,25 @@ export default function App() {
   useEffect(() => {
     setSectionRefreshError(null);
   }, [activeSection]);
+
+  // Silent background freshness when returning to the app after > 45s in background
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        lastVisibleAtRef.current = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const awayMs = Date.now() - lastVisibleAtRef.current;
+        lastVisibleAtRef.current = Date.now();
+        if (awayMs > 45_000) {
+          void handleRefreshSection(activeSection, true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [activeSection, handleRefreshSection]);
 
   useEffect(() => {
     void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
@@ -4108,6 +4224,17 @@ export default function App() {
 
     const authInitSafetyTimer = window.setTimeout(() => {
       if (cancelled || authDidEmit) return;
+      if (hasCachedSessionHint() && typeof auth.authStateReady === 'function') {
+        void auth
+          .authStateReady()
+          .catch(() => {})
+          .finally(() => {
+            if (cancelled || authDidEmit) return;
+            markAppBootedInSession();
+            setAuthInitialized(true);
+          });
+        return;
+      }
       markAppBootedInSession();
       setAuthInitialized(true);
     }, 6000);
@@ -4730,6 +4857,8 @@ export default function App() {
         fbUser.uid,
         (fsMessages: FirestoreDirectMessageRecord[]) => {
           if (!active || fsMessages.length === 0) return;
+          const realFsMessages = fsMessages.filter((m) => !isFakeOrSeededChatMessage(m));
+          if (realFsMessages.length === 0) return;
           void (async () => {
             const resolvedTexts = new Map<
               string,
@@ -4742,7 +4871,7 @@ export default function App() {
               }
             >();
             await Promise.all(
-              fsMessages.map(async (m) => {
+              realFsMessages.map(async (m) => {
                 const isEnc = Boolean(m.e2eeVersion && m.text.startsWith('vybe:e2ee:'));
                 if (!isEnc) return;
                 const isMe = m.senderUid === fbUser.uid;
@@ -4794,7 +4923,7 @@ export default function App() {
             );
 
             if (!active) return;
-            const normalized: IncomingSyncDirectMessage[] = fsMessages.map((m) => {
+            const normalized: IncomingSyncDirectMessage[] = realFsMessages.map((m) => {
               const decInfo = resolvedTexts.get(m.id);
               return {
                 id: m.id,
@@ -5994,18 +6123,40 @@ export default function App() {
             const sender = String(msg.payload.user || '@viewer');
             const text = String(msg.payload.text || '');
             if (!text) return;
-            setLiveMessages((prev) => [
-              ...prev.slice(-30),
-              {
-                id: `ws-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                user: sender,
-                text,
-              },
-            ]);
+            const incomingId = String(
+              msg.payload.commentId ||
+                msg.payload.clientCommentId ||
+                `ws-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+            );
+            setLiveMessages((prev) => {
+              if (prev.some((m) => m.id === incomingId)) {
+                return prev;
+              }
+              return [
+                ...prev.slice(-30),
+                {
+                  id: incomingId,
+                  user: sender,
+                  text,
+                },
+              ];
+            });
           } else if (msg.type === 'gift:delivered' && msg.payload) {
             if (!giftsVisibleRef.current) return;
-            const eventId = String(msg.payload.id || '');
-            const clientReqId = String(msg.payload.clientRequestId || '');
+            const rawPayload = msg.payload as Record<string, unknown>;
+            const giftEvent = (
+              rawPayload.giftEvent && typeof rawPayload.giftEvent === 'object'
+                ? rawPayload.giftEvent
+                : rawPayload
+            ) as Record<string, unknown>;
+            const giftMeta = (
+              rawPayload.gift && typeof rawPayload.gift === 'object'
+                ? rawPayload.gift
+                : rawPayload
+            ) as Record<string, unknown>;
+
+            const eventId = String(giftEvent.id || '');
+            const clientReqId = String(giftEvent.clientRequestId || '');
             if (
               (eventId && processedGiftIdsRef.current.has(eventId)) ||
               (clientReqId && processedGiftIdsRef.current.has(clientReqId))
@@ -6015,26 +6166,31 @@ export default function App() {
             if (eventId) processedGiftIdsRef.current.add(eventId);
             if (clientReqId) processedGiftIdsRef.current.add(clientReqId);
 
-            const sender = String(msg.payload.senderHandle || '@supporter');
-            const recipientHandle = String(msg.payload.recipientHandle || '@creator');
-            const giftId = String(msg.payload.giftId || '');
-            const giftName = String(msg.payload.giftName || '3D Virtual Gift');
-            const emoji = String(msg.payload.emoji || '🎁');
-            const costVc = Number(msg.payload.totalVc ?? 0);
-            const quantity = Math.max(1, Number(msg.payload.quantity ?? 1));
-            const contextType = String(msg.payload.contextType || 'video');
+            const sender = String(giftEvent.senderHandle || '@supporter');
+            const recipientHandle = String(giftEvent.recipientHandle || '@creator');
+            const giftId = String(giftEvent.giftId || giftMeta.id || '');
+            const giftName = String(giftEvent.giftName || giftMeta.name || '3D Virtual Gift');
+            const emoji = String(giftEvent.emoji || giftMeta.emoji || '🎁');
+            const costVc = Number(giftEvent.totalVc ?? 0);
+            const quantity = Math.max(1, Number(giftEvent.quantity ?? 1));
+            const contextType = String(giftEvent.contextType || 'video');
 
             if (contextType === 'live' && costVc > 0) {
               setLiveDiamonds((d) => d + costVc);
-              setLiveMessages((prev) => [
-                ...prev.slice(-30),
-                {
-                  id: `ws-gift-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                  user: sender,
-                  text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
-                  highlight: true,
-                },
-              ]);
+              const giftMsgId = `ws-gift-${eventId || clientReqId || Date.now()}`;
+              setLiveMessages((prev) =>
+                prev.some((m) => m.id === giftMsgId)
+                  ? prev
+                  : [
+                      ...prev.slice(-30),
+                      {
+                        id: giftMsgId,
+                        user: sender,
+                        text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                        highlight: true,
+                      },
+                    ]
+              );
             }
 
             if (
@@ -6047,7 +6203,7 @@ export default function App() {
             const matchedGift = giftCatalogRef.current.find((g) => g.id === giftId);
             const animLevel =
               matchedGift?.animationLevel ??
-              ((Number(msg.payload.animationLevel) ||
+              ((Number(giftMeta.animationLevel) ||
                 (costVc >= 50000 ? 5 : costVc >= 5000 ? 4 : costVc >= 1000 ? 3 : 2)) as
                 | 1
                 | 2
@@ -6056,8 +6212,8 @@ export default function App() {
                 | 5);
             const animType =
               matchedGift?.animationType ??
-              ((typeof msg.payload.animationType === 'string'
-                ? msg.payload.animationType
+              ((typeof giftMeta.animationType === 'string'
+                ? giftMeta.animationType
                 : animLevel >= 5
                 ? 'ultra_fullscreen'
                 : animLevel >= 4
@@ -6065,11 +6221,11 @@ export default function App() {
                 : 'vip_effects') as GiftTier['animationType']);
             const soundEff =
               matchedGift?.soundEffect ??
-              ((typeof msg.payload.soundEffect === 'string'
-                ? msg.payload.soundEffect
+              ((typeof giftMeta.soundEffect === 'string'
+                ? giftMeta.soundEffect
                 : 'fanfare') as GiftTier['soundEffect']);
             const model3dUrl =
-              (typeof msg.payload.model3dUrl === 'string' && msg.payload.model3dUrl) ||
+              (typeof giftMeta.model3dUrl === 'string' && giftMeta.model3dUrl) ||
               matchedGift?.model3dUrl;
             const duration = animLevel >= 4 ? 4600 : 3600;
 
@@ -6084,18 +6240,18 @@ export default function App() {
               rarity:
                 matchedGift?.rarity ??
                 normalizeGiftRarity(
-                  typeof msg.payload.rarity === 'string' ? msg.payload.rarity : undefined
+                  typeof giftMeta.rarity === 'string' ? giftMeta.rarity : undefined
                 ),
               animationType: animType,
               animationLevel: animLevel,
               quantity,
               artworkUrl:
-                (typeof msg.payload.artworkUrl === 'string' && msg.payload.artworkUrl) ||
+                (typeof giftMeta.artworkUrl === 'string' && giftMeta.artworkUrl) ||
                 matchedGift?.artworkUrl,
               model3dUrl,
               category:
                 matchedGift?.category ||
-                String(msg.payload.category || 'Love & Romance'),
+                String(giftMeta.category || 'Love & Romance'),
               durationMs: duration,
             });
           } else if (msg.type === 'live:gift' && msg.payload) {
@@ -6682,6 +6838,7 @@ export default function App() {
     if (activeSection !== 'home') {
       stopAllPlayback();
       setActivePhoneAudioUrl(null);
+      homeBufferPlayerRef.current.stop();
       if (phoneAudioRef.current) {
         pauseAndReleaseMediaElement(phoneAudioRef.current, { releaseSource: true });
       }
@@ -6700,12 +6857,15 @@ export default function App() {
     const postSwitched = lastAudioPostIdRef.current !== scopedAudioPostKey;
     lastAudioPostIdRef.current = scopedAudioPostKey;
 
-    if (postSwitched && audioEl) {
-      pauseAndReleaseMediaElement(audioEl);
-      try {
-        audioEl.currentTime = 0;
-      } catch {
-        // ignore before metadata
+    if (postSwitched) {
+      homeBufferPlayerRef.current.stop();
+      if (audioEl) {
+        pauseAndReleaseMediaElement(audioEl);
+        try {
+          audioEl.currentTime = 0;
+        } catch {
+          // ignore before metadata
+        }
       }
       vybeSoundEngine.stop();
     }
@@ -6724,6 +6884,7 @@ export default function App() {
       isTabVisible;
 
     if (!shouldPlayOnHome) {
+      homeBufferPlayerRef.current.stop();
       if (audioEl) {
         pauseAndReleaseMediaElement(audioEl, { releaseSource: activeSection !== 'home' });
       }
@@ -6746,49 +6907,75 @@ export default function App() {
       (activePost?.soundId ? `/api/sounds/file/${activePost.soundId}` : null) ||
       null;
 
-    const musicVol = Math.max(
+    const clipMusicVol = Math.max(
       0,
       Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
     );
+    const musicVol = Math.max(0, Math.min(1, clipMusicVol * getPersistedVolume()));
     const isVideoPost = activePost?.mediaType === 'video';
 
     if (resolvedAudioUrl && audioEl) {
       vybeSoundEngine.stop();
-      const switchedTrack =
-        audioEl.src !== resolvedAudioUrl &&
-        (!resolvedAudioUrl.startsWith('blob:') ? !audioEl.src.endsWith(resolvedAudioUrl) : true);
-      if (switchedTrack) {
-        audioEl.src = resolvedAudioUrl;
-      }
-      if ((switchedTrack || postSwitched) && typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0) {
-        try {
-          audioEl.currentTime = activePost.soundStartSec;
-        } catch {
-          // ignore before metadata
-        }
-      }
-      audioEl.muted = musicVol === 0;
-      audioEl.volume = musicVol;
       if (musicVol === 0) {
+        homeBufferPlayerRef.current.stop();
         pauseAndReleaseMediaElement(audioEl);
         releaseAudioFocus('home-bg-audio');
-      } else {
-        // When overlaid on a video post, preserve the active <video> element instead of pausing it
-        claimAudioFocus(
-          'home-bg-audio',
-          () => {
-            if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
-            vybeSoundEngine.stop();
-          },
-          { preserveFeedVideo: isVideoPost }
-        );
+        return;
+      }
+      const startOffset =
+        typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0
+          ? activePost.soundStartSec
+          : 0;
+      const fallbackToHtmlAudio = () => {
+        const switchedTrack =
+          audioEl.src !== resolvedAudioUrl &&
+          (!resolvedAudioUrl.startsWith('blob:') ? !audioEl.src.endsWith(resolvedAudioUrl) : true);
+        if (switchedTrack) {
+          audioEl.src = resolvedAudioUrl;
+        }
+        if ((switchedTrack || postSwitched) && startOffset > 0) {
+          try {
+            audioEl.currentTime = startOffset;
+          } catch {
+            // ignore before metadata
+          }
+        }
+        audioEl.muted = false;
+        audioEl.volume = musicVol;
+        clearMediaSession();
         void audioEl.play().catch(() => {
           // Playback waiting for user gesture
         });
+      };
+
+      // When overlaid on a video post, preserve the active <video> element instead of pausing it
+      claimAudioFocus(
+        'home-bg-audio',
+        () => {
+          homeBufferPlayerRef.current.stop();
+          if (phoneAudioRef.current) pauseAndReleaseMediaElement(phoneAudioRef.current);
+          vybeSoundEngine.stop();
+        },
+        { preserveFeedVideo: isVideoPost }
+      );
+      clearMediaSession();
+      if (isInAppDecodableMediaUrl(resolvedAudioUrl)) {
+        pauseAndReleaseMediaElement(audioEl);
+        homeBufferPlayerRef.current.play({
+          url: resolvedAudioUrl,
+          offsetSec: startOffset,
+          loop: true,
+          volume: musicVol,
+          onFallback: fallbackToHtmlAudio,
+        });
+      } else {
+        homeBufferPlayerRef.current.stop();
+        fallbackToHtmlAudio();
       }
       return;
     }
 
+    homeBufferPlayerRef.current.stop();
     if (audioEl) {
       pauseAndReleaseMediaElement(audioEl, { releaseSource: true });
     }
@@ -6839,9 +7026,27 @@ export default function App() {
     storedSounds,
   ]);
 
+  // Live master volume sync for Home Feed background audio
+  useEffect(() => {
+    return subscribeVolumeChange((nextMasterVol) => {
+      const clipVol = Math.max(
+        0,
+        Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
+      );
+      const effectiveVol = Math.max(0, Math.min(1, clipVol * nextMasterVol));
+      homeBufferPlayerRef.current.setVolume(effectiveVol);
+      if (phoneAudioRef.current) {
+        phoneAudioRef.current.volume = effectiveVol;
+        phoneAudioRef.current.muted = effectiveVol === 0;
+      }
+      vybeSoundEngine.setVolume(effectiveVol);
+    });
+  }, [activePost?.musicVolume]);
+
   // Strict lifecycle cleanup on tab hide / close / unmount
   useEffect(() => {
     const stopAllHomeAudio = () => {
+      homeBufferPlayerRef.current.stop();
       if (phoneAudioRef.current) {
         pauseAndReleaseMediaElement(phoneAudioRef.current);
       }
@@ -7444,7 +7649,9 @@ export default function App() {
       if (mapped.length > 0) {
         setPosts((prev) => {
           const existingIds = new Set(prev.map((p) => p.id));
-          const uniqueAdditions = mapped.filter((p) => !existingIds.has(p.id));
+          const uniqueAdditions = mapped
+            .filter((p) => !existingIds.has(p.id))
+            .sort(comparePostsNewestFirst);
           if (uniqueAdditions.length === 0) return prev;
           return [...prev, ...uniqueAdditions];
         });
@@ -9576,12 +9783,15 @@ export default function App() {
     setTransactions((prev) => [newTx, ...prev]);
 
     if (isLive) {
+      if (clientRequestId) {
+        processedGiftIdsRef.current.add(clientRequestId);
+      }
       const nextDiamonds = liveDiamonds + totalCostVc;
       setLiveDiamonds(nextDiamonds);
       setLiveMessages((prev) => [
         ...prev.slice(-30),
         {
-          id: `gift-${Date.now()}`,
+          id: `gift-${clientRequestId || Date.now()}`,
           user: user.handle,
           text: `sent ${quantity}x ${gift.emoji} ${gift.name}! (${totalCostVc.toLocaleString()} VC)`,
           highlight: true,
@@ -9683,6 +9893,7 @@ export default function App() {
     isPrivate,
     clientRequestId,
     asDraft,
+    subtitleDraft,
   }: {
     caption: string;
     sound: string;
@@ -9715,6 +9926,12 @@ export default function App() {
     isPrivate?: boolean;
     clientRequestId?: string;
     asDraft?: boolean;
+    subtitleDraft?: {
+      content: string;
+      fileName: string;
+      languageCode: string;
+      cueCount: number;
+    };
   }): Promise<{ ok: boolean; error?: string }> => {
     if (asDraft) {
       setCreateModalOpen(false);
@@ -9736,21 +9953,36 @@ export default function App() {
       return { ok: false, error: msg };
     }
 
-    if (!fbUser) {
+    let activeAuthUser: FirebaseUser | null = auth.currentUser || fbUser;
+    if (!activeAuthUser && typeof auth.authStateReady === 'function') {
+      try {
+        await auth.authStateReady();
+      } catch {
+        // ignore transient readiness failure
+      }
+      activeAuthUser = auth.currentUser || fbUser;
+    }
+
+    if (!activeAuthUser) {
       setAuthModalOpen(true);
       const msg = 'Please sign in to publish posts permanently to VYBE CONNECT.';
-      showToast(msg, '🔐');
+      showToast(msg, '🔐', 'warning');
       return { ok: false, error: msg };
     }
 
     let token: string;
     try {
-      token = await fbUser.getIdToken();
+      token = await activeAuthUser.getIdToken();
       if (!token) throw new Error('Missing auth token');
     } catch {
-      const msg = 'Session expired. Please sign in again before publishing.';
-      showToast(msg, '🔐');
-      return { ok: false, error: msg };
+      try {
+        token = await activeAuthUser.getIdToken(true);
+        if (!token) throw new Error('Missing refreshed auth token');
+      } catch {
+        const msg = 'Session expired. Please sign in again before publishing.';
+        showToast(msg, '🔐', 'warning');
+        return { ok: false, error: msg };
+      }
     }
 
     const postId = `v_${Date.now()}`;
@@ -9891,16 +10123,16 @@ export default function App() {
 
     const newPost: VybePost = {
       id: savedServerPost.id,
-      authorUid: fbUser.uid,
+      authorUid: activeAuthUser.uid,
       authorName: savedServerPost.authorName || user.name,
       handle: savedServerPost.authorHandle || user.handle,
       avatarInitials: getInitials(savedServerPost.authorName || user.name),
       authorAvatarUrl: savedServerPost.authorAvatarUrl || user.avatarUrl,
       verified: isOfficialVybeAccount({
-        uid: fbUser.uid,
+        uid: activeAuthUser.uid,
         handle: savedServerPost.authorHandle || user.handle,
-        email: fbUser.email,
-        emailVerified: fbUser.emailVerified,
+        email: activeAuthUser.email,
+        emailVerified: activeAuthUser.emailVerified,
       }),
       followed: false,
       isMine: true,
@@ -9948,10 +10180,10 @@ export default function App() {
     };
 
     // Mirror public posts only to Firestore (never leak private videos into public Firestore docs)
-    if (fbUser.emailVerified && !newPost.isPrivate) {
-      void publishVideoToFirestore(fbUser.uid, newPost).catch(() => {});
-    } else if (!fbUser.emailVerified && !newPost.isPrivate) {
-      showToast('Verify your email to back up posts to cloud across updates', '☁️');
+    if (activeAuthUser.emailVerified && !newPost.isPrivate) {
+      void publishVideoToFirestore(activeAuthUser.uid, newPost).catch(() => {});
+    } else if (!activeAuthUser.emailVerified && !newPost.isPrivate) {
+      showToast('Verify your email to back up posts to cloud across updates', '☁️', 'info');
     }
 
     setPosts((prev) => [newPost, ...prev.filter((p) => p.id !== newPost.id)]);
@@ -9982,6 +10214,43 @@ export default function App() {
           if (Array.isArray(sd?.sounds)) setStoredSounds(sd.sounds);
         })
         .catch(() => {});
+    }
+
+    // Non-blocking subtitle upload or async automatic caption generation after publish.
+    if (newPost.mediaType === 'video' && fbUser) {
+      void (async () => {
+        try {
+          const token = await fbUser.getIdToken();
+          if (subtitleDraft?.content) {
+            await fetch(`/api/videos/${encodeURIComponent(newPost.id)}/subtitles/upload`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                content: subtitleDraft.content,
+                languageCode: subtitleDraft.languageCode || 'en',
+              }),
+            });
+          } else if (!newPost.isPrivate && newPost.mediaUrl) {
+            await fetch(`/api/videos/${encodeURIComponent(newPost.id)}/subtitles/generate`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                mediaUrl: newPost.mediaUrl,
+                durationSec: newPost.durationSec,
+                languageHint: 'auto',
+              }),
+            });
+          }
+        } catch {
+          // Keep publishing non-blocking; users can also generate/upload from the CC menu.
+        }
+      })();
     }
     return { ok: true };
   };
@@ -12332,7 +12601,15 @@ export default function App() {
               : 'opacity-0 -translate-y-3'
           }`}
         >
-          <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+          <div
+            className={`glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border max-w-[90vw] ${
+              toast.tone === 'error'
+                ? 'bg-rose-950/85 border-rose-400/45 text-rose-100'
+                : toast.tone === 'warning'
+                ? 'bg-amber-950/65 border-amber-400/35 text-amber-100'
+                : 'border-vybeCyan/35'
+            }`}
+          >
             <span aria-hidden="true" className="text-base shrink-0">
               {toast.icon}
             </span>
@@ -12425,7 +12702,15 @@ export default function App() {
             : 'opacity-0 -translate-y-3'
         }`}
       >
-        <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+        <div
+          className={`glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border max-w-[90vw] ${
+            toast.tone === 'error'
+              ? 'bg-rose-950/85 border-rose-400/45 text-rose-100'
+              : toast.tone === 'warning'
+              ? 'bg-amber-950/65 border-amber-400/35 text-amber-100'
+              : 'border-vybeCyan/35'
+          }`}
+        >
           <span aria-hidden="true" className="text-base shrink-0">
             {toast.icon}
           </span>
@@ -12498,7 +12783,7 @@ export default function App() {
       <audio
         ref={(node) => {
           if (node) {
-            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+            hardenInAppMediaElement(node);
           }
           phoneAudioRef.current = node;
         }}
@@ -12789,15 +13074,32 @@ export default function App() {
                     setActiveSection('creator');
                   }}
                   onRecoveredMediaUrl={handleRecoveredMediaUrl}
-                  onOpenMusicDiscover={() => {
+                  storedSounds={storedSounds}
+                  onOpenMusicDiscover={(soundName, target) => {
+                    if (target) {
+                      setRequestedSoundTarget({ ...target, seq: Date.now() });
+                    } else if (soundName) {
+                      setRequestedSoundTarget({
+                        seq: Date.now(),
+                        soundName,
+                        sourceLabel: /^original sound/i.test(soundName)
+                          ? 'Original Sound'
+                          : 'Vybe Studio',
+                        sourceName: 'Vybe Creator',
+                        isStudioAudio: !/^original sound/i.test(soundName),
+                      });
+                    } else {
+                      setRequestedSoundTarget(null);
+                    }
                     setDiscoverQuery('');
                     setActiveSection('sounds');
                   }}
                   onSendLiveChat={(text) => {
+                    const clientCommentId = `live-me-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
                     setLiveMessages((prev) => [
                       ...prev.slice(-30),
                       {
-                        id: `live-me-${Date.now()}`,
+                        id: clientCommentId,
                         user: user.handle,
                         text,
                       },
@@ -12807,7 +13109,7 @@ export default function App() {
                         JSON.stringify({
                           type: 'live:comment',
                           roomId: 'global-live',
-                          payload: { user: user.handle, text },
+                          payload: { user: user.handle, text, clientCommentId },
                         })
                       );
                     }
@@ -12818,6 +13120,7 @@ export default function App() {
                   onNavigateSection={setActiveSection}
                   newVybesCount={pendingNewPosts.length}
                   isRefreshing={feedRefreshing}
+                  feedLoadState={feedLoadState}
                   refreshError={feedRefreshError}
                   onRefreshFeed={handleRefreshFeed}
                   onDismissRefreshError={() => setFeedRefreshError(null)}
@@ -12826,12 +13129,18 @@ export default function App() {
                       const incoming = pendingNewPosts;
                       setPendingNewPosts([]);
                       feedScrollTopRef.current = 0;
+                      setSectionScrollTop(activeFeedPlaybackScope, 0);
                       setPosts((prev) => {
                         const existingIds = new Set(prev.map((p) => p.id));
-                        return [...incoming.filter((p) => !existingIds.has(p.id)), ...prev];
+                        const freshSorted = incoming
+                          .filter((p) => !existingIds.has(p.id))
+                          .sort(comparePostsNewestFirst);
+                        return [...freshSorted, ...prev];
                       });
-                      if (incoming[0]?.id) {
-                        setActivePostId(incoming[0].id);
+                      const newestIncoming = [...incoming].sort(comparePostsNewestFirst)[0];
+                      if (newestIncoming?.id) {
+                        setSectionActivePostId(activeFeedPlaybackScope, newestIncoming.id);
+                        setActivePostId(newestIncoming.id);
                       }
                     }
                     void handleRefreshFeed();
@@ -12855,11 +13164,11 @@ export default function App() {
           )}
 
           {activeSection !== 'home' && (
-            <AppRefreshShell
-              sectionLabel={getSectionRefreshLabel(activeSection)}
+            <VybeRefreshSurface
+              sectionLabel={getSectionLabel(activeSection)}
               isRefreshing={sectionRefreshing}
               refreshError={sectionRefreshError}
-              onRefresh={() => handleRefreshAppSection(activeSection)}
+              onRefresh={() => handleRefreshSection(activeSection)}
               onDismissError={() => setSectionRefreshError(null)}
             >
             <Suspense fallback={<SectionRouteFallback />}>
@@ -12997,6 +13306,8 @@ export default function App() {
                   prev.map((s) => (s.id === updated.id ? updated : s))
                 );
               }}
+              initialSoundTarget={requestedSoundTarget}
+              onConsumeInitialSoundTarget={() => setRequestedSoundTarget(null)}
               onShowToast={showToast}
             />
           )}
@@ -13208,6 +13519,8 @@ export default function App() {
               onOpenWatchHistory={handleOpenWatchHistoryModal}
               watchHistoryCount={watchHistoryTotal}
               onOpenHub={() => setMobileHubOpen(true)}
+              unreadNotificationsCount={unreadNotificationsCount}
+              onOpenNotifications={handleOpenSystemNotifications}
               onOpenSearch={() => {
                 setSearchInitialFilter('all');
                 setGlobalSearchOpen((s) => !s);
@@ -13394,6 +13707,34 @@ export default function App() {
               onSubscribe={(planId: SubscriptionPlanId, provider: 'paystack' | 'paypal') =>
                 void handleStartCheckout(planId, 'subscription', provider)
               }
+              onScheduleDowngrade={async (planId: SubscriptionPlanId) => {
+                const token = await getAuthToken();
+                if (!token) {
+                  return { ok: false, error: 'Please sign in again to schedule a plan change.' };
+                }
+                try {
+                  const res = await fetch('/api/premium/schedule-downgrade', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ planId }),
+                  });
+                  const data = (await res.json()) as {
+                    ok?: boolean;
+                    error?: string;
+                    subscription?: UserSubscriptionState;
+                  };
+                  if (data.subscription) setPremiumState(data.subscription);
+                  if (!res.ok || !data.ok) {
+                    return { ok: false, error: data.error || 'Could not schedule plan change.' };
+                  }
+                  return { ok: true };
+                } catch {
+                  return { ok: false, error: 'Network error while scheduling plan change.' };
+                }
+              }}
               onCancelSubscription={handleCancelPremium}
               onRestoreSubscription={handleRestorePremium}
               onUpdatePreferences={handleUpdatePremiumPreferences}
@@ -13627,7 +13968,7 @@ export default function App() {
             <AdminDashboardView
               isAdmin={isAdmin}
               uid={fbUser?.uid ?? null}
-              getAuthToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+              getAuthToken={getAuthToken}
               posts={posts}
               reports={reports}
               withdrawals={withdrawals}
@@ -13656,26 +13997,29 @@ export default function App() {
             />
           )}
             </Suspense>
-            </AppRefreshShell>
+            </VybeRefreshSurface>
           )}
         </main>
 
         {/* Compact 5-Destination Mobile Bottom Navigation Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden relative z-40 min-h-[58px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
+          className="lg:hidden relative z-40 min-h-[62px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#0B0B14]/96 backdrop-blur-xl border-t border-white/10 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
         >
           <button
             type="button"
             onClick={() => setActiveSection('home')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'home'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <Home className="w-4 h-4 shrink-0" />
+            <Home className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-bold leading-tight truncate">Feed</span>
+            {activeSection === 'home' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13683,14 +14027,17 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('discover')}
             onTouchStart={() => preloadSectionChunk('discover')}
             onClick={() => setActiveSection('discover')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'discover' || activeSection === 'recommendations'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <Compass className="w-4 h-4 shrink-0" />
+            <Compass className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Discover</span>
+            {(activeSection === 'discover' || activeSection === 'recommendations') && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13702,11 +14049,11 @@ export default function App() {
               setCreateModalOpen(true);
             }}
             aria-label="Create Vybe"
-            className="group flex items-center justify-center w-full min-h-[44px] cursor-pointer"
+            className="group flex items-center justify-center w-full min-h-[48px] cursor-pointer"
           >
-            <div className="flex items-center justify-center w-10 sm:w-12 h-8 rounded-xl vybe-gradient-bg active:scale-90 transition shadow-md">
-              <div className="w-[34px] sm:w-[44px] h-[26px] sm:h-[28px] rounded-[9px] bg-obsidian flex items-center justify-center group-hover:bg-obsidian/80 transition">
-                <Plus className="w-4.5 h-4.5 text-white stroke-[2.8]" />
+            <div className="flex items-center justify-center w-12 sm:w-14 h-9 rounded-2xl p-[2.5px] bg-[linear-gradient(135deg,#FF2A85_0%,#8B2CF5_52%,#00E5FF_100%)] active:scale-90 transition shadow-[0_0_18px_rgba(160,32,240,0.45),0_0_12px_rgba(0,229,255,0.22)]">
+              <div className="w-full h-full rounded-[13.5px] bg-[#0B0B14] flex items-center justify-center group-hover:bg-[#131026] transition">
+                <Plus className="w-5 h-5 text-white stroke-[2.8]" />
               </div>
             </div>
           </button>
@@ -13716,10 +14063,10 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('inbox')}
             onTouchStart={() => preloadSectionChunk('inbox')}
             onClick={() => handleOpenChatInbox()}
-            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'inbox'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
             {unreadNotificationsCount > 0 && (
@@ -13730,8 +14077,11 @@ export default function App() {
                 {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
               </span>
             )}
-            <MessageCircle className="w-4 h-4 shrink-0" />
+            <MessageCircle className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Chat</span>
+            {activeSection === 'inbox' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
 
           <button
@@ -13739,14 +14089,17 @@ export default function App() {
             onPointerEnter={() => preloadSectionChunk('profile')}
             onTouchStart={() => preloadSectionChunk('profile')}
             onClick={() => setActiveSection('profile')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[48px] transition cursor-pointer ${
               activeSection === 'profile'
                 ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-zinc-300/80 hover:text-white'
             }`}
           >
-            <User className="w-4 h-4 shrink-0" />
+            <User className="w-5 h-5 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Profile</span>
+            {activeSection === 'profile' && (
+              <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.7)]" />
+            )}
           </button>
         </nav>
       </div>
@@ -13948,10 +14301,11 @@ export default function App() {
         preselectedSound={preselectedStudioSound}
         storedSounds={storedSounds}
         onSendLiveChat={(text) => {
+          const clientCommentId = `live-host-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           setLiveMessages((prev) => [
             ...prev.slice(-30),
             {
-              id: `live-host-${Date.now()}`,
+              id: clientCommentId,
               user: user.handle,
               text,
             },
@@ -13961,7 +14315,7 @@ export default function App() {
               JSON.stringify({
                 type: 'live:comment',
                 roomId: 'global-live',
-                payload: { user: user.handle, text },
+                payload: { user: user.handle, text, clientCommentId },
               })
             );
           }

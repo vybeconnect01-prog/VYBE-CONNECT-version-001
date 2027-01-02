@@ -1364,9 +1364,15 @@ export function FriendsView({
                 </div>
 
                 {syncingContacts && (
-                  <div className="bg-card border border-white/10 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-zinc-300">
-                    <RefreshCw className="w-4 h-4 text-vybeCyan animate-spin" />
-                    <span>Matching phone contacts securely with Vybe Connect...</span>
+                  <div className="flex justify-center py-4">
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-white/15 backdrop-blur-md text-white text-[11px] font-bold shadow-[0_6px_20px_rgba(0,0,0,0.45)] inline-flex items-center gap-2"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-vybeCyan animate-spin" />
+                      <span>Matching phone contacts securely...</span>
+                    </div>
                   </div>
                 )}
 

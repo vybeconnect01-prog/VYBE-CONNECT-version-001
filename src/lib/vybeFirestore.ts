@@ -16,12 +16,13 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, ensureFirestoreAuthTokenReady, testFirestoreConnection } from './firebase';
+import { auth, db, ensureFirestoreAuthTokenReady, storage, testFirestoreConnection } from './firebase';
 import {
   handleFirestoreError,
   isFirestoreOfflineError,
   OperationType,
 } from './firestoreError';
+import { recordDiagnosticEvent } from './selfHealing';
 import {
   cachedDedupeRequest,
   clearUserScopedPerfCaches,
@@ -45,6 +46,7 @@ import {
   MatchCandidate,
   ModerationReport,
   ReceivedGiftRecord,
+  StoredPlatformSound,
   SupportTicket,
   UserProfile,
   VybePost,
@@ -59,7 +61,14 @@ import {
   normalizeHandleValue,
 } from '../utils/conversation';
 import { isOfficialVybeAccount } from '../utils/verification';
+import {
+  hasExplicitBotFlag,
+  isFakeOrSeededChatMessage,
+  isKnownSeededHandle,
+  isKnownSeededUid,
+} from '../utils/chatIntegrity';
 import { getInitials } from '../utils/formatters';
+import { comparePostsNewestFirst } from '../utils/postTimestamp';
 
 function cleanId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8).replace(/[^a-zA-Z0-9]/g, '')}`;
@@ -703,6 +712,19 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
       isOfficialAccount: isOfficial,
       caption: post.caption.slice(0, 300),
       sound: post.sound.slice(0, 120),
+      ...(post.soundId ? { soundId: post.soundId.slice(0, 128) } : {}),
+      ...(post.soundUrl &&
+      (post.soundUrl.startsWith('https://') || post.soundUrl.startsWith('/uploads/'))
+        ? { soundUrl: post.soundUrl.slice(0, 2000) }
+        : {}),
+      ...(post.soundCoverUrl &&
+      (post.soundCoverUrl.startsWith('https://') || post.soundCoverUrl.startsWith('/uploads/'))
+        ? { soundCoverUrl: post.soundCoverUrl.slice(0, 2000) }
+        : {}),
+      ...(post.soundArtist ? { soundArtist: post.soundArtist.slice(0, 80) } : {}),
+      ...(typeof post.isOriginalSound === 'boolean'
+        ? { isOriginalSound: post.isOriginalSound }
+        : {}),
       category: post.category.slice(0, 40),
       visualTag: post.visualTag.slice(0, 60),
       themeIndex: Math.max(0, Math.min(10, Math.round(post.themeIndex))),
@@ -1464,6 +1486,8 @@ export interface FirestoreDirectMessageRecord {
   e2eeSenderPubJwk?: string;
   e2eeIv?: string;
   e2eeMac?: string;
+  isBot?: boolean;
+  senderType?: string;
   createdAt: string;
   createdAtMs: number;
 }
@@ -1522,6 +1546,18 @@ function mapDocToFirestoreDm(docId: string, data: Record<string, unknown>): Fire
     e2eeSenderPubJwk: typeof data.e2eeSenderPubJwk === 'string' ? data.e2eeSenderPubJwk : undefined,
     e2eeIv: typeof data.e2eeIv === 'string' ? data.e2eeIv : undefined,
     e2eeMac: typeof data.e2eeMac === 'string' ? data.e2eeMac : undefined,
+    isBot: hasExplicitBotFlag({
+      isBot: data.isBot,
+      is_bot: data.is_bot,
+      senderType: data.senderType,
+      sender_type: data.sender_type,
+    }),
+    senderType:
+      typeof data.senderType === 'string'
+        ? data.senderType
+        : typeof data.sender_type === 'string'
+        ? data.sender_type
+        : undefined,
     createdAt,
     createdAtMs,
   };
@@ -1661,7 +1697,9 @@ export function subscribeToUserMessagesInFirestore(
     (snap) => {
       receivedMap.clear();
       for (const d of snap.docs) {
-        receivedMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+        const mapped = mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>);
+        if (isFakeOrSeededChatMessage(mapped)) continue;
+        receivedMap.set(d.id, mapped);
       }
       emitMerged();
     },
@@ -1677,7 +1715,9 @@ export function subscribeToUserMessagesInFirestore(
     (snap) => {
       sentMap.clear();
       for (const d of snap.docs) {
-        sentMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+        const mapped = mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>);
+        if (isFakeOrSeededChatMessage(mapped)) continue;
+        sentMap.set(d.id, mapped);
       }
       emitMerged();
     },
@@ -1904,6 +1944,39 @@ function mapFirestoreVideoDoc(
   };
 }
 
+export async function loadLatestPublishedVideosWithStatus(
+  currentUid: string | null,
+  maxCount = 100
+): Promise<{ ok: true; posts: VybePost[] } | { ok: false; error: string }> {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
+  const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) {
+      return { ok: false, error: 'Authentication session is still initializing.' };
+    }
+    const vidQuery = query(
+      collection(db, 'videos'),
+      where('status', '==', 'published'),
+      limit(safeLimit)
+    );
+    const vidSnap = await getDocs(vidQuery);
+    recordFirestoreLatency(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs
+    );
+    const posts = vidSnap.docs
+      .map((d) => mapFirestoreVideoDoc(d, currentUid))
+      .sort(comparePostsNewestFirst);
+    return { ok: true, posts };
+  } catch (err) {
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Unable to load latest videos from cloud database.';
+    return { ok: false, error: message };
+  }
+}
+
 export async function loadLatestPublishedVideosFromFirestore(
   currentUid: string | null,
   maxCount = 100
@@ -1911,25 +1984,8 @@ export async function loadLatestPublishedVideosFromFirestore(
   const safeLimit = Math.max(1, Math.min(200, Math.floor(maxCount)));
   const cacheKey = `fs:videos:${currentUid || 'anon'}:${safeLimit}`;
   return cachedDedupeRequest(cacheKey, 12_000, async () => {
-    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    try {
-      const netReady = await ensureFirestoreAuthTokenReady();
-      if (!netReady) return [];
-      const vidQuery = query(
-        collection(db, 'videos'),
-        where('status', '==', 'published'),
-        limit(safeLimit)
-      );
-      const vidSnap = await getDocs(vidQuery);
-      recordFirestoreLatency(
-        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs
-      );
-      return vidSnap.docs
-        .map((d) => mapFirestoreVideoDoc(d, currentUid))
-        .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
-    } catch {
-      return [];
-    }
+    const res = await loadLatestPublishedVideosWithStatus(currentUid, safeLimit);
+    return res.ok ? res.posts : [];
   });
 }
 
@@ -2067,7 +2123,7 @@ export async function loadUserAccountCollections(
 
     const remoteVideos: VybePost[] = vidSnap.docs
       .map((d) => mapFirestoreVideoDoc(d, uid))
-      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+      .sort(comparePostsNewestFirst);
 
     const remoteCommunities: CommunityItem[] = commSnap.docs.map((d) => {
       const data = d.data();
@@ -2468,7 +2524,8 @@ export async function syncAdminDemoCreditsToFirestore(
         query(
           collection(db, 'transactions'),
           where('uid', '==', uid),
-          where('reference', '==', grant.reference)
+          where('reference', '==', grant.reference),
+          limit(1)
         )
       );
       if (!existingSnap.empty) {
@@ -2719,4 +2776,353 @@ export async function updateProfileViewPrivacyInFirestore(
     if (isFirestoreOfflineError(error)) return;
     // Non-fatal; Express SQLite stores authoritative privacy state
   }
+}
+
+export async function publishSoundToFirestore(
+  uid: string,
+  sound: StoredPlatformSound,
+  options?: { isOriginalSound?: boolean }
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  const isSafeUrl = (u?: string) =>
+    Boolean(u && (u.startsWith('https://') || u.startsWith('/uploads/')));
+  if (!isSafeUrl(sound.audioUrl)) return;
+  const soundId = sound.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!soundId) return;
+  try {
+    await setDoc(doc(db, 'sounds', soundId), {
+      id: soundId,
+      title: sound.title.slice(0, 120),
+      label: (sound.label || sound.title).slice(0, 160),
+      ...(sound.artist ? { artist: sound.artist.slice(0, 80) } : {}),
+      ...(sound.album ? { album: sound.album.slice(0, 80) } : {}),
+      ...(isSafeUrl(sound.coverUrl) ? { coverUrl: sound.coverUrl!.slice(0, 2000) } : {}),
+      ...(sound.description ? { description: sound.description.slice(0, 300) } : {}),
+      ...(sound.genre ? { genre: sound.genre.slice(0, 40) } : {}),
+      ...(Array.isArray(sound.tags) ? { tags: sound.tags.slice(0, 10) } : {}),
+      ...(typeof sound.durationSec === 'number' && Number.isFinite(sound.durationSec)
+        ? { durationSec: Math.max(0, Math.min(7200, sound.durationSec)) }
+        : {}),
+      allowReuse: sound.allowReuse !== false,
+      rightsDeclared: Boolean(sound.rightsDeclared),
+      isOriginalSound: Boolean(options?.isOriginalSound),
+      audioUrl: sound.audioUrl.slice(0, 2000),
+      uploaderUid: uid,
+      uploaderHandle: (sound.uploaderHandle || '@vybe').slice(0, 40),
+      playsCount: 0,
+      savesCount: 0,
+      usesCount: 0,
+      moderationStatus: 'active',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    // Non-fatal; Express SQLite holds authoritative sound catalog
+  }
+}
+
+export async function listSoundsFromFirestore(maxCount = 50): Promise<StoredPlatformSound[]> {
+  try {
+    const q = query(
+      collection(db, 'sounds'),
+      where('moderationStatus', '==', 'active'),
+      orderBy('createdAt', 'desc'),
+      limit(Math.max(1, Math.min(100, maxCount)))
+    );
+    const snap = await getDocs(q);
+    const list: StoredPlatformSound[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const createdAt =
+        d.createdAt instanceof Timestamp
+          ? d.createdAt.toDate().toISOString()
+          : typeof d.createdAt === 'string'
+          ? d.createdAt
+          : new Date().toISOString();
+      list.push({
+        id: docSnap.id,
+        title: String(d.title || 'Untitled Sound'),
+        label: String(d.label || d.title || 'Untitled Sound'),
+        artist: typeof d.artist === 'string' ? d.artist : undefined,
+        album: typeof d.album === 'string' ? d.album : undefined,
+        coverUrl: typeof d.coverUrl === 'string' ? d.coverUrl : undefined,
+        description: typeof d.description === 'string' ? d.description : undefined,
+        genre: typeof d.genre === 'string' ? d.genre : undefined,
+        tags: Array.isArray(d.tags) ? d.tags.filter((t): t is string => typeof t === 'string') : undefined,
+        durationSec: typeof d.durationSec === 'number' ? d.durationSec : 0,
+        allowReuse: d.allowReuse !== false,
+        rightsDeclared: Boolean(d.rightsDeclared),
+        playsCount: Number(d.playsCount ?? 0),
+        savesCount: Number(d.savesCount ?? 0),
+        usesCount: Number(d.usesCount ?? 0),
+        moderationStatus:
+          d.moderationStatus === 'restricted' || d.moderationStatus === 'removed'
+            ? d.moderationStatus
+            : 'active',
+        audioUrl: String(d.audioUrl || ''),
+        uploaderUid: typeof d.uploaderUid === 'string' ? d.uploaderUid : undefined,
+        uploaderHandle: String(d.uploaderHandle || '@vybe'),
+        mimeType: 'audio/mpeg',
+        sizeBytes: 0,
+        createdAt,
+      });
+    });
+    return list;
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return [];
+    return [];
+  }
+}
+
+export async function setSavedSoundInFirestore(
+  uid: string,
+  sound: {
+    id: string;
+    title: string;
+    artist?: string;
+    coverUrl?: string;
+    audioUrl?: string;
+    uploaderHandle?: string;
+    isOriginalSound?: boolean;
+  },
+  saved: boolean
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  const soundId = sound.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!soundId) return;
+  const isSafeUrl = (u?: string) =>
+    Boolean(u && (u.startsWith('https://') || u.startsWith('/uploads/')));
+  try {
+    const ref = doc(db, 'users', uid, 'savedSounds', soundId);
+    if (!saved) {
+      await deleteDoc(ref);
+      return;
+    }
+    await setDoc(ref, {
+      uid,
+      soundId,
+      title: (sound.title || 'Untitled Sound').slice(0, 120),
+      ...(sound.artist ? { artist: sound.artist.slice(0, 80) } : {}),
+      ...(isSafeUrl(sound.coverUrl) ? { coverUrl: sound.coverUrl!.slice(0, 2000) } : {}),
+      ...(isSafeUrl(sound.audioUrl) ? { audioUrl: sound.audioUrl!.slice(0, 2000) } : {}),
+      ...(sound.uploaderHandle ? { uploaderHandle: sound.uploaderHandle.slice(0, 40) } : {}),
+      ...(typeof sound.isOriginalSound === 'boolean'
+        ? { isOriginalSound: sound.isOriginalSound }
+        : {}),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    // Non-fatal; Express SQLite holds authoritative saved sounds state
+  }
+}
+
+export async function listSavedSoundIdsFromFirestore(uid: string): Promise<string[]> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return [];
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'savedSounds'),
+      where('uid', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.id);
+  } catch {
+    return [];
+  }
+}
+
+export interface RemoteStatusRecord {
+  id: string;
+  authorUid: string;
+  authorName: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isOfficialAccount?: boolean;
+  type: 'image' | 'video' | 'audio' | 'text';
+  mediaUrl?: string;
+  caption?: string;
+  bgColor?: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+export async function loadActiveStatusesFromFirestore(
+  maxCount = 80
+): Promise<RemoteStatusRecord[]> {
+  if (!auth.currentUser) return [];
+  const safeLimit = Math.max(1, Math.min(150, Math.floor(maxCount)));
+  try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) return [];
+    const q = query(
+      collection(db, 'statuses'),
+      orderBy('createdAt', 'desc'),
+      limit(safeLimit)
+    );
+    const snap = await getDocs(q);
+    const now = Date.now();
+    const items: RemoteStatusRecord[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      const createdAtMs =
+        typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : 0;
+      const expiresAtMs =
+        typeof data.expiresAt?.toMillis === 'function'
+          ? data.expiresAt.toMillis()
+          : createdAtMs + TWENTY_FOUR_HOURS_MS;
+      if (!createdAtMs || expiresAtMs <= now) continue;
+      const rawType = String(data.type || 'text');
+      const type: RemoteStatusRecord['type'] =
+        rawType === 'image' || rawType === 'video' || rawType === 'audio' ? rawType : 'text';
+      const authorUid = String(data.authorUid || '');
+      const authorHandle = typeof data.authorHandle === 'string' ? data.authorHandle : undefined;
+      if (
+        hasExplicitBotFlag({ isBot: data.isBot, is_bot: data.is_bot }) ||
+        isKnownSeededUid(authorUid) ||
+        isKnownSeededHandle(authorHandle)
+      ) {
+        continue;
+      }
+      items.push({
+        id: d.id,
+        authorUid,
+        authorName: String(data.authorName || 'Creator'),
+        authorHandle,
+        authorAvatarUrl:
+          typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : undefined,
+        isOfficialAccount: Boolean(data.isOfficialAccount),
+        type,
+        mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+        caption: typeof data.caption === 'string' ? data.caption : undefined,
+        bgColor: typeof data.bgColor === 'string' ? data.bgColor : undefined,
+        createdAtMs,
+        expiresAtMs,
+      });
+    }
+    return items;
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      recordDiagnosticEvent({
+        category: 'firestore',
+        severity: 'warning',
+        component: 'Statuses',
+        message: `list statuses ${error instanceof Error ? error.message : String(error)}`,
+        recoveryStatus: 'detected',
+        recoveryAction: 'status_list_retry_pending',
+      });
+    }
+    return [];
+  }
+}
+
+const STATUS_EXT_MIME_MAP: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.m4v': 'video/x-m4v',
+  '.3gp': 'video/3gpp',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+};
+const MAX_STATUS_MEDIA_BYTES = 50 * 1024 * 1024;
+const UNSAFE_STATUS_MIME_RE = /^(image\/svg\+xml|text\/html|application\/javascript|text\/javascript|application\/x-sh|application\/x-msdownload)/i;
+
+function resolveSafeStatusContentType(file: File, type: 'image' | 'video' | 'audio'): string {
+  const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (rawMime && UNSAFE_STATUS_MIME_RE.test(rawMime)) {
+    throw new Error('Unsupported status file format.');
+  }
+  const cleanName = (file.name || '').trim().toLowerCase();
+  const dotIdx = cleanName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? cleanName.slice(dotIdx) : '';
+  const inferred = STATUS_EXT_MIME_MAP[ext];
+  const resolved = rawMime && rawMime !== 'application/octet-stream' ? rawMime : inferred || '';
+  if (!resolved) {
+    if (type === 'video') return 'video/mp4';
+    if (type === 'audio') return 'audio/mpeg';
+    return 'image/jpeg';
+  }
+  if (UNSAFE_STATUS_MIME_RE.test(resolved)) {
+    throw new Error('Unsupported status file format.');
+  }
+  return resolved;
+}
+
+export async function createStatusInFirestore(params: {
+  authorUid: string;
+  authorName: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isOfficialAccount?: boolean;
+  type: 'image' | 'video' | 'audio' | 'text';
+  file?: File;
+  caption?: string;
+  bgColor?: string;
+}): Promise<RemoteStatusRecord | null> {
+  if (!isLikelyFirebaseUid(params.authorUid) || auth.currentUser?.uid !== params.authorUid) {
+    return null;
+  }
+  const statusId = `st_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let mediaUrl = '';
+  if (params.file && params.type !== 'text') {
+    if (!storage) return null;
+    if (params.file.size <= 0 || params.file.size > MAX_STATUS_MEDIA_BYTES) {
+      throw new Error('Status media must be between 1 byte and 50 MB.');
+    }
+    const contentType = resolveSafeStatusContentType(params.file, params.type);
+    const { getDownloadURL, ref: storageRef, uploadBytes } = await import('firebase/storage');
+    const safeName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || `status_${statusId}`;
+    const path = `vybe-uploads/statuses/${params.authorUid}/${statusId}_${safeName}`;
+    const refObj = storageRef(storage, path);
+    await uploadBytes(refObj, params.file, { contentType });
+    mediaUrl = await getDownloadURL(refObj);
+  }
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + TWENTY_FOUR_HOURS_MS;
+  const payload: Record<string, unknown> = {
+    authorUid: params.authorUid,
+    authorName: params.authorName.trim().slice(0, 60) || 'Creator',
+    type: params.type,
+    createdAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(expiresAtMs),
+  };
+  if (params.authorHandle) payload.authorHandle = params.authorHandle.slice(0, 40);
+  if (params.authorAvatarUrl && params.authorAvatarUrl.length <= 2000) {
+    payload.authorAvatarUrl = params.authorAvatarUrl;
+  }
+  if (params.isOfficialAccount) payload.isOfficialAccount = true;
+  if (mediaUrl) payload.mediaUrl = mediaUrl.slice(0, 2000);
+  if (params.caption) payload.caption = params.caption.trim().slice(0, 500);
+  if (params.bgColor) payload.bgColor = params.bgColor.slice(0, 80);
+
+  await setDoc(doc(db, 'statuses', statusId), payload);
+  return {
+    id: statusId,
+    authorUid: params.authorUid,
+    authorName: String(payload.authorName),
+    authorHandle: params.authorHandle,
+    authorAvatarUrl: params.authorAvatarUrl,
+    isOfficialAccount: params.isOfficialAccount,
+    type: params.type,
+    mediaUrl: mediaUrl || undefined,
+    caption: params.caption?.trim().slice(0, 500) || undefined,
+    bgColor: params.bgColor,
+    createdAtMs: nowMs,
+    expiresAtMs,
+  };
 }

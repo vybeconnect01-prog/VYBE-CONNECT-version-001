@@ -86,6 +86,7 @@ import {
   WalletLedgerEntry,
   WalletState,
   WithdrawalRecord,
+  SubscriptionPlanId,
 } from '../types/vybe';
 import {
   CreatorEarningsWithdrawalPanel,
@@ -1058,7 +1059,7 @@ export function WalletAndGiftStoreView({
               </div>
 
               {customTopUpError && (
-                <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/35 text-[11px] text-red-200">
+                <div className="p-2.5 rounded-xl bg-rose-950/75 border border-rose-400/40 text-[11px] text-rose-100">
                   {customTopUpError}
                 </div>
               )}
@@ -1868,21 +1869,25 @@ export function WalletAndGiftStoreView({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <label htmlFor="gift-recipient-select" className="text-xs text-zinc-400">
+            <label htmlFor="gift-recipient-input" className="text-xs text-zinc-400">
               Recipient:
             </label>
-            <select
-              id="gift-recipient-select"
+            <input
+              id="gift-recipient-input"
+              data-testid="gift-recipient-input"
+              type="text"
+              list="gift-recipient-suggestions"
               value={recipientHandle}
               onChange={(e) => setRecipientHandle(e.target.value)}
-              className="bg-obsidian border border-white/10 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
-            >
-              {TOP_CREATORS.map((c) => (
-                <option key={c.handle} value={c.handle}>
-                  {c.handle}
-                </option>
+              placeholder="@creator"
+              autoComplete="off"
+              className="w-40 sm:w-44 bg-obsidian border border-white/10 rounded-xl px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+            />
+            <datalist id="gift-recipient-suggestions">
+              {topEarnersList.map((c) => (
+                <option key={c.handle} value={c.handle} />
               ))}
-            </select>
+            </datalist>
           </div>
         </div>
 
@@ -2097,22 +2102,37 @@ export function WalletAndGiftStoreView({
               </button>
               <button
                 type="button"
-                disabled={isStorePreviewMinorBlocked || activeFundingBalance < storePreviewSplit.totalVc}
+                disabled={
+                  isStorePreviewMinorBlocked ||
+                  !recipientHandle.trim() ||
+                  activeFundingBalance < storePreviewSplit.totalVc
+                }
                 onClick={() => {
+                  const raw = recipientHandle.trim();
+                  if (!raw) return;
+                  const normalizedRecipient = raw.startsWith('@') ? raw : `@${raw}`;
                   const gid = previewGift.id;
                   setPreviewGift(null);
-                  onSendGiftFromStore(gid, recipientHandle, { quantity, fundingSource });
+                  onSendGiftFromStore(gid, normalizedRecipient, { quantity, fundingSource });
                 }}
                 className={`px-4 py-2 rounded-xl text-xs font-extrabold transition ${
-                  !isStorePreviewMinorBlocked && activeFundingBalance >= storePreviewSplit.totalVc
+                  !isStorePreviewMinorBlocked &&
+                  recipientHandle.trim() &&
+                  activeFundingBalance >= storePreviewSplit.totalVc
                     ? 'vybe-gradient-bg text-white cursor-pointer hover:brightness-110'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                 }`}
               >
                 {isStorePreviewMinorBlocked
                   ? '18+ Required'
+                  : !recipientHandle.trim()
+                  ? 'Enter @handle'
                   : activeFundingBalance >= storePreviewSplit.totalVc
-                  ? `Send ${quantity}x to ${recipientHandle}`
+                  ? `Send ${quantity}x to ${
+                      recipientHandle.trim().startsWith('@')
+                        ? recipientHandle.trim()
+                        : `@${recipientHandle.trim()}`
+                    }`
                   : 'Insufficient Balance'}
               </button>
             </div>
@@ -2238,7 +2258,7 @@ export function WalletAndGiftStoreView({
                 ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-100'
                 : paymentStatusBanner.status === 'pending' || paymentStatusBanner.status === 'verifying'
                 ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
-                : 'bg-rose-500/10 border-rose-500/40 text-rose-100'
+                : 'bg-rose-950/75 border-rose-400/45 text-rose-100'
             }`}
           >
             <div className="flex items-start gap-3 min-w-0">
@@ -2288,7 +2308,7 @@ export function WalletAndGiftStoreView({
                     onClick={() => onRetryPaymentVerification(paymentStatusBanner.reference!)}
                     className="px-3 py-1.5 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3.5 h-3.5 text-obsidian" />
                     <span>Retry Verification</span>
                   </button>
                 )}
@@ -3752,6 +3772,15 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
           </div>
         ) : (
           <div className="bg-card border border-white/10 rounded-2xl divide-y divide-white/8">
+            {giftLeaders.topCreators.length === 0 && list.length === 0 && (
+              <div className="p-8 text-center space-y-1.5" data-testid="leaderboard-empty-state">
+                <Award className="w-6 h-6 text-amber-300/80 mx-auto" />
+                <div className="text-sm font-bold text-white">No ranked creators yet</div>
+                <p className="text-xs text-zinc-400">
+                  Real creator rankings appear automatically as gifts and views come in.
+                </p>
+              </div>
+            )}
             {giftLeaders.topCreators.length > 0 &&
               giftLeaders.topCreators.map((cr) => (
                 <div key={`live-${cr.handle}`} className="p-4 flex items-center justify-between gap-4 bg-vybeCyan/5">
@@ -3839,7 +3868,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
 interface PremiumViewProps {
   currentTier: UserProfile['subscriptionTier'];
   onSubscribe: (
-    planId: 'vybe_plus_monthly' | 'vybe_plus_annual' | 'basic' | 'pro' | 'ultimate',
+    planId: SubscriptionPlanId | 'basic' | 'pro' | 'ultimate',
     provider: 'paystack' | 'paypal'
   ) => void;
 }

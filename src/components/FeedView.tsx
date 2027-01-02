@@ -1,27 +1,39 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Ban,
   Bookmark,
   Check,
   ChevronDown,
   ChevronUp,
+  Disc3,
   Eye,
+  EyeOff,
   Flag,
   Heart,
+  History,
   Lock,
   MessageCircle,
+  MoreHorizontal,
   Music2,
   Play,
   Plus,
   RefreshCw,
   Repeat2,
   Search,
+  Settings2,
   Share2,
   SlidersHorizontal,
   Sparkles,
-  UserPlus,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import {
+  VybeElasticRefreshIndicator,
+  VybeRefreshErrorNotice,
+  VybeTopSyncBar,
+  useElasticPullToRefresh,
+} from './VybeRefreshSystem';
+import { VideoSubtitlesOverlay } from './VideoSubtitlesOverlay';
 import {
   recoverPostMediaUrl,
   requestPrivateMediaStreamUrl,
@@ -34,23 +46,32 @@ import {
 } from '../lib/perfMonitor';
 import { recordDiagnosticEvent } from '../lib/selfHealing';
 import {
+  comparePostsNewestFirst,
+  comparePostsTrendingTop,
+} from '../utils/postTimestamp';
+import {
   buildScopedMediaId,
   claimAudioFocus,
+  clearMediaSession,
   getPersistedVolume,
   getSectionPausedState,
   getSectionPlaybackTimestamp,
   getSectionQualityPreference,
+  hardenInAppMediaElement,
   normalizePlaybackScope,
   pauseAndReleaseMediaElement,
   registerMediaElement,
   releaseAudioFocus,
   resetSectionPlayback,
   setActiveFeedVideoId,
+  setPersistedVolume,
   setSectionPausedState,
   setSectionPlaybackTimestamp,
   setSectionQualityPreference,
   setSectionScrollTop,
   stopAllPlayback,
+  subscribeVolumeChange,
+  unlockInAppAudioSync,
   unregisterMediaElement,
 } from '../lib/mediaPlaybackManager';
 import {
@@ -69,6 +90,7 @@ import {
   FeedMode,
   GiftTier,
   LiveChatMessage,
+  StoredPlatformSound,
   UserSubscriptionState,
   VybePost,
 } from '../types/vybe';
@@ -85,6 +107,19 @@ interface HeartBurst {
   id: string;
   x: number;
   y: number;
+}
+
+export interface FeedAudioTarget {
+  soundName?: string;
+  soundId?: string;
+  soundUrl?: string;
+  sourceLabel: 'Original Sound' | 'Vybe Studio';
+  sourceName: string;
+  coverUrl?: string;
+  postId?: string;
+  authorHandle?: string;
+  authorAvatarUrl?: string;
+  isStudioAudio: boolean;
 }
 
 const EMPTY_BURSTS: HeartBurst[] = [];
@@ -150,8 +185,9 @@ interface FeedViewProps {
   onOpenHub: () => void;
   onToggleLiveFollow: () => void;
   onSendLiveChat: (text: string) => void;
+  storedSounds?: StoredPlatformSound[];
   onUploadPhoneMusic?: (file: File) => void;
-  onOpenMusicDiscover?: (soundName?: string) => void;
+  onOpenMusicDiscover?: (soundName?: string, target?: FeedAudioTarget) => void;
   onRegisterView?: (postId: string) => void;
   onPromoteVideo?: (postId: string) => void;
   premiumState?: UserSubscriptionState | null;
@@ -161,6 +197,7 @@ interface FeedViewProps {
   newVybesCount?: number;
   onRefreshNewVybes?: () => void;
   isRefreshing?: boolean;
+  feedLoadState?: 'loading' | 'cached' | 'refreshing' | 'loaded' | 'empty' | 'error';
   refreshError?: string | null;
   onRefreshFeed?: () => void | Promise<unknown>;
   onDismissRefreshError?: () => void;
@@ -184,12 +221,14 @@ interface ManagedFeedVideoProps {
   isActive: boolean;
   isNext?: boolean;
   shouldPreloadNext?: boolean;
+  isTrendingHeader?: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
   videoVolume?: number;
   hasAttachedAudio?: boolean;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
+  isCreator?: boolean;
   onFirstFrameReady?: (postId: string) => void;
   width?: number;
   height?: number;
@@ -200,6 +239,7 @@ interface ManagedFeedVideoProps {
   qualityPreference?: VideoQualityPreference;
   onQualityPreferenceChange?: (quality: VideoQualityPreference) => void;
   onToggleSound?: () => void;
+  onAutoplayMutedChange?: (muted: boolean) => void;
   getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
   onCompleteWatch?: (postId: string) => void;
@@ -213,6 +253,21 @@ interface ManagedFeedVideoProps {
 
 const INITIAL_LOAD_TIMEOUT_MS = 12_000;
 const STALL_BUFFER_TIMEOUT_MS = 15_000;
+
+function formatClipTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function escapePostSelectorId(id: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(id);
+  }
+  return id.replace(/["\\]/g, '\\$&');
+}
 
 async function diagnoseVideoLoadError(
   resolvedUrl: string | null,
@@ -277,12 +332,14 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActive,
   isNext = false,
   shouldPreloadNext = false,
+  isTrendingHeader = false,
   isPaused,
   soundEnabled,
   videoVolume = 1,
   hasAttachedAudio = false,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
+  isCreator = false,
   onFirstFrameReady,
   width,
   height,
@@ -292,6 +349,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   qualityPreference = 'auto',
   onQualityPreferenceChange,
   onToggleSound,
+  onAutoplayMutedChange,
   getAuthToken,
   onTrackWatchSeconds,
   onCompleteWatch,
@@ -337,6 +395,13 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   } | null>(null);
   const [stallCount, setStallCount] = useState(0);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [ccMenuOpen, setCcMenuOpen] = useState(false);
+  const [progressCurrentSec, setProgressCurrentSec] = useState(0);
+  const [progressDurationSec, setProgressDurationSec] = useState(0);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubPreviewSec, setScrubPreviewSec] = useState<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveWidth = fetchedDims?.width ?? width;
   const effectiveHeight = fetchedDims?.height ?? height;
@@ -412,6 +477,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [autoplayMuted, setAutoplayMuted] = useState(false);
+
+  useEffect(() => {
+    onAutoplayMutedChange?.(autoplayMuted);
+  }, [autoplayMuted, onAutoplayMutedChange]);
   const [videoError, setVideoError] = useState<string | null>(() => {
     if (videoStatus === 'failed' || isMarkedUnavailable) {
       return 'Video file is unavailable or was removed from storage.';
@@ -541,6 +610,11 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     setQualityMenuOpen(false);
     setFetchedRenditions(null);
     setFetchedDims(null);
+    setProgressCurrentSec(0);
+    setProgressDurationSec(0);
+    setIsScrubbing(false);
+    setScrubPreviewSec(null);
+    isScrubbingRef.current = false;
     const saved = getSectionPlaybackTimestamp(playbackScope, postId);
     initialSeekPendingRef.current = saved > 0.25 ? saved : 0;
     hasAppliedInitialSeekRef.current = false;
@@ -551,12 +625,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     }
   }, [postId, playbackScope, src, clearWatchdog]);
 
-  // Close quality popover whenever this slide loses focus
+  // Close quality and CC popovers whenever this slide loses focus
   useEffect(() => {
     if (!isActive && qualityMenuOpen) {
       setQualityMenuOpen(false);
     }
-  }, [isActive, qualityMenuOpen]);
+    if (!isActive && ccMenuOpen) {
+      setCcMenuOpen(false);
+    }
+  }, [isActive, qualityMenuOpen, ccMenuOpen]);
 
   // Fetch freshly generated background renditions once for active videos with a mediaId
   useEffect(() => {
@@ -741,16 +818,20 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   }, [posterUrl, retryNonce]);
 
   useEffect(() => {
-    const el = videoRef.current;
-    if (!el) return;
-    const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-    const clampedVol = Math.max(0, Math.min(1, baseVol));
-    const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
-    el.volume = shouldMute ? 0 : clampedVol;
-    el.muted = shouldMute;
-    if (shouldMute || !el.muted) {
-      setAutoplayMuted(false);
-    }
+    const syncVideoAudio = (masterVol: number) => {
+      const el = videoRef.current;
+      if (!el) return;
+      const clipVol = Number.isFinite(videoVolume) ? Math.max(0, Math.min(1, videoVolume)) : 1;
+      const effectiveVol = Math.max(0, Math.min(1, masterVol * clipVol));
+      const shouldMute = !soundEnabled || !isActive || effectiveVol === 0;
+      el.volume = shouldMute ? 0 : effectiveVol;
+      el.muted = shouldMute;
+      if (shouldMute || !el.muted) {
+        setAutoplayMuted(false);
+      }
+    };
+    syncVideoAudio(getPersistedVolume());
+    return subscribeVolumeChange((nextVol) => syncVideoAudio(nextVol));
   }, [soundEnabled, isActive, videoVolume]);
 
   // Register this <video> element with the centralized playback controller using a section-scoped ID
@@ -814,8 +895,9 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         stopThisVideo,
         hasAttachedAudio ? { preserveIds: ['home-bg-audio'] } : undefined
       );
-      const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
-      const clampedVol = Math.max(0, Math.min(1, baseVol));
+      const masterVol = getPersistedVolume();
+      const clipVol = Number.isFinite(videoVolume) ? Math.max(0, Math.min(1, videoVolume)) : 1;
+      const clampedVol = Math.max(0, Math.min(1, masterVol * clipVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
       el.muted = shouldMute;
       el.volume = shouldMute ? 0 : clampedVol;
@@ -922,7 +1004,10 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       )}
       {resolvedSrc && (
         <video
-          ref={videoRef}
+          ref={(node) => {
+            if (node) hardenInAppMediaElement(node);
+            videoRef.current = node;
+          }}
           data-feed-video="true"
           data-playback-scope={playbackScope}
           data-post-id={postId}
@@ -962,6 +1047,8 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             const el = e.currentTarget;
             applyInitialPlaybackTimestamp(el);
             if (Number.isFinite(el.duration) && el.duration > 0) {
+              setProgressDurationSec(el.duration);
+              setProgressCurrentSec(Number.isFinite(el.currentTime) ? el.currentTime : 0);
               clearWatchdog();
             }
             if (el.readyState >= 2) {
@@ -1037,6 +1124,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             setIsBuffering(false);
           }}
           onPlaying={() => {
+            clearMediaSession();
             clearWatchdog();
             setHasFirstFrame(true);
             setIsBuffering(false);
@@ -1046,6 +1134,12 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             if (isPaused || !isActive) return;
             const cur = e.currentTarget.currentTime;
             const dur = e.currentTarget.duration;
+            if (!isScrubbingRef.current && Number.isFinite(cur) && cur >= 0) {
+              setProgressCurrentSec(cur);
+            }
+            if (Number.isFinite(dur) && dur > 0 && Math.abs(dur - progressDurationSec) > 0.25) {
+              setProgressDurationSec(dur);
+            }
             if (hasAppliedInitialSeekRef.current && cur > 0) {
               setSectionPlaybackTimestamp(playbackScope, postId, cur);
             }
@@ -1223,7 +1317,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         <div
           data-testid="feed-video-error"
           onClick={(e) => e.stopPropagation()}
-          className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/75 p-6 text-center"
+          className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/75 p-6 text-center touch-pan-y"
         >
           <p className="text-xs font-bold text-white max-w-[260px] mb-3 leading-relaxed">
             {videoError}
@@ -1248,14 +1342,22 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           </button>
         </div>
       )}
-      {isActive && !videoError && !isPaused && autoplayMuted && (
+      {isActive && !videoError && !isPaused && (autoplayMuted || !soundEnabled) && (
         <button
           type="button"
+          data-testid="feed-tap-for-sound"
           onClick={(e) => {
             e.stopPropagation();
+            unlockInAppAudioSync();
             const el = videoRef.current;
             if (el) {
-              const targetVol = Math.max(0.1, Math.min(1, Number.isFinite(videoVolume) && videoVolume > 0 ? videoVolume : 0.9));
+              const currentMaster = getPersistedVolume();
+              const nextMaster = currentMaster > 0.02 ? currentMaster : 0.9;
+              if (currentMaster <= 0.02) {
+                setPersistedVolume(nextMaster);
+              }
+              const clipVol = Number.isFinite(videoVolume) && videoVolume > 0 ? Math.min(1, videoVolume) : 1;
+              const targetVol = Math.max(0.05, Math.min(1, nextMaster * clipVol));
               el.muted = false;
               el.volume = targetVol;
               void el.play().catch(() => {});
@@ -1266,11 +1368,41 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
             }
           }}
           aria-label="Tap to unmute video"
-          className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] right-3 z-25 px-3 py-1.5 rounded-full bg-black/70 border border-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-lg"
+          className={`absolute right-3 z-25 px-3 py-1.5 rounded-full bg-black/70 border border-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-black/85 active:scale-95 transition backdrop-blur-sm shadow-lg ${
+            isTrendingHeader
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
         >
           <VolumeX className="w-3.5 h-3.5 text-vybeCyan" />
           <span>Tap for sound</span>
         </button>
+      )}
+      {isActive && !videoError && resolvedSrc && (
+        <VideoSubtitlesOverlay
+          videoId={postId}
+          mediaUrl={resolvedSrc}
+          videoRef={videoRef}
+          isActive={isActive}
+          isCreator={isCreator}
+          menuOpen={ccMenuOpen}
+          onToggleMenu={() => {
+            setQualityMenuOpen(false);
+            setCcMenuOpen((prev) => !prev);
+          }}
+          onCloseMenu={() => setCcMenuOpen(false)}
+          controlContainerClassName={`absolute z-26 flex flex-col items-end ${
+            qualityOptions.length > 0 && onQualityPreferenceChange ? 'right-[92px]' : 'right-3'
+          } ${
+            isTrendingHeader
+              ? (autoplayMuted || !soundEnabled) && !isPaused
+                ? 'top-[max(160px,calc(env(safe-area-inset-top)+156px))]'
+                : 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : (autoplayMuted || !soundEnabled) && !isPaused
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
+        />
       )}
       {isActive && !videoError && resolvedSrc && qualityOptions.length > 0 && onQualityPreferenceChange && (
         <div
@@ -1278,7 +1410,11 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           onDoubleClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           className={`absolute right-3 z-25 flex flex-col items-end ${
-            autoplayMuted && !isPaused
+            isTrendingHeader
+              ? (autoplayMuted || !soundEnabled) && !isPaused
+                ? 'top-[max(160px,calc(env(safe-area-inset-top)+156px))]'
+                : 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : (autoplayMuted || !soundEnabled) && !isPaused
               ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
               : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
           }`}
@@ -1362,6 +1498,141 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           )}
         </div>
       )}
+      {isActive && !videoError && resolvedSrc && progressDurationSec > 0.25 && (
+        <div
+          data-testid="feed-video-progress"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute inset-x-0 bottom-0 z-25 px-3 pt-4 pb-1 select-none touch-none"
+        >
+          {isScrubbing && scrubPreviewSec !== null && (
+            <div className="mb-1.5 flex justify-center pointer-events-none">
+              <span className="px-2.5 py-0.5 rounded-full bg-black/75 border border-white/15 text-[11px] font-mono tabular-nums font-bold text-white backdrop-blur-sm">
+                {formatClipTime(scrubPreviewSec)} / {formatClipTime(progressDurationSec)}
+              </span>
+            </div>
+          )}
+          <div
+            ref={progressBarRef}
+            role="slider"
+            tabIndex={0}
+            aria-label="Video playback progress"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(progressDurationSec)}
+            aria-valuenow={Math.round(scrubPreviewSec ?? progressCurrentSec)}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              const el = videoRef.current;
+              if (!bar || !el || !Number.isFinite(progressDurationSec) || progressDurationSec <= 0) return;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore browsers without pointer capture
+              }
+              const rect = bar.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const targetSec = ratio * progressDurationSec;
+              isScrubbingRef.current = true;
+              setIsScrubbing(true);
+              setScrubPreviewSec(targetSec);
+            }}
+            onPointerMove={(e) => {
+              if (!isScrubbingRef.current) return;
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              if (!bar || progressDurationSec <= 0) return;
+              const rect = bar.getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              setScrubPreviewSec(ratio * progressDurationSec);
+            }}
+            onPointerUp={(e) => {
+              if (!isScrubbingRef.current) return;
+              e.stopPropagation();
+              const bar = progressBarRef.current;
+              const el = videoRef.current;
+              const finalSec = (() => {
+                if (bar && progressDurationSec > 0) {
+                  const rect = bar.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  return ratio * progressDurationSec;
+                }
+                return scrubPreviewSec ?? progressCurrentSec;
+              })();
+              isScrubbingRef.current = false;
+              setIsScrubbing(false);
+              setScrubPreviewSec(null);
+              if (el && Number.isFinite(finalSec)) {
+                try {
+                  el.currentTime = finalSec;
+                  watchRef.current.lastTime = finalSec;
+                  setProgressCurrentSec(finalSec);
+                  setSectionPlaybackTimestamp(playbackScope, postId, finalSec);
+                } catch {
+                  // ignore non-seekable streams
+                }
+              }
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+            }}
+            onPointerCancel={() => {
+              isScrubbingRef.current = false;
+              setIsScrubbing(false);
+              setScrubPreviewSec(null);
+            }}
+            onKeyDown={(e) => {
+              const el = videoRef.current;
+              if (!el || progressDurationSec <= 0) return;
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                e.stopPropagation();
+                const delta = e.key === 'ArrowRight' ? 5 : -5;
+                const target = Math.max(0, Math.min(progressDurationSec, el.currentTime + delta));
+                try {
+                  el.currentTime = target;
+                  watchRef.current.lastTime = target;
+                  setProgressCurrentSec(target);
+                  setSectionPlaybackTimestamp(playbackScope, postId, target);
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+            className={`relative w-full flex items-center cursor-pointer transition-all ${
+              isScrubbing ? 'h-4' : 'h-2 hover:h-3'
+            }`}
+          >
+            <div className="relative w-full h-[2.5px] rounded-full bg-white/25 overflow-visible">
+              <div
+                className="h-full rounded-full bg-vybeCyan"
+                style={{
+                  width: `${Math.max(
+                    0,
+                    Math.min(100, ((scrubPreviewSec ?? progressCurrentSec) / progressDurationSec) * 100)
+                  )}%`,
+                }}
+              />
+              <span
+                aria-hidden="true"
+                className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full bg-white shadow transition-opacity ${
+                  isScrubbing ? 'w-3 h-3 opacity-100' : 'w-2 h-2 opacity-0 hover:opacity-100'
+                }`}
+                style={{
+                  left: `${Math.max(
+                    0,
+                    Math.min(100, ((scrubPreviewSec ?? progressCurrentSec) / progressDurationSec) * 100)
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 });
@@ -1373,6 +1644,8 @@ interface FeedPostSlideProps {
   distanceFromActive: number;
   isNext?: boolean;
   shouldPreloadNext?: boolean;
+  isTrendingHeader?: boolean;
+  isSentinelActive?: boolean;
   onFirstFrameReady?: (postId: string) => void;
   isPaused: boolean;
   soundEnabled: boolean;
@@ -1396,7 +1669,10 @@ interface FeedPostSlideProps {
   onSharePost: (postId: string) => void;
   onToggleRepost?: (postId: string) => void;
   onToggleSave: (postId: string) => void;
-  onOpenMusic: (soundName?: string) => void;
+  matchedSound?: StoredPlatformSound;
+  masterVolume: number;
+  onMasterVolumeChange: (vol: number) => void;
+  onOpenMusic: (soundName?: string, target?: FeedAudioTarget) => void;
   onToggleSound: () => void;
   onReportVideo: (postId: string) => void;
   onNotInterestedPost?: (post: VybePost) => void;
@@ -1423,6 +1699,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   distanceFromActive,
   isNext = false,
   shouldPreloadNext = false,
+  isTrendingHeader = false,
+  isSentinelActive = false,
   onFirstFrameReady,
   isPaused,
   soundEnabled,
@@ -1446,9 +1724,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onSharePost,
   onToggleRepost,
   onToggleSave,
+  matchedSound,
+  masterVolume,
+  onMasterVolumeChange,
   onOpenMusic,
   onToggleSound,
   onReportVideo,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
   onHashtagClick,
   onPromoteVideo,
   getAuthToken,
@@ -1457,13 +1743,75 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onMarkVideoUnavailable,
   onRecoveredMediaUrl,
 }: FeedPostSlideProps) {
-  const isActive = distanceFromActive === 0;
+  const [volumeSliderOpen, setVolumeSliderOpen] = useState(false);
+  const [postMenuOpen, setPostMenuOpen] = useState(false);
+  const [slideAutoplayMuted, setSlideAutoplayMuted] = useState(false);
+  const postMenuRef = useRef<HTMLDivElement | null>(null);
+  const isActive = distanceFromActive === 0 && !isSentinelActive;
   const inMediaWindow = distanceFromActive <= 1;
+
+  useEffect(() => {
+    if (!isActive && postMenuOpen) {
+      setPostMenuOpen(false);
+    }
+  }, [isActive, postMenuOpen]);
+
+  useEffect(() => {
+    if (!postMenuOpen) return;
+    const handleOutside = (ev: MouseEvent | TouchEvent) => {
+      if (postMenuRef.current && !postMenuRef.current.contains(ev.target as Node)) {
+        setPostMenuOpen(false);
+      }
+    };
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPostMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [postMenuOpen]);
   const showPhoto = Boolean(post.mediaUrl || (post.mediaType === 'video' && post.storagePath)) && !imageFailed;
   const resolvedCreatorAvatarUrl = post.isMine
     ? currentUserAvatarUrl || post.authorAvatarUrl
     : post.authorAvatarUrl;
   const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
+
+  const audioMeta = useMemo<FeedAudioTarget>(() => {
+    const rawSound = (post.sound || '').trim();
+    const isStudio = Boolean(
+      matchedSound ||
+        post.soundId ||
+        post.soundUrl ||
+        (rawSound && !/^original sound/i.test(rawSound))
+    );
+    const title = matchedSound?.title || rawSound || `Original Sound — ${post.handle}`;
+    const sourceName =
+      matchedSound?.artist ||
+      matchedSound?.uploaderHandle ||
+      post.handle ||
+      post.authorName ||
+      'Vybe Creator';
+    const coverUrl = matchedSound?.coverUrl || resolvedCreatorAvatarUrl || undefined;
+    return {
+      soundName: title,
+      soundId: post.soundId || matchedSound?.id,
+      soundUrl: post.soundUrl || matchedSound?.audioUrl,
+      sourceLabel: isStudio ? 'Vybe Studio' : 'Original Sound',
+      sourceName,
+      coverUrl,
+      postId: post.id,
+      authorHandle: post.handle,
+      authorAvatarUrl: resolvedCreatorAvatarUrl,
+      isStudioAudio: isStudio,
+    };
+  }, [matchedSound, post.authorName, post.handle, post.id, post.sound, post.soundId, post.soundUrl, resolvedCreatorAvatarUrl]);
+  const isAudioActivelyPlaying =
+    isActive && !isPaused && soundEnabled && masterVolume > 0 && !slideAutoplayMuted;
 
   return (
     <article
@@ -1490,12 +1838,14 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               isActive={isActive}
               isNext={isNext}
               shouldPreloadNext={shouldPreloadNext}
+              isTrendingHeader={isTrendingHeader}
               isPaused={isPaused}
               soundEnabled={soundEnabled}
               videoVolume={post.videoVolume}
               hasAttachedAudio={Boolean(post.soundUrl || post.soundId)}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
+              isCreator={Boolean(post.isMine)}
               onFirstFrameReady={onFirstFrameReady}
               width={post.width}
               height={post.height}
@@ -1506,6 +1856,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               qualityPreference={qualityPreference}
               onQualityPreferenceChange={onQualityPreferenceChange}
               onToggleSound={onToggleSound}
+              onAutoplayMutedChange={setSlideAutoplayMuted}
               getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
               onCompleteWatch={onCompleteWatch}
@@ -1573,7 +1924,13 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
 
       {/* Promoted / Private Badges */}
       {(post.isPromoted || post.isPrivate) && (
-        <div className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] left-3 z-20 flex items-center gap-1.5 pointer-events-none">
+        <div
+          className={`absolute left-3 z-20 flex items-center gap-1.5 pointer-events-none ${
+            isTrendingHeader
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
+        >
           {post.isPromoted && (
             <div className="px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1">
               <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
@@ -1611,15 +1968,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
         </div>
       )}
 
-      {/* Compact Right Vertical Action Rail — Exactly 5 Actions */}
+      {/* Right Vertical Video Action Stack */}
       <div
         data-testid="video-action-rail"
+        onClick={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
         onTouchStart={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute right-2.5 bottom-[max(14px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-2.5"
+        className="absolute right-2.5 bottom-[max(16px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-3"
       >
-        {/* 1. Profile / Follow */}
-        <div className="relative mb-1 flex flex-col items-center">
+        {/* 1. Creator Profile & Follow */}
+        <div className="relative mb-1.5 flex flex-col items-center">
           <button
             type="button"
             data-testid="rail-action-profile"
@@ -1631,7 +1990,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             onDoubleClick={(e) => e.stopPropagation()}
             aria-label={`Open ${post.handle} profile`}
             title={`View ${post.handle} profile`}
-            className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
+            className="w-11 h-11 rounded-full border-2 border-white bg-black/60 overflow-hidden shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
           >
             <UserAvatar
               key={post.authorUid || post.id}
@@ -1647,6 +2006,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           {!post.isMine && (
             <button
               type="button"
+              data-testid="rail-follow-button"
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleFollow(post.id);
@@ -1655,14 +2015,15 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               aria-label={
                 post.followed ? `Unfollow ${post.handle}` : `Follow ${post.handle}`
               }
-              className={`absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-4.5 h-4.5 rounded-full flex items-center justify-center shadow-md transition active:scale-90 cursor-pointer ${
-                post.followed ? 'bg-white text-obsidian' : 'bg-vybePurple text-white'
+              title={post.followed ? 'Following' : 'Follow'}
+              className={`absolute -bottom-2 left-1/2 -translate-x-1/2 w-5 h-5 rounded-full flex items-center justify-center shadow-md border border-black/60 transition active:scale-90 cursor-pointer ${
+                post.followed ? 'bg-white text-black' : 'bg-rose-500 text-white'
               }`}
             >
               {post.followed ? (
-                <Check className="w-2.5 h-2.5 stroke-[3]" />
+                <Check className="w-3 h-3 stroke-[3]" />
               ) : (
-                <Plus className="w-2.5 h-2.5 stroke-[3]" />
+                <Plus className="w-3 h-3 stroke-[3]" />
               )}
             </button>
           )}
@@ -1677,13 +2038,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
           <div
-            className={`w-10 h-10 rounded-full bg-black/45 flex items-center justify-center transition active:scale-75 ${
-              post.liked ? 'text-vybePink' : 'text-white group-hover:text-vybePink'
+            className={`w-10 h-10 flex items-center justify-center transition active:scale-75 ${
+              post.liked ? 'text-rose-500' : 'text-white group-hover:scale-105'
             }`}
           >
-            <Heart className={`w-5 h-5 drop-shadow ${post.liked ? 'fill-vybePink' : ''}`} />
+            <Heart
+              className={`w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)] ${
+                post.liked ? 'fill-rose-500' : ''
+              }`}
+            />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
             {post.likes.toLocaleString()}
           </span>
         </button>
@@ -1696,31 +2061,15 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           aria-label="Open comments"
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <div className="w-10 h-10 rounded-full bg-black/45 flex items-center justify-center text-white group-hover:text-vybeCyan active:scale-90 transition">
-            <MessageCircle className="w-5 h-5 drop-shadow" />
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
+            <MessageCircle className="w-7 h-7 fill-white/10 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]" />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
-            {post.comments.length}
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {post.comments.length.toLocaleString()}
           </span>
         </button>
 
-        {/* 4. Share */}
-        <button
-          type="button"
-          data-testid="rail-action-share"
-          onClick={() => onSharePost(post.id)}
-          aria-label="Share Vybe"
-          className="flex flex-col items-center gap-0.5 cursor-pointer group"
-        >
-          <div className="w-10 h-10 rounded-full bg-black/45 flex items-center justify-center text-white group-hover:text-vybeCyan active:scale-90 transition">
-            <Share2 className="w-5 h-5 drop-shadow" />
-          </div>
-          <span className="text-[10px] font-bold text-white drop-shadow font-mono tabular-nums">
-            {post.shares.toLocaleString()}
-          </span>
-        </button>
-
-        {/* 5. Save */}
+        {/* 4. Save / Bookmark */}
         <button
           type="button"
           data-testid="rail-action-save"
@@ -1728,22 +2077,75 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           aria-label={post.saved ? 'Unsave Vybe' : 'Save Vybe'}
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <div
-            className={`w-10 h-10 rounded-full bg-black/45 flex items-center justify-center transition active:scale-90 ${
-              post.saved ? 'text-vybeCyan' : 'text-white'
-            }`}
-          >
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
             <Bookmark
-              className={`w-5 h-5 drop-shadow ${post.saved ? 'fill-vybeCyan' : ''}`}
+              className={`w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)] ${
+                post.saved ? 'fill-white text-white' : ''
+              }`}
             />
           </div>
-          <span className="text-[10px] font-bold text-white drop-shadow">
-            {post.saved ? 'Saved' : 'Save'}
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {typeof post.saves === 'number' && post.saves > 0
+              ? post.saves.toLocaleString()
+              : post.saved
+              ? 'Saved'
+              : 'Save'}
           </span>
+        </button>
+
+        {/* 5. Share */}
+        <button
+          type="button"
+          data-testid="rail-action-share"
+          onClick={() => onSharePost(post.id)}
+          aria-label="Share Vybe"
+          className="flex flex-col items-center gap-0.5 cursor-pointer group"
+        >
+          <div className="w-10 h-10 flex items-center justify-center text-white group-hover:scale-105 active:scale-90 transition">
+            <Share2 className="w-7 h-7 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]" />
+          </div>
+          <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] font-mono tabular-nums">
+            {post.shares.toLocaleString()}
+          </span>
+        </button>
+
+        {/* 6. Floating Spinning Music Disc */}
+        <button
+          type="button"
+          data-testid="rail-action-audio"
+          data-spinning={isAudioActivelyPlaying ? 'true' : 'false'}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenMusic(audioMeta.soundName, audioMeta);
+          }}
+          aria-label={`Open sound details: ${audioMeta.soundName}`}
+          title={`${audioMeta.soundName} (${audioMeta.sourceLabel})`}
+          className="mt-1 flex flex-col items-center cursor-pointer group"
+        >
+          <div
+            className="relative w-11 h-11 rounded-full p-1.5 bg-gradient-to-tr from-zinc-950 via-zinc-700 to-zinc-950 border-2 border-white/80 shadow-[0_3px_14px_rgba(0,0,0,0.9)] flex items-center justify-center overflow-hidden transition group-hover:scale-105 active:scale-95 animate-spin-slow"
+            style={{ animationPlayState: isAudioActivelyPlaying ? 'running' : 'paused' }}
+          >
+            {audioMeta.coverUrl ? (
+              <>
+                <img
+                  src={audioMeta.coverUrl}
+                  alt={audioMeta.soundName || 'Audio artwork'}
+                  className="w-full h-full rounded-full object-cover"
+                />
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute w-2.5 h-2.5 rounded-full bg-obsidian border border-white/75"
+                />
+              </>
+            ) : (
+              <Disc3 className="w-6 h-6 text-white" />
+            )}
+          </div>
         </button>
       </div>
 
-      {/* Unobtrusive Bottom-Left Creator Metadata, Caption & Discreet Sound Attribution */}
+      {/* Bottom-Left Creator Info, Caption, Audio Information & Hashtags */}
       <div className="relative z-10 pl-3.5 pr-16 pb-[max(14px,env(safe-area-inset-bottom))] pt-6">
         <div className="flex items-center gap-1.5 mb-0.5">
           <button
@@ -1766,7 +2168,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             <VybePremiumBadge active showBadge size="xs" />
           )}
           <span className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-300/90 tabular-nums drop-shadow">
-            <Eye className="w-3 h-3 text-vybeCyan" />
+            <Eye className="w-3 h-3 text-white/80" />
             {(post.views ?? 0).toLocaleString()}
           </span>
           <button
@@ -1774,48 +2176,236 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             onClick={() => onReportVideo(post.id)}
             aria-label={`Report ${post.handle} video`}
             title="Report content"
-            className="p-0.5 text-zinc-400/80 hover:text-vybePink transition cursor-pointer"
+            className="p-0.5 text-zinc-400/80 hover:text-rose-400 transition cursor-pointer"
           >
             <Flag className="w-3 h-3" />
           </button>
+          <div
+            ref={postMenuRef}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="relative"
+          >
+            <button
+              type="button"
+              data-testid="feed-post-more-button"
+              aria-label={`More options for ${post.handle} video`}
+              aria-expanded={postMenuOpen}
+              onClick={() => setPostMenuOpen((prev) => !prev)}
+              className="p-0.5 text-zinc-300/85 hover:text-vybeCyan transition cursor-pointer"
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+            </button>
+            {postMenuOpen && (
+              <div
+                role="menu"
+                data-testid="feed-post-more-menu"
+                className="absolute bottom-7 left-0 z-40 min-w-[196px] rounded-2xl bg-black/92 border border-white/15 backdrop-blur-md shadow-[0_10px_28px_rgba(0,0,0,0.65)] p-1.5 flex flex-col gap-0.5"
+              >
+                {onToggleRepost && !post.isPrivate && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onToggleRepost(post.id);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Repeat2 className={`w-3.5 h-3.5 ${post.reposted ? 'text-vybeCyan' : 'text-zinc-300'}`} />
+                    <span>{post.reposted ? 'Remove repost' : 'Repost'}</span>
+                  </button>
+                )}
+                {!post.isMine && onNotInterestedPost && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onNotInterestedPost(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <EyeOff className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>Not interested</span>
+                  </button>
+                )}
+                {!post.isMine && onHideCreator && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onHideCreator(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-100 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <EyeOff className="w-3.5 h-3.5 text-amber-300" />
+                    <span className="truncate">Hide {post.handle}</span>
+                  </button>
+                )}
+                {!post.isMine && onBlockAccount && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onBlockAccount(post);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span className="truncate">Block {post.handle}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setPostMenuOpen(false);
+                    onReportVideo(post.id);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-rose-300 hover:bg-rose-500/15 flex items-center gap-2 cursor-pointer transition"
+                >
+                  <Flag className="w-3.5 h-3.5" />
+                  <span>Report video</span>
+                </button>
+                {(onOpenDiscoveryPreferences || onOpenWatchHistory) && (
+                  <div className="my-0.5 h-px bg-white/10" />
+                )}
+                {onOpenDiscoveryPreferences && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onOpenDiscoveryPreferences();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <Settings2 className="w-3.5 h-3.5 text-vybeCyan" />
+                    <span>Feed preferences</span>
+                  </button>
+                )}
+                {onOpenWatchHistory && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setPostMenuOpen(false);
+                      onOpenWatchHistory();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-semibold text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer transition"
+                  >
+                    <History className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>Watch history</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
-        <p className="text-[11px] text-zinc-100 leading-snug mb-1.5 line-clamp-2 max-w-[310px] drop-shadow">
+        <p className="text-[12px] text-zinc-100 leading-snug mb-1.5 line-clamp-2 max-w-[315px] drop-shadow">
           {post.caption}
         </p>
 
-        {/* Discreet Music Attribution, Audio Toggle & Hashtag Links */}
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 max-w-[310px]">
-          <div className="inline-flex items-center bg-black/45 rounded-full overflow-hidden max-w-[205px]">
+        {/* Hashtag Links */}
+        {post.hashtags.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 max-w-[315px] mb-1.5">
+            {post.hashtags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onHashtagClick(tag);
+                }}
+                className="text-[11px] font-semibold text-white/90 hover:text-vybeCyan transition cursor-pointer drop-shadow"
+              >
+                {tag}
+              </button>
+            ))}
+            {post.isMine && onPromoteVideo && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPromoteVideo(post.id);
+                }}
+                className="px-2 py-0.5 rounded-full bg-white/15 text-[10px] font-bold text-white hover:bg-white/25 transition cursor-pointer inline-flex items-center gap-1"
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                <span>Promote</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Clickable Audio Information Bar + In-App Mute/Volume Controls */}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className="flex flex-wrap items-center gap-1.5 max-w-[320px]"
+        >
+          <div className="inline-flex items-center bg-black/55 backdrop-blur-sm border border-white/12 rounded-full overflow-hidden max-w-[260px]">
             <button
               type="button"
-              onClick={() => onOpenMusic(post.sound)}
-              title="Explore Trending Sounds & Music"
-              className="flex items-center gap-1 pl-2 pr-1.5 py-0.5 text-[10px] font-medium text-white hover:text-vybeCyan transition cursor-pointer min-w-0"
+              data-testid="feed-audio-info-button"
+              onClick={() => onOpenMusic(audioMeta.soundName, audioMeta)}
+              title={`Open ${audioMeta.soundName} (${audioMeta.sourceLabel})`}
+              className="flex items-center gap-1.5 pl-1.5 pr-2 py-1 text-left text-white hover:text-vybeCyan transition cursor-pointer min-w-0"
             >
-              <Music2 className="w-3 h-3 text-vybeCyan shrink-0" />
-              <span className="truncate">{post.sound}</span>
+              <span className="w-5 h-5 rounded-full overflow-hidden bg-zinc-800 border border-white/25 flex items-center justify-center shrink-0">
+                {audioMeta.coverUrl ? (
+                  <img
+                    src={audioMeta.coverUrl}
+                    alt=""
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Music2 className="w-3 h-3 text-white" />
+                )}
+              </span>
+              <span className="flex flex-col min-w-0 leading-tight">
+                <span className="text-[10px] font-bold text-white truncate max-w-[140px]">
+                  {audioMeta.soundName}
+                </span>
+                <span className="text-[9px] text-zinc-300 truncate max-w-[140px]">
+                  {audioMeta.sourceName} · {audioMeta.sourceLabel}
+                </span>
+              </span>
             </button>
+
             <button
               type="button"
+              data-testid="feed-audio-mute-toggle"
               onClick={(e) => {
                 e.stopPropagation();
+                unlockInAppAudioSync();
                 if (!soundEnabled && isActive) {
+                  if (masterVolume <= 0.02) {
+                    onMasterVolumeChange(0.9);
+                  }
                   const videoNode = document.querySelector<HTMLVideoElement>(
                     `video[data-feed-video="true"][data-playback-scope="${playbackScope}"][data-post-id="${post.id}"]`
                   );
                   if (videoNode) {
-                    const targetVol = Math.max(
+                    const effectiveVol = Math.max(
                       0.1,
                       Math.min(
                         1,
-                        typeof post.videoVolume === 'number' && post.videoVolume > 0
-                          ? post.videoVolume
-                          : 0.9
+                        (masterVolume > 0.02 ? masterVolume : 0.9) *
+                          (typeof post.videoVolume === 'number' && post.videoVolume > 0
+                            ? post.videoVolume
+                            : 1)
                       )
                     );
                     videoNode.muted = false;
-                    videoNode.volume = targetVol;
+                    videoNode.volume = effectiveVol;
                     if (!isPaused) {
                       void videoNode.play().catch(() => {});
                     }
@@ -1823,38 +2413,67 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
                 }
                 onToggleSound();
               }}
-              aria-label={soundEnabled ? 'Mute sound' : 'Turn sound on'}
-              title={soundEnabled ? 'Mute sound' : 'Turn sound on'}
-              className={`pr-2 pl-1 py-0.5 flex items-center justify-center border-l border-white/10 transition cursor-pointer shrink-0 ${
-                soundEnabled ? 'text-vybeCyan' : 'text-zinc-300 hover:text-vybeCyan'
-              }`}
+              aria-label={soundEnabled && masterVolume > 0 ? 'Mute sound' : 'Turn sound on'}
+              title={soundEnabled && masterVolume > 0 ? 'Mute sound' : 'Turn sound on'}
+              className="px-2 py-1.5 flex items-center justify-center border-l border-white/12 text-white hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
-              {soundEnabled ? (
-                <Volume2 className="w-3 h-3" />
+              {soundEnabled && masterVolume > 0 ? (
+                <Volume2 className="w-3.5 h-3.5" />
               ) : (
-                <VolumeX className="w-3 h-3" />
+                <VolumeX className="w-3.5 h-3.5 text-zinc-300" />
               )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="feed-audio-volume-toggle"
+              onClick={(e) => {
+                e.stopPropagation();
+                setVolumeSliderOpen((v) => !v);
+              }}
+              aria-label="Adjust in-app volume"
+              title="Volume"
+              className="pr-2 pl-1 py-1.5 flex items-center justify-center text-[10px] font-mono tabular-nums text-zinc-200 hover:text-white transition cursor-pointer shrink-0"
+            >
+              {Math.round((soundEnabled ? masterVolume : 0) * 100)}%
             </button>
           </div>
 
-          {post.hashtags.map((tag) => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => onHashtagClick(tag)}
-              className="text-[11px] font-semibold text-zinc-200 hover:text-vybeCyan transition cursor-pointer drop-shadow"
+          {volumeSliderOpen && (
+            <div
+              data-testid="feed-audio-volume-slider-wrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 backdrop-blur-sm"
             >
-              {tag}
-            </button>
-          ))}
-          {post.isMine && onPromoteVideo && (
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={soundEnabled ? masterVolume : 0}
+                aria-label="In-app video volume"
+                onChange={(e) => {
+                  const next = Math.max(0, Math.min(1, Number(e.target.value)));
+                  unlockInAppAudioSync();
+                  onMasterVolumeChange(next);
+                  if (next > 0 && !soundEnabled) {
+                    onToggleSound();
+                  } else if (next === 0 && soundEnabled) {
+                    onToggleSound();
+                  }
+                }}
+                className="w-20 h-1 accent-white cursor-pointer"
+              />
+            </div>
+          )}
+
+          {post.hashtags.length === 0 && post.isMine && onPromoteVideo && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
                 onPromoteVideo(post.id);
               }}
-              className="px-2 py-0.5 rounded-full bg-vybeCyan/20 text-[10px] font-bold text-vybeCyan hover:bg-vybeCyan/30 transition cursor-pointer inline-flex items-center gap-1"
+              className="px-2 py-0.5 rounded-full bg-white/15 text-[10px] font-bold text-white hover:bg-white/25 transition cursor-pointer inline-flex items-center gap-1"
             >
               <Sparkles className="w-2.5 h-2.5" />
               <span>Promote</span>
@@ -1894,6 +2513,11 @@ export function FeedView({
   dataSaverEnabled = false,
   onTrackWatchSeconds,
   onCompleteWatch,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
   hasMoreForYou = false,
   loadingMoreForYou = false,
   onLoadMoreForYou,
@@ -1919,6 +2543,7 @@ export function FeedView({
   onOpenFriends,
   onToggleLiveFollow,
   onSendLiveChat,
+  storedSounds = [],
   onUploadPhoneMusic,
   onOpenMusicDiscover,
   onRegisterView,
@@ -1929,6 +2554,7 @@ export function FeedView({
   newVybesCount = 0,
   onRefreshNewVybes,
   isRefreshing = false,
+  feedLoadState = 'loaded',
   refreshError = null,
   onRefreshFeed,
   onDismissRefreshError,
@@ -1944,24 +2570,82 @@ export function FeedView({
   const viewedPostsRef = useRef<Set<string>>(new Set());
   const lastObservedPostIdRef = useRef<string | null>(null);
   const tapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ postId: string; at: number } | null>(null);
+  const lastDoubleTapAtRef = useRef<number>(0);
   const restoredScrollRef = useRef(false);
-  const pullStartYRef = useRef<number | null>(null);
-  const pullActiveRef = useRef(false);
+  const feedDoneTimerRef = useRef<number | null>(null);
+  const [feedJustRefreshed, setFeedJustRefreshed] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (feedDoneTimerRef.current !== null) {
+        window.clearTimeout(feedDoneTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerFeedSync = useCallback(() => {
+    if (isRefreshing || !onRefreshFeed) return;
+    setFeedJustRefreshed(false);
+    if (feedDoneTimerRef.current !== null) {
+      window.clearTimeout(feedDoneTimerRef.current);
+    }
+    return Promise.resolve(onRefreshFeed()).then((res) => {
+      if (res !== false) {
+        setFeedJustRefreshed(true);
+        containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        feedDoneTimerRef.current = window.setTimeout(() => setFeedJustRefreshed(false), 1400);
+      }
+      return res;
+    });
+  }, [isRefreshing, onRefreshFeed]);
+
+  const { pullDistance: feedPullDistance, handlers: feedPullHandlers } = useElasticPullToRefresh({
+    disabled: feedMode === 'live' || !onRefreshFeed,
+    isRefreshing,
+    onTrigger: () => triggerFeedSync(),
+    getScrollElement: () => containerRef.current,
+  });
 
   const resolvedScope = normalizePlaybackScope(playbackScope || feedMode);
   const prevScopeRef = useRef<string>(resolvedScope);
 
+  const [trendingSort, setTrendingSort] = useState<'latest' | 'top'>('latest');
+  const prevTrendingSortRef = useRef<'latest' | 'top'>('latest');
   const [bursts, setBursts] = useState<Record<string, HeartBurst[]>>({});
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const [unavailableVideos, setUnavailableVideos] = useState<Record<string, boolean>>({});
   const [readyVideoPostId, setReadyVideoPostId] = useState<string | null>(null);
+  const [isSentinelVisible, setIsSentinelVisible] = useState(false);
   const handleFirstFrameReady = useCallback((postId: string) => {
     setReadyVideoPostId((prev) => (prev === postId ? prev : postId));
   }, []);
-  const [pullDistance, setPullDistance] = useState(0);
   const [qualityPrefsByScope, setQualityPrefsByScope] = useState<Record<string, VideoQualityPreference>>({});
+  const [masterVolume, setMasterVolume] = useState<number>(() => getPersistedVolume());
+
+  useEffect(() => {
+    return subscribeVolumeChange((nextVol) => setMasterVolume(nextVol));
+  }, []);
+
+  const handleMasterVolumeChange = useCallback((nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setPersistedVolume(clamped);
+    setMasterVolume(clamped);
+  }, []);
+
+  const soundLookup = useMemo(() => {
+    const byId = new Map<string, StoredPlatformSound>();
+    const byLabel = new Map<string, StoredPlatformSound>();
+    for (const s of storedSounds) {
+      if (s.moderationStatus === 'removed') continue;
+      if (s.id) byId.set(s.id, s);
+      if (s.label) byLabel.set(s.label.toLowerCase(), s);
+      if (s.title) byLabel.set(s.title.toLowerCase(), s);
+    }
+    return { byId, byLabel };
+  }, [storedSounds]);
 
   const activeQualityPreference: VideoQualityPreference =
     qualityPrefsByScope[resolvedScope] ?? getSectionQualityPreference(resolvedScope);
@@ -1982,73 +2666,6 @@ export function FeedView({
     },
     [pausedPosts, resolvedScope]
   );
-
-  const PULL_TRIGGER_PX = 68;
-  const PULL_MAX_PX = 96;
-
-  const triggerManualRefresh = useCallback(() => {
-    if (isRefreshing || !onRefreshFeed) return;
-    void Promise.resolve(onRefreshFeed()).then((res) => {
-      if (res !== false) {
-        containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-    });
-  }, [isRefreshing, onRefreshFeed]);
-
-  const handleFeedTouchStart = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      if (feedMode === 'live' || isRefreshing || !onRefreshFeed) return;
-      const el = containerRef.current;
-      if (!el || el.scrollTop > 2) {
-        pullStartYRef.current = null;
-        pullActiveRef.current = false;
-        return;
-      }
-      const touch = e.touches[0];
-      if (!touch) return;
-      pullStartYRef.current = touch.clientY;
-      pullActiveRef.current = false;
-    },
-    [feedMode, isRefreshing, onRefreshFeed]
-  );
-
-  const handleFeedTouchMove = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      if (pullStartYRef.current === null || feedMode === 'live' || isRefreshing) return;
-      const el = containerRef.current;
-      if (!el || el.scrollTop > 2) {
-        pullStartYRef.current = null;
-        pullActiveRef.current = false;
-        setPullDistance(0);
-        return;
-      }
-      const touch = e.touches[0];
-      if (!touch) return;
-      const dy = touch.clientY - pullStartYRef.current;
-      if (dy > 8) {
-        pullActiveRef.current = true;
-        const damped = Math.min(PULL_MAX_PX, Math.round(dy * 0.55));
-        setPullDistance(damped);
-      } else if (pullActiveRef.current) {
-        setPullDistance(0);
-      }
-    },
-    [feedMode, isRefreshing]
-  );
-
-  const handleFeedTouchEnd = useCallback(() => {
-    const shouldRefresh = pullActiveRef.current && pullDistance >= PULL_TRIGGER_PX;
-    pullStartYRef.current = null;
-    pullActiveRef.current = false;
-    setPullDistance(0);
-    if (shouldRefresh && !isRefreshing && onRefreshFeed) {
-      void Promise.resolve(onRefreshFeed()).then((res) => {
-        if (res !== false) {
-          containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-      });
-    }
-  }, [pullDistance, isRefreshing, onRefreshFeed]);
 
   const handleMarkVideoUnavailable = useCallback((postId: string, unavailable: boolean) => {
     setUnavailableVideos((prev) => {
@@ -2108,37 +2725,25 @@ export function FeedView({
     });
 
     if (feedMode === 'following') {
-      return deduped.filter((p) => {
-        if (p.isMine) return false;
-        const cleanHandle = p.handle.trim().toLowerCase().replace(/^@+/, '');
-        return Boolean(p.followed || normalizedFollowedSet.has(cleanHandle));
-      });
+      return deduped
+        .filter((p) => {
+          if (p.isMine) return false;
+          const cleanHandle = p.handle.trim().toLowerCase().replace(/^@+/, '');
+          return Boolean(p.followed || normalizedFollowedSet.has(cleanHandle));
+        })
+        .sort(comparePostsNewestFirst);
     }
 
     if (feedMode === 'trending') {
+      if (trendingSort === 'latest') {
+        return [...deduped].sort(comparePostsNewestFirst);
+      }
       const now = Date.now();
-      const scoreTrending = (p: VybePost): number => {
-        const baseEngagement =
-          (p.views ?? 0) * 0.15 +
-          p.likes * 3 +
-          p.shares * 5 +
-          p.comments.length * 4 +
-          (p.reposts ?? 0) * 4 +
-          p.saves * 2;
-        let recencyMultiplier = 1;
-        if (p.publishedAt) {
-          const ageHours = Math.max(0, (now - new Date(p.publishedAt).getTime()) / 3_600_000);
-          if (Number.isFinite(ageHours)) {
-            recencyMultiplier = 1 + 0.5 / (1 + ageHours / 48);
-          }
-        }
-        return baseEngagement * recencyMultiplier;
-      };
-      return [...deduped].sort((a, b) => scoreTrending(b) - scoreTrending(a));
+      return [...deduped].sort((a, b) => comparePostsTrendingTop(a, b, now));
     }
 
     return deduped;
-  }, [posts, feedMode, normalizedFollowedSet]);
+  }, [posts, feedMode, trendingSort, normalizedFollowedSet]);
 
   const activeIndex = useMemo(() => {
     const idx = visiblePosts.findIndex((p) => p.id === activePostId);
@@ -2169,10 +2774,13 @@ export function FeedView({
   // Reset scroll cleanly ONLY when switching feed modes (outside retained Feed position) or when active post leaves view
   useEffect(() => {
     const modeChanged = prevFeedModeRef.current !== feedMode;
+    const trendingSortChanged =
+      feedMode === 'trending' && prevTrendingSortRef.current !== trendingSort;
     prevFeedModeRef.current = feedMode;
+    prevTrendingSortRef.current = trendingSort;
     if (feedMode === 'live' || visiblePosts.length === 0) return;
     const stillVisible = visiblePosts.some((p) => p.id === activePostId);
-    if ((modeChanged && feedMode !== 'foryou') || !stillVisible) {
+    if ((modeChanged && feedMode !== 'foryou') || trendingSortChanged || !stillVisible) {
       const firstId = visiblePosts[0].id;
       lastObservedPostIdRef.current = firstId;
       if (activePostId !== firstId) {
@@ -2180,7 +2788,7 @@ export function FeedView({
       }
       containerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
     }
-  }, [feedMode, visiblePosts, activePostId, onActivePostChange]);
+  }, [feedMode, trendingSort, visiblePosts, activePostId, onActivePostChange]);
 
   // Auto-load next For You recommendation page as viewer nears bottom
   useEffect(() => {
@@ -2233,7 +2841,7 @@ export function FeedView({
     const container = containerRef.current;
     if (!container) return;
     const target = container.querySelector<HTMLElement>(
-      `[data-post-id="${activePostId}"]`
+      `[data-post-id="${escapePostSelectorId(activePostId)}"]`
     );
     if (target) {
       target.scrollIntoView({ behavior: 'auto' });
@@ -2255,10 +2863,21 @@ export function FeedView({
 
   useEffect(() => {
     return () => {
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
       setActiveFeedVideoId(null);
       stopAllPlayback();
     };
   }, []);
+
+  useEffect(() => {
+    if (tapTimerRef.current) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+  }, [activePostId, feedMode]);
 
   useEffect(() => {
     if (feedMode === 'live') return;
@@ -2266,13 +2885,19 @@ export function FeedView({
     if (!container) return;
 
     const items = container.querySelectorAll<HTMLElement>('[data-post-id]');
-    if (items.length === 0) return;
+    const sentinel = container.querySelector<HTMLElement>('[data-sentinel-slide="load-more"]');
+    if (items.length === 0 && !sentinel) return;
 
     const ratios = new Map<string, number>();
+    let sentinelRatio = 0;
 
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
+          if (entry.target.getAttribute('data-sentinel-slide') === 'load-more') {
+            sentinelRatio = entry.isIntersecting ? entry.intersectionRatio : 0;
+            continue;
+          }
           const id = entry.target.getAttribute('data-post-id');
           if (!id) continue;
           if (entry.isIntersecting) {
@@ -2280,6 +2905,12 @@ export function FeedView({
           } else {
             ratios.delete(id);
           }
+        }
+
+        if (sentinelRatio >= 0.55) {
+          setIsSentinelVisible(true);
+          setActiveFeedVideoId(null);
+          return;
         }
 
         let bestId: string | null = null;
@@ -2292,14 +2923,9 @@ export function FeedView({
         });
 
         if (bestId && bestRatio >= 0.55) {
+          setIsSentinelVisible(false);
           if (bestId !== lastObservedPostIdRef.current) {
             lastObservedPostIdRef.current = bestId;
-            setSectionPausedState(resolvedScope, bestId, false);
-            setPausedPosts((prev) => {
-              const key = `${resolvedScope}:${bestId}`;
-              if (!prev[key]) return prev;
-              return { ...prev, [key]: false };
-            });
             setActiveFeedVideoId(bestId, resolvedScope);
             onActivePostChange(bestId);
           }
@@ -2312,11 +2938,13 @@ export function FeedView({
     );
 
     items.forEach((el) => observer.observe(el));
+    if (sentinel) observer.observe(sentinel);
     return () => {
       ratios.clear();
+      setIsSentinelVisible(false);
       observer.disconnect();
     };
-  }, [feedMode, resolvedScope, visiblePostIdsKey, onActivePostChange]);
+  }, [feedMode, resolvedScope, visiblePostIdsKey, hasMoreForYou, onActivePostChange]);
 
   const scrollByStep = useCallback(
     (direction: -1 | 1) => {
@@ -2333,7 +2961,7 @@ export function FeedView({
       const nextPost = visiblePosts[nextIndex];
       if (nextPost) {
         const target = container.querySelector<HTMLElement>(
-          `[data-post-id="${nextPost.id}"]`
+          `[data-post-id="${escapePostSelectorId(nextPost.id)}"]`
         );
         target?.scrollIntoView({ behavior: 'smooth' });
       }
@@ -2344,31 +2972,51 @@ export function FeedView({
   useEffect(() => {
     if (feedMode === 'live') return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key === 'ArrowDown') {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) return;
+      if (e.key === 'ArrowDown' || e.key === 'j' || e.key === 'J') {
         e.preventDefault();
         scrollByStep(1);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         scrollByStep(-1);
+      } else if ((e.key === ' ' || e.key === 'k' || e.key === 'K') && activePostId && !isSentinelVisible) {
+        if (tag === 'BUTTON' || tag === 'A') return;
+        e.preventDefault();
+        const scopedKey = `${resolvedScope}:${activePostId}`;
+        setPausedPosts((prev) => {
+          const current =
+            prev[scopedKey] !== undefined
+              ? Boolean(prev[scopedKey])
+              : getSectionPausedState(resolvedScope, activePostId);
+          const next = !current;
+          setSectionPausedState(resolvedScope, activePostId, next);
+          return { ...prev, [scopedKey]: next };
+        });
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        unlockInAppAudioSync();
+        onToggleSound();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [feedMode, scrollByStep]);
+  }, [feedMode, scrollByStep, activePostId, isSentinelVisible, resolvedScope, onToggleSound]);
 
-  const handleStageDoubleClick = useCallback(
-    (e: React.MouseEvent<HTMLElement>, postId: string) => {
-      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+  const triggerDoubleTapHeart = useCallback(
+    (currentTarget: HTMLElement, clientX: number, clientY: number, postId: string) => {
+      const now = Date.now();
+      if (now - lastDoubleTapAtRef.current < 320) return;
+      lastDoubleTapAtRef.current = now;
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const burstId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const rect = currentTarget.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const burstId = `${now}-${Math.random().toString(36).slice(2, 6)}`;
 
       setBursts((prev) => ({
         ...prev,
@@ -2386,15 +3034,32 @@ export function FeedView({
     [onDoubleTapLike]
   );
 
+  const handleStageDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLElement>, postId: string) => {
+      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+      lastTapRef.current = null;
+      triggerDoubleTapHeart(e.currentTarget, e.clientX, e.clientY, postId);
+    },
+    [triggerDoubleTapHeart]
+  );
+
   const handleStageSingleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>, postId: string) => {
       if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
+      const now = Date.now();
+      const prevTap = lastTapRef.current;
+      if (prevTap && prevTap.postId === postId && now - prevTap.at < 260) {
+        lastTapRef.current = null;
+        triggerDoubleTapHeart(e.currentTarget, e.clientX, e.clientY, postId);
+        return;
+      }
+      lastTapRef.current = { postId, at: now };
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
-        return;
       }
       tapTimerRef.current = window.setTimeout(() => {
+        lastTapRef.current = null;
         const scopedKey = `${resolvedScope}:${postId}`;
         setPausedPosts((prev) => {
           const current =
@@ -2406,9 +3071,9 @@ export function FeedView({
           return { ...prev, [scopedKey]: next };
         });
         tapTimerRef.current = null;
-      }, 220);
+      }, 240);
     },
-    [resolvedScope]
+    [resolvedScope, triggerDoubleTapHeart]
   );
 
   const handleMediaError = useCallback((postId: string) => {
@@ -2420,9 +3085,9 @@ export function FeedView({
   }, []);
 
   const handleOpenMusic = useCallback(
-    (soundName?: string) => {
+    (soundName?: string, target?: FeedAudioTarget) => {
       if (onOpenMusicDiscover) {
-        onOpenMusicDiscover(soundName);
+        onOpenMusicDiscover(soundName, target);
       } else {
         handleTriggerPhoneMusicUpload();
       }
@@ -2470,7 +3135,7 @@ export function FeedView({
   ];
 
   return (
-    <section className="relative w-full h-full bg-obsidian overflow-hidden">
+    <section className="relative w-full h-full bg-obsidian overflow-hidden overscroll-x-none touch-pan-y">
       <input
         ref={musicUploadInputRef}
         type="file"
@@ -2480,8 +3145,8 @@ export function FeedView({
         aria-label="Upload music from your phone"
       />
       {/* Floating Transparent Home Feed Header (no dark container backdrop) */}
-      <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none">
-        {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search & Friends */}
+      <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none touch-pan-y overscroll-x-none">
+        {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search (far right corner) */}
         <div className="flex items-center justify-between gap-2 pb-1">
           <div className="flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
             <VybeLogo size="xs" rounded="md" />
@@ -2493,47 +3158,15 @@ export function FeedView({
             </span>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
-            {onRefreshFeed && feedMode !== 'live' && (
-              <button
-                type="button"
-                onClick={triggerManualRefresh}
-                disabled={isRefreshing}
-                aria-label={isRefreshing ? 'Refreshing feed' : 'Refresh feed'}
-                title={isRefreshing ? 'Refreshing feed' : 'Refresh feed'}
-                className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-              >
-                <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin text-vybeCyan' : ''}`} />
-              </button>
-            )}
-
+          <div className="ml-auto flex items-center justify-end shrink-0 pointer-events-auto">
             <button
               type="button"
               onClick={onOpenDiscover}
               aria-label="Search users"
               title="Search users"
-              className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+              className="w-10 h-10 -mr-2.5 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
             >
               <Search className="w-4.5 h-4.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => (onOpenFriends ? onOpenFriends() : onNavigateSection?.('friends'))}
-              aria-label={
-                pendingFriendRequestsCount > 0
-                  ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
-                  : 'Open Friends'
-              }
-              title="Friends"
-              className="relative w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-            >
-              <UserPlus className="w-4.5 h-4.5" />
-              {pendingFriendRequestsCount > 0 && (
-                <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border border-black/40 font-mono tabular-nums">
-                  {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
-                </span>
-              )}
             </button>
           </div>
         </div>
@@ -2559,79 +3192,81 @@ export function FeedView({
             );
           })}
         </div>
+
+        {/* Trending ranking mode toggle: Latest (newest-first default) | Top (engagement score) */}
+        {feedMode === 'trending' && (
+          <div className="flex justify-center pt-1 pb-0.5 pointer-events-auto">
+            <div
+              role="group"
+              aria-label="Trending sort order"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/55 border border-white/15 backdrop-blur-md shadow-[0_4px_14px_rgba(0,0,0,0.45)]"
+            >
+              <button
+                type="button"
+                aria-pressed={trendingSort === 'latest'}
+                onClick={() => setTrendingSort('latest')}
+                className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                  trendingSort === 'latest'
+                    ? 'bg-vybeCyan text-obsidian'
+                    : 'text-zinc-200 hover:text-white'
+                }`}
+              >
+                Latest
+              </button>
+              <button
+                type="button"
+                aria-pressed={trendingSort === 'top'}
+                onClick={() => setTrendingSort('top')}
+                className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                  trendingSort === 'top'
+                    ? 'bg-vybeCyan text-obsidian'
+                    : 'text-zinc-200 hover:text-white'
+                }`}
+              >
+                Top Engaged
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Full-Screen Stage Area */}
       <div className="relative w-full h-full overflow-hidden">
-        {feedMode !== 'live' && (pullDistance > 6 || isRefreshing) && (
-          <div
-            className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] left-1/2 -translate-x-1/2 z-30 pointer-events-none transition-transform duration-150"
-            style={{ transform: `translate(-50%, ${isRefreshing ? 4 : Math.min(28, pullDistance * 0.35)}px)` }}
-          >
-            <div
-              role="status"
-              aria-live="polite"
-              className="px-3.5 py-1.5 rounded-full bg-obsidian/90 border border-white/15 backdrop-blur-md text-white text-[11px] font-bold shadow-[0_6px_20px_rgba(0,0,0,0.45)] inline-flex items-center gap-2"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 text-vybeCyan ${isRefreshing ? 'animate-spin' : ''}`}
-                style={
-                  !isRefreshing
-                    ? { transform: `rotate(${Math.min(180, pullDistance * 2.5)}deg)` }
-                    : undefined
-                }
-              />
-              <span>
-                {isRefreshing
-                  ? 'Refreshing feed...'
-                  : pullDistance >= PULL_TRIGGER_PX
-                  ? 'Release to refresh'
-                  : 'Pull to refresh'}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {feedMode !== 'live' && refreshError && (
-          <div className="absolute top-[max(86px,calc(env(safe-area-inset-top)+80px))] inset-x-3 z-30 flex justify-center">
-            <div
-              role="alert"
-              className="max-w-sm w-full px-3.5 py-2.5 rounded-2xl bg-rose-950/92 border border-rose-500/40 backdrop-blur-md text-rose-100 text-xs flex items-center justify-between gap-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.5)]"
-            >
-              <span className="leading-snug flex-1">{refreshError}</span>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {onRefreshFeed && (
-                  <button
-                    type="button"
-                    disabled={isRefreshing}
-                    onClick={triggerManualRefresh}
-                    className="px-2.5 py-1 rounded-full bg-rose-500/30 hover:bg-rose-500/45 text-white font-bold text-[11px] cursor-pointer transition disabled:opacity-50"
-                  >
-                    Retry
-                  </button>
-                )}
-                {onDismissRefreshError && (
-                  <button
-                    type="button"
-                    onClick={onDismissRefreshError}
-                    aria-label="Dismiss error"
-                    className="px-1.5 py-1 text-rose-200/80 hover:text-white text-xs font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
+        {feedMode !== 'live' && (
+          <>
+            <VybeTopSyncBar active={isRefreshing} />
+            <VybeElasticRefreshIndicator
+              pullDistance={feedPullDistance}
+              isRefreshing={isRefreshing}
+              justRefreshed={feedJustRefreshed}
+            />
+            <VybeRefreshErrorNotice
+              error={refreshError}
+              isRefreshing={isRefreshing}
+              onRetry={onRefreshFeed ? () => void triggerFeedSync() : undefined}
+              onDismiss={onDismissRefreshError}
+              topClassName={
+                feedMode === 'trending'
+                  ? 'top-[max(124px,calc(env(safe-area-inset-top)+120px))]'
+                  : 'top-[max(86px,calc(env(safe-area-inset-top)+80px))]'
+              }
+            />
+          </>
         )}
 
         {feedMode !== 'live' && !isRefreshing && !refreshError && newVybesCount > 0 && onRefreshNewVybes && (
-          <div className="absolute top-[max(76px,calc(env(safe-area-inset-top)+72px))] left-1/2 -translate-x-1/2 z-30">
+          <div
+            className={`absolute left-1/2 -translate-x-1/2 z-30 ${
+              feedMode === 'trending'
+                ? 'top-[max(120px,calc(env(safe-area-inset-top)+116px))]'
+                : 'top-[max(76px,calc(env(safe-area-inset-top)+72px))]'
+            }`}
+          >
             <button
               type="button"
               onClick={() => {
                 onRefreshNewVybes();
-                containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                containerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
               }}
               className="px-4 py-1.5 rounded-full bg-vybeCyan text-obsidian font-display font-extrabold text-[11px] shadow-[0_6px_22px_rgba(0,240,255,0.45)] inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 active:scale-95 transition"
             >
@@ -2700,41 +3335,70 @@ export function FeedView({
               setSectionScrollTop(resolvedScope, scrollTop);
               onScrollPositionChange?.(scrollTop);
             }}
-            onTouchStart={handleFeedTouchStart}
-            onTouchMove={handleFeedTouchMove}
-            onTouchEnd={handleFeedTouchEnd}
-            onTouchCancel={handleFeedTouchEnd}
-            className="feed-snap-container no-scrollbar"
+            {...feedPullHandlers}
+            className="feed-snap-container no-scrollbar overflow-x-hidden overscroll-x-none touch-pan-y"
           >
             {visiblePosts.length === 0 ? (
-              <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
-                <div className="text-4xl mb-3" aria-hidden="true">
-                  {feedMode === 'following' ? '👥' : feedMode === 'trending' ? '🔥' : '🔭'}
+              feedLoadState === 'loading' || isRefreshing ? (
+                <div
+                  className="h-full w-full flex flex-col justify-end p-6 gap-3 animate-pulse bg-obsidian"
+                  aria-label="Loading feed"
+                >
+                  <div className="h-5 w-40 rounded-full bg-white/10" />
+                  <div className="h-4 w-64 rounded-full bg-white/10" />
+                  <div className="h-3 w-48 rounded-full bg-white/5" />
                 </div>
-                <h3 className="font-display font-bold text-base text-white">
-                  {feedMode === 'following'
-                    ? 'No followed creator videos yet'
-                    : feedMode === 'trending'
-                    ? 'No trending videos right now'
-                    : 'No Vybes here yet'}
-                </h3>
-                <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                  {feedMode === 'following'
-                    ? 'Follow creators from For You or Search to see their videos appear here.'
-                    : feedMode === 'trending'
-                    ? 'Check back shortly or browse For You for fresh creator videos.'
-                    : 'Check back soon or create your own Vybe to get started.'}
-                </p>
-                {feedMode !== 'foryou' && (
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchFeedMode('foryou')}
-                    className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
-                  >
-                    Explore For You
-                  </button>
-                )}
-              </div>
+              ) : feedLoadState === 'error' || refreshError ? (
+                <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
+                  <div className="text-4xl mb-3" aria-hidden="true">
+                    ⚠️
+                  </div>
+                  <h3 className="font-display font-bold text-base text-white">
+                    Unable to load feed right now
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
+                    {refreshError || 'Check your connection and try refreshing.'}
+                  </p>
+                  {onRefreshFeed && (
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshFeed()}
+                      className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
+                    >
+                      Retry Feed
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
+                  <div className="text-4xl mb-3" aria-hidden="true">
+                    {feedMode === 'following' ? '👥' : feedMode === 'trending' ? '🔥' : '🔭'}
+                  </div>
+                  <h3 className="font-display font-bold text-base text-white">
+                    {feedMode === 'following'
+                      ? 'No followed creator videos yet'
+                      : feedMode === 'trending'
+                      ? 'No trending videos right now'
+                      : 'No Vybes here yet'}
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
+                    {feedMode === 'following'
+                      ? 'Follow creators from For You or Search to see their videos appear here.'
+                      : feedMode === 'trending'
+                      ? 'Check back shortly or browse For You for fresh creator videos.'
+                      : 'Check back soon or create your own Vybe to get started.'}
+                  </p>
+                  {feedMode !== 'foryou' && (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchFeedMode('foryou')}
+                      className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
+                    >
+                      Explore For You
+                    </button>
+                  )}
+                </div>
+              )
             ) : (
               visiblePosts.map((post, idx) => (
                 <FeedPostSlide
@@ -2745,6 +3409,8 @@ export function FeedView({
                   distanceFromActive={Math.abs(idx - activeIndex)}
                   isNext={idx === activeIndex + 1}
                   shouldPreloadNext={idx === activeIndex + 1 && readyVideoPostId === activePostId}
+                  isTrendingHeader={feedMode === 'trending'}
+                  isSentinelActive={isSentinelVisible}
                   onFirstFrameReady={handleFirstFrameReady}
                   isPaused={externalPaused || isPostPausedInScope(post.id)}
                   soundEnabled={soundEnabled}
@@ -2769,9 +3435,20 @@ export function FeedView({
                   onSharePost={onSharePost}
                   onToggleRepost={onToggleRepost}
                   onToggleSave={onToggleSave}
+                  matchedSound={
+                    (post.soundId ? soundLookup.byId.get(post.soundId) : undefined) ||
+                    (post.sound ? soundLookup.byLabel.get(post.sound.toLowerCase()) : undefined)
+                  }
+                  masterVolume={masterVolume}
+                  onMasterVolumeChange={handleMasterVolumeChange}
                   onOpenMusic={handleOpenMusic}
                   onToggleSound={onToggleSound}
                   onReportVideo={handleReportVideo}
+                  onNotInterestedPost={onNotInterestedPost}
+                  onHideCreator={onHideCreator}
+                  onBlockAccount={onBlockAccount}
+                  onOpenDiscoveryPreferences={onOpenDiscoveryPreferences}
+                  onOpenWatchHistory={onOpenWatchHistory}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
                   showOwnPremiumBadge={showOwnPremiumBadge}
@@ -2782,7 +3459,10 @@ export function FeedView({
               ))
             )}
             {feedMode === 'foryou' && visiblePosts.length > 0 && hasMoreForYou && onLoadMoreForYou && (
-              <div className="feed-snap-item flex flex-col items-center justify-center p-6 text-center bg-obsidian">
+              <div
+                data-sentinel-slide="load-more"
+                className="feed-snap-item flex flex-col items-center justify-center p-6 text-center bg-obsidian"
+              >
                 <Sparkles className="w-8 h-8 text-vybeCyan mb-2" />
                 <h3 className="font-display font-bold text-base text-white">
                   Load More Personalized Vybes

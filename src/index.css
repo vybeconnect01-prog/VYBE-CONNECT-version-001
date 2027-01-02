@@ -27,6 +27,9 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overflow: hidden;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: none;
     background-color: #10101B;
     color: #FAFAFA;
     font-family: var(--font-sans);
@@ -136,8 +139,11 @@
 .feed-snap-container {
   scroll-snap-type: y mandatory;
   overflow-y: auto;
+  overflow-x: hidden;
   height: 100%;
   overscroll-behavior-y: contain;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
   -webkit-overflow-scrolling: touch;
   will-change: scroll-position;
 }
@@ -185,10 +191,20 @@
   mask-image: linear-gradient(to bottom, transparent 0%, black 22%, black 100%);
 }
 
+@keyframes vybe-sync-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-spin-slow,
   .animate-marquee,
-  .animate-pulse-glow {
+  .animate-pulse-glow,
+  [data-testid='vybe-top-sync-bar'] > div {
     animation: none;
   }
 }

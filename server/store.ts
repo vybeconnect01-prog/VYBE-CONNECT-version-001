@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import { getVybeDataDir, resolveSoundsDir } from './dataDir';
 import {
   COIN_PACKAGES,
   DEFAULT_ECONOMY_CONFIG,
@@ -21,13 +22,29 @@ import {
   roundVc,
   vcToUsd,
 } from '../src/data/giftCatalogue';
-import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/premiumConfig';
+import {
+  DEFAULT_PREMIUM_PLAN_CONFIG,
+  TIER_ORDER_MAP,
+  getBillingCycleFromPlanId,
+  getTierDefinition,
+  resolveMembershipTierFromPlanId,
+} from '../src/data/premiumConfig';
 import {
   STORAGE_TARGET_FUTURE_PB,
   STORAGE_TARGET_INITIAL_TB,
   type StorageCapacityPlan,
   buildStorageCapacityPlan,
 } from '../src/lib/storageCapacity';
+import {
+  type SubtitleCue,
+  type SubtitleTrackPayload,
+  cuesToWebVtt,
+  sanitizeCueText,
+} from '../src/utils/subtitles';
+import {
+  getLanguageEntry,
+  normalizeLanguageCode,
+} from '../src/data/languageCatalogue';
 import {
   OFFICIAL_VYBE_EMAIL,
   OFFICIAL_VYBE_HANDLE,
@@ -45,6 +62,15 @@ import {
   isLikelyFirebaseUid,
   normalizeHandleValue,
 } from '../src/utils/conversation';
+import {
+  KNOWN_SEEDED_DUMMY_UIDS,
+  KNOWN_SEEDED_HANDLES,
+  KNOWN_SEEDED_THREAD_IDS,
+  isFakeOrSeededChatMessage,
+  isKnownSeededHandle,
+  isKnownSeededUid,
+  isPlaceholderTestEmail,
+} from '../src/utils/chatIntegrity';
 import {
   AdminAuditLogRecord,
   AdminFinancialRangePreset,
@@ -491,7 +517,7 @@ export interface ServerStateSnapshot {
 
 type SqlRow = Record<string, SQLOutputValue>;
 
-const DATA_DIR = path.resolve(process.cwd(), '.vybe-data');
+const DATA_DIR = getVybeDataDir();
 const LEGACY_JSON_FILE = path.resolve(DATA_DIR, 'server-state.json');
 
 function getUtcDayKey(d = new Date()): string {
@@ -1789,10 +1815,7 @@ export function ensureOfficialVybeAccountSeeded(): void {
        WHERE uid = ?`
     ).run(OFFICIAL_VYBE_HANDLE, OFFICIAL_VYBE_NAME, now, OFFICIAL_VYBE_UID);
   }
-  // Ensure no personal account keeps a legacy verified badge in SQLite
-  db.prepare('UPDATE user_accounts SET verified = 0 WHERE verified != 0 AND uid != ?').run(
-    OFFICIAL_VYBE_UID
-  );
+  // Preserve manually granted verification flags on non-official accounts across restarts.
 
   setPlatformSetting(OFFICIAL_ACCOUNT_UID_SETTING_KEY, {
     uid: OFFICIAL_VYBE_UID,
@@ -1800,49 +1823,77 @@ export function ensureOfficialVybeAccountSeeded(): void {
   });
 }
 
-const KNOWN_SEEDED_DUMMY_UIDS = [
-  'creator-zuri',
-  'creator-nbo',
-  'creator-tobi',
-  'creator-mila',
-  'creator-amina',
-  'creator-kofi',
-  'creator_zuri',
-  'creator_mila',
-  'creator_zuri_decks',
-  'creator_dj_kairo',
-  'creator_amina_ke',
-  'creator_tobiwaves',
-  'creator_milasolaire',
-  'creator_tasha_v',
-  'creator_dev_sam',
-  'creator_nia_glow',
-  'creator_kofi_builds',
-  'guest-preview',
-];
-
-const KNOWN_SEEDED_HANDLES = [
-  '@zuri_decks',
-  '@dj_kairo_nbo',
-  '@tobiwaves',
-  '@milasolaire',
-  '@amina_ke',
-  '@tasha_v',
-  '@dev_sam',
-  '@nia_glow',
-  '@kofi_builds',
-];
-
-const KNOWN_SEEDED_THREAD_IDS = [
-  'dm-zuri',
-  'dm-kairo',
-  'dm-tobi',
-  'dm-mila',
-  'grp-builders',
-];
-
 const KNOWN_SEEDED_POST_IDS = ['v1', 'v2', 'v3', 'v4'];
 const KNOWN_SEEDED_SHOP_IDS = ['shop_lut_pack', 'shop_ringlight_kit'];
+
+function getProtectedSeededOverrideSets(): {
+  protectedUids: Set<string>;
+  protectedHandles: Set<string>;
+} {
+  const db = getSqlDb();
+  const uidPlaceholders = KNOWN_SEEDED_DUMMY_UIDS.map(() => '?').join(',');
+  const handlePlaceholders = KNOWN_SEEDED_HANDLES.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT u.uid, u.handle, u.email,
+              COALESCE(w.purchased_coins, 0) AS purchased_coins,
+              COALESCE(w.total_earnings_kes, 0) AS total_earnings_kes
+       FROM user_accounts u
+       LEFT JOIN wallets w ON w.uid = u.uid
+       WHERE u.uid = ?
+          OR u.uid IN (${uidPlaceholders})
+          OR lower(u.handle) IN (${handlePlaceholders})`
+    )
+    .all(OFFICIAL_VYBE_UID, ...KNOWN_SEEDED_DUMMY_UIDS, ...KNOWN_SEEDED_HANDLES) as SqlRow[];
+
+  const protectedUids = new Set<string>([OFFICIAL_VYBE_UID]);
+  const protectedHandles = new Set<string>([OFFICIAL_VYBE_HANDLE.toLowerCase()]);
+  for (const row of rows) {
+    const uid = asStr(row.uid);
+    const email = asStr(row.email).trim().toLowerCase();
+    const hasRealEmail = Boolean(email && !isPlaceholderTestEmail(email));
+    const hasValue = asNum(row.purchased_coins) > 0 || asNum(row.total_earnings_kes) > 0;
+    if (uid === OFFICIAL_VYBE_UID || hasRealEmail || hasValue) {
+      if (uid) protectedUids.add(uid);
+      const h = asStr(row.handle).trim().toLowerCase();
+      if (h) protectedHandles.add(h);
+    }
+  }
+  return { protectedUids, protectedHandles };
+}
+
+function isUnprotectedSeededAccount(
+  uid: string,
+  handle: string,
+  protectedSets?: { protectedUids: Set<string>; protectedHandles: Set<string> }
+): boolean {
+  const cleanUid = String(uid || '').trim();
+  const normHandle = normalizeHandleValue(handle);
+  if (isUidOfficialVybeAccount(cleanUid)) return false;
+  const sets = protectedSets ?? getProtectedSeededOverrideSets();
+  if (cleanUid && sets.protectedUids.has(cleanUid)) return false;
+  if (normHandle && sets.protectedHandles.has(normHandle)) return false;
+  return isKnownSeededUid(cleanUid) || isKnownSeededHandle(normHandle);
+}
+
+function isUnprotectedSeededDirectMessage(
+  msg: ServerDirectMessageRecord,
+  protectedSets: { protectedUids: Set<string>; protectedHandles: Set<string> }
+): boolean {
+  if (!isFakeOrSeededChatMessage(msg)) return false;
+  // Preserve message if both sender and recipient are explicitly protected genuine accounts
+  const senderProtected =
+    Boolean(msg.senderUid && protectedSets.protectedUids.has(msg.senderUid)) ||
+    Boolean(msg.senderHandle && protectedSets.protectedHandles.has(normalizeHandleValue(msg.senderHandle)));
+  const recipientProtected =
+    Boolean(msg.recipientUid && protectedSets.protectedUids.has(msg.recipientUid)) ||
+    Boolean(
+      msg.recipientHandle &&
+        protectedSets.protectedHandles.has(normalizeHandleValue(msg.recipientHandle))
+    );
+  if (senderProtected && recipientProtected) return false;
+  return true;
+}
 
 /**
  * Idempotent, non-destructive purge of legacy seeded/dummy records.
@@ -5440,6 +5491,50 @@ export function getCreatorEarningsSummary(uid: string, handle: string): Earnings
     giftsReceivedCount: asNum(giftRow?.cnt, 0),
     paidCallMinutes,
     pendingWithdrawalsCount: asNum(pendingWdRow?.cnt, 0),
+  };
+}
+
+export function getCreatorClearanceBreakdown(uid: string, handle: string): {
+  holdDays: number;
+  heldForChargebackKes: number;
+  clearedEarningsKes: number;
+  nextClearanceAtIso: string | null;
+} {
+  const db = getSqlDb();
+  const cfg = getEconomyConfig();
+  const holdDays = Math.max(7, Math.min(14, Math.round(Number(cfg.creatorEarningsHoldDays ?? 7))));
+  const cutoffMs = Date.now() - holdDays * 24 * 60 * 60 * 1000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  const normHandle = (handle.startsWith('@') ? handle : `@${handle}`).toLowerCase();
+
+  const heldRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(creator_share_kes), 0) AS held_kes, MIN(created_at) AS oldest_held_at
+       FROM gift_transactions
+       WHERE status = 'completed' AND funding_source = 'purchased'
+         AND (recipient_uid = ? OR lower(recipient_handle) = ?)
+         AND created_at > ?`
+    )
+    .get(uid, normHandle, cutoffIso) as SqlRow | undefined;
+
+  const wallet = ensureServerWallet(uid, handle);
+  const heldForChargebackKes = roundCurrency4(
+    Math.min(wallet.availableEarningsKes, asNum(heldRow?.held_kes, 0))
+  );
+  const clearedEarningsKes = roundCurrency4(
+    Math.max(0, wallet.availableEarningsKes - heldForChargebackKes)
+  );
+  const oldestHeldStr = heldRow?.oldest_held_at ? asStr(heldRow.oldest_held_at) : '';
+  const oldestMs = oldestHeldStr ? Date.parse(oldestHeldStr) : NaN;
+  const nextClearanceAtIso = Number.isFinite(oldestMs)
+    ? new Date(oldestMs + holdDays * 24 * 60 * 60 * 1000).toISOString()
+    : null;
+
+  return {
+    holdDays,
+    heldForChargebackKes,
+    clearedEarningsKes,
+    nextClearanceAtIso,
   };
 }
 
@@ -10189,6 +10284,9 @@ export function resolvePublicVybeUser(input: {
   if (!row) return null;
   const resolvedUid = asStr(row.uid);
   const resolvedHandle = asStr(row.handle);
+  if (isUnprotectedSeededAccount(resolvedUid, resolvedHandle)) {
+    return null;
+  }
   const isOfficial = isUidOfficialVybeAccount(resolvedUid);
   return {
     uid: resolvedUid,
@@ -10382,7 +10480,10 @@ export function listServerDirectMessages(threadId: string): ServerDirectMessageR
       'SELECT * FROM direct_messages WHERE thread_id = ? OR conversation_id = ? ORDER BY created_at DESC LIMIT 2000'
     )
     .all(threadId, threadId) as SqlRow[];
-  return rows.map(rowToDirectMessage);
+  const protectedSets = getProtectedSeededOverrideSets();
+  return rows
+    .map(rowToDirectMessage)
+    .filter((m) => !isUnprotectedSeededDirectMessage(m, protectedSets));
 }
 
 export function listAllServerDirectMessagesForUser(
@@ -10415,7 +10516,10 @@ export function listAllServerDirectMessagesForUser(
            ORDER BY created_at DESC LIMIT 2000`
         )
         .all(uid, uid, uid) as SqlRow[]);
-  return rows.map(rowToDirectMessage);
+  const protectedSets = getProtectedSeededOverrideSets();
+  return rows
+    .map(rowToDirectMessage)
+    .filter((m) => !isUnprotectedSeededDirectMessage(m, protectedSets));
 }
 
 export function isUserParticipantInThread(
@@ -11481,14 +11585,15 @@ const ALLOWED_AUDIO_MIME_TO_EXT: Record<string, string> = {
 const ALLOWED_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.wav', '.ogg', '.webm', '.flac']);
 
 function ensureSoundsDir() {
-  if (!fs.existsSync(SOUNDS_DIR)) {
-    fs.mkdirSync(SOUNDS_DIR, { recursive: true });
+  const dir = resolveSoundsDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
+  return dir;
 }
 
 export function getSoundsDirectory(): string {
-  ensureSoundsDir();
-  return SOUNDS_DIR;
+  return ensureSoundsDir();
 }
 
 function parseTagsJson(raw: SQLOutputValue | undefined): string[] {
@@ -11587,15 +11692,17 @@ export function saveUploadedPhoneSound(params: {
       (k) => ALLOWED_AUDIO_MIME_TO_EXT[k] === resolvedExt
     ) || 'audio/mpeg';
 
-  ensureSoundsDir();
+  const soundsDir = ensureSoundsDir();
   const id = `snd_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const diskFilename = `${id}${resolvedExt}`;
-  const diskPath = path.resolve(SOUNDS_DIR, diskFilename);
-  if (!diskPath.startsWith(SOUNDS_DIR + path.sep)) {
+  const diskPath = path.resolve(soundsDir, diskFilename);
+  if (!diskPath.startsWith(soundsDir + path.sep)) {
     return { error: 'Invalid sound storage path.' };
   }
 
   fs.writeFileSync(diskPath, params.buffer);
+  // Mirror audio into SQLite media_blobs durability store (<= MAX_MEDIA_BLOB_MIRROR_BYTES)
+  saveMediaBlobMirror(`sounds/${diskFilename}`, params.buffer, resolvedMime);
 
   const cleanBase =
     (params.title || path.basename(params.fileName, rawExt))
@@ -12024,11 +12131,23 @@ export function getStoredSoundFileInfo(soundId: string): {
     .prepare('SELECT id, mime_type, file_path, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
     .get(soundId) as SqlRow | undefined;
   if (!row || asStr(row.moderation_status, 'active') === 'removed') return null;
-  ensureSoundsDir();
+  const soundsDir = ensureSoundsDir();
   const rel = path.basename(asStr(row.file_path));
-  const resolvedPath = path.resolve(SOUNDS_DIR, rel);
-  if (!resolvedPath.startsWith(SOUNDS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+  const resolvedPath = path.resolve(soundsDir, rel);
+  if (!resolvedPath.startsWith(soundsDir + path.sep)) {
     return null;
+  }
+  if (!fs.existsSync(resolvedPath)) {
+    const mirror = readMediaBlobMirror(`sounds/${rel}`);
+    if (mirror && mirror.data.length > 0) {
+      try {
+        fs.writeFileSync(resolvedPath, mirror.data);
+      } catch {
+        return null;
+      }
+    } else {
+      return null;
+    }
   }
   return {
     id: asStr(row.id),
@@ -12944,10 +13063,12 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
     )
     .all() as SqlRow[];
 
+  const protectedSets = getProtectedSeededOverrideSets();
   for (const row of accountRows) {
     const rUid = asStr(row.uid);
     const rHandle = normalizeHandle(asStr(row.handle));
     if (!rUid || rUid === excludeUid || rHandle === excludeNormHandle) continue;
+    if (isUnprotectedSeededAccount(rUid, rHandle, protectedSets)) continue;
     const rIsOfficial = isUidOfficialVybeAccount(rUid);
     const existing = byHandle.get(rHandle);
     const matchesExistingUid = Boolean(existing && (existing.uid === rUid || (existing.isOfficialAccount && rIsOfficial)));
@@ -13171,10 +13292,12 @@ export function searchPublicVybeUsers(params: {
       )
       .all(likePattern, likePattern) as SqlRow[];
 
+    const protectedSets = getProtectedSeededOverrideSets();
     for (const row of matchedRows) {
       const rUid = asStr(row.uid);
       const rHandle = normalizeHandle(asStr(row.handle));
       if (!rUid || (viewerUid && rUid === viewerUid)) continue;
+      if (isUnprotectedSeededAccount(rUid, rHandle, protectedSets)) continue;
       if (!byHandle.has(rHandle)) {
         const displayName = asStr(row.display_name) || rHandle.replace(/^@/, '');
         const followersCount = asNum(row.followers_count, 0);
@@ -13695,10 +13818,13 @@ export function clearHashedContactRegistration(uid: string): void {
 
 const ALLOWED_PROFILE_THEMES = new Set<PremiumProfileThemeId>([
   'default',
+  'cyan_pulse',
   'obsidian_noir',
   'royal_amethyst',
   'platinum_monolith',
   'velvet_eclipse',
+  'obsidian_platinum',
+  'sovereign_gold',
 ]);
 
 const ALLOWED_PROFILE_EFFECTS = new Set<PremiumProfileEffectId>([
@@ -13706,10 +13832,22 @@ const ALLOWED_PROFILE_EFFECTS = new Set<PremiumProfileEffectId>([
   'pulse_ring',
   'amethyst_shimmer',
   'obsidian_aura',
+  'platinum_edge',
+  'gold_shimmer',
 ]);
 
 export function normalizeSubscriptionPlanId(raw?: string | null): SubscriptionPlanId {
   const s = String(raw || '').toLowerCase().trim();
+  if (s === 'vybe_black_annual') return 'vybe_black_annual';
+  if (s === 'vybe_black_monthly' || s === 'black') return 'vybe_black_monthly';
+  if (s === 'vybe_pro_annual') return 'vybe_pro_annual';
+  if (s === 'vybe_pro_monthly' || s === 'pro') return 'vybe_pro_monthly';
+  if (s === 'vybe_ultra_annual') return 'vybe_ultra_annual';
+  if (s === 'vybe_ultra_monthly' || s === 'ultra') return 'vybe_ultra_monthly';
+  if (s === 'vybe_elite_annual') return 'vybe_elite_annual';
+  if (s === 'vybe_elite_monthly' || s === 'elite') return 'vybe_elite_monthly';
+  if (s === 'vybe_vip_annual') return 'vybe_vip_annual';
+  if (s === 'vybe_vip_monthly' || s === 'vip') return 'vybe_vip_monthly';
   if (s === 'vybe_plus_annual' || s === 'annual' || s === 'yearly' || s === 'ultimate') {
     return 'vybe_plus_annual';
   }
@@ -14050,16 +14188,37 @@ function computeEntitlementsFromRow(row: SqlRow, planConfig: PremiumPlanConfig):
   const expMs = expStr ? Date.parse(expStr) : 0;
   const withinPeriod = Boolean(expStr && Number.isFinite(expMs) && expMs > Date.now());
   const isActive = status === 'active' || (status === 'canceled' && withinPeriod);
+  const rawPlanId = row.plan_id ? asStr(row.plan_id) : '';
+  const tier = isActive ? resolveMembershipTierFromPlanId(rawPlanId) : 'free';
+  const def = getTierDefinition(tier);
 
   return {
+    tier,
     isActive,
-    adFree: isActive && planConfig.benefits.adFree,
+    adFree: isActive && planConfig.benefits.adFree && def.adExperience !== 'standard',
+    adExperience: isActive ? def.adExperience : 'standard',
     discoverPremium: isActive && planConfig.benefits.discoverBoosts,
+    dailyBoostLimit: isActive ? def.dailyBoosts : Math.max(1, planConfig.freeDailyBoosts ?? 1),
     profilePremium: isActive && planConfig.benefits.profileCustomization,
     creatorAnalytics: isActive && planConfig.benefits.creatorAnalytics,
+    analyticsLevel: isActive ? def.analyticsLevel : 'basic',
     connectionPremium: isActive && planConfig.benefits.connectionPreferences,
     communityPremium: isActive && planConfig.benefits.communityFeatures,
     createPremiumTools: isActive && planConfig.benefits.createStudioTools,
+    prioritySupport: isActive && def.prioritySupport,
+    dedicatedSupport: isActive && def.dedicatedSupport,
+    ultraCommunityAccess: isActive && def.ultraCommunityAccess,
+    earlyAccess: isActive && def.earlyAccess,
+    animatedProfileEffects: isActive && def.animatedProfileEffects,
+    promotionalToolsLimit: isActive ? def.promotionalToolsLimit : 0,
+    monthlyBoosts: isActive ? def.monthlyBoosts : 0,
+    globalPassport: isActive && def.globalPassport,
+    seeWhoViewed: isActive && def.seeWhoViewed,
+    incognitoMode: isActive && def.incognitoMode,
+    priorityMessaging: isActive && def.priorityMessaging,
+    vipLoungesAccess: isActive && def.vipLoungesAccess,
+    giftablePlusPassesPerMonth: isActive ? def.giftablePlusPassesPerMonth : 0,
+    trialDaysAnnual: def.trialDaysAnnual,
   };
 }
 
@@ -14087,10 +14246,11 @@ export function getDiscoverBoostQuotaForUid(
     )
     .all(uid) as SqlRow[];
 
-  const freeDailyLimit = Math.max(0, planConfig.freeDailyBoosts ?? 1);
-  const premiumAdditionalDaily =
-    entitlements.discoverPremium ? Math.max(0, planConfig.additionalDailyBoosts ?? 5) : 0;
-  const totalDailyLimit = freeDailyLimit + premiumAdditionalDaily;
+  const freeDailyLimit = Math.max(1, planConfig.freeDailyBoosts ?? 1);
+  const totalDailyLimit = entitlements.discoverPremium
+    ? Math.max(freeDailyLimit, entitlements.dailyBoostLimit ?? freeDailyLimit + (planConfig.additionalDailyBoosts ?? 4))
+    : freeDailyLimit;
+  const premiumAdditionalDaily = Math.max(0, totalDailyLimit - freeDailyLimit);
   const usedToday = rows.length;
   const remainingToday = Math.max(0, totalDailyLimit - usedToday);
 
@@ -14165,14 +14325,27 @@ export function getUserPremiumState(uid: string): UserSubscriptionState {
   }));
 
   const status = asStr(row.status, 'free') as SubscriptionStatus;
+  const resolvedPlanId = row.plan_id ? normalizeSubscriptionPlanId(asStr(row.plan_id)) : null;
+  const resolvedTier = entitlements.tier ?? (resolvedPlanId && entitlements.isActive ? resolveMembershipTierFromPlanId(resolvedPlanId) : 'free');
+  const resolvedTierDef = getTierDefinition(resolvedTier);
+  const scheduledPlanRaw = getPlatformSetting<string | null>(`sub_scheduled_plan_${uid}`, null);
+  const scheduledPlanId = scheduledPlanRaw ? normalizeSubscriptionPlanId(scheduledPlanRaw) : null;
 
   return {
     uid,
     subscriptionId: asStr(row.subscription_id),
-    planId: row.plan_id ? normalizeSubscriptionPlanId(asStr(row.plan_id)) : null,
+    tier: resolvedTier,
+    planId: resolvedPlanId,
+    scheduledPlanId,
     billingCycle:
       row.billing_cycle === 'annual' ? 'annual' : row.billing_cycle === 'monthly' ? 'monthly' : null,
     priceKes: asNum(row.price_kes, 0),
+    priceUsd:
+      resolvedTier !== 'free'
+        ? row.billing_cycle === 'annual'
+          ? resolvedTierDef.annualPriceUsd
+          : resolvedTierDef.monthlyPriceUsd
+        : 0,
     currency: asStr(row.currency, 'KES'),
     provider: row.provider ? (asStr(row.provider) as UserSubscriptionState['provider']) : null,
     providerReference: row.provider_reference ? asStr(row.provider_reference) : undefined,
@@ -14218,7 +14391,7 @@ export function recordPendingSubscriptionAttempt(params: {
       (currentStatus === 'active' || currentStatus === 'canceled') &&
       Boolean(expStr && Date.parse(expStr) > Date.now());
     const nowIso = new Date().toISOString();
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
     const subId = asStr(row.subscription_id);
 
     if (!hasActiveUnexpired) {
@@ -14282,7 +14455,7 @@ export function recordSubscriptionPaymentFailure(params: {
       (currentStatus === 'active' || currentStatus === 'canceled') &&
       Boolean(expStr && Date.parse(expStr) > Date.now());
     const nowIso = new Date().toISOString();
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
     const subId = asStr(row.subscription_id);
 
     if (!hasActiveUnexpired) {
@@ -14373,7 +14546,9 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
       return true;
     }
 
-    const billingCycle = params.planId === 'vybe_plus_annual' ? 'annual' : 'monthly';
+    const billingCycle = getBillingCycleFromPlanId(params.planId);
+    const nextTier = resolveMembershipTierFromPlanId(params.planId);
+    const nextTierDef = getTierDefinition(nextTier);
     const durationDays = billingCycle === 'annual' ? 365 : 30;
     const prevExpStr = row.expiration_date ? asStr(row.expiration_date) : '';
     const prevExpMs = prevExpStr ? Date.parse(prevExpStr) : 0;
@@ -14473,10 +14648,14 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
       );
     }
 
+    setPlatformSetting(`sub_scheduled_plan_${params.uid}`, null);
+
     appendSubscriptionNotification({
       uid: params.uid,
       kind: isRenewal ? 'renewal' : 'activation',
-      title: isRenewal ? 'VYBE+ Membership Renewed' : 'Welcome to VYBE PREMIUM (VYBE+)',
+      title: isRenewal
+        ? `${nextTierDef.name} Membership Renewed`
+        : `Welcome to ${nextTierDef.name}`,
       message: `${
         billingCycle === 'annual' ? 'Annual Plan' : 'Monthly Plan'
       } verified via ${params.provider.toUpperCase()}. Next renewal date: ${new Date(
@@ -14502,6 +14681,46 @@ export function activateOrRenewSubscriptionFromVerifiedPayment(params: {
   });
 
   return { duplicate, state: getUserPremiumState(params.uid) };
+}
+
+export function scheduleMembershipDowngrade(params: {
+  uid: string;
+  targetPlanId: SubscriptionPlanId;
+}): { ok: boolean; error?: string; state: UserSubscriptionState } {
+  const row = validateAndNormalizeSubscriptionExpiration(params.uid);
+  const status = asStr(row.status, 'free') as SubscriptionStatus;
+  if (status !== 'active' && status !== 'canceled') {
+    return {
+      ok: false,
+      error: 'No active paid membership to schedule a plan change for.',
+      state: getUserPremiumState(params.uid),
+    };
+  }
+  const currentPlanId = normalizeSubscriptionPlanId(asStr(row.plan_id));
+  const currentTier = resolveMembershipTierFromPlanId(currentPlanId);
+  const targetTier = resolveMembershipTierFromPlanId(params.targetPlanId);
+  if (TIER_ORDER_MAP[targetTier] >= TIER_ORDER_MAP[currentTier] && params.targetPlanId !== currentPlanId) {
+    return {
+      ok: false,
+      error: 'Use verified checkout to upgrade to a higher tier immediately.',
+      state: getUserPremiumState(params.uid),
+    };
+  }
+  setPlatformSetting(`sub_scheduled_plan_${params.uid}`, params.targetPlanId);
+  appendSubscriptionNotification({
+    uid: params.uid,
+    kind: 'renewal',
+    title: 'Plan Change Scheduled',
+    message: `Your membership will move to ${getTierDefinition(targetTier).name} (${getBillingCycleFromPlanId(params.targetPlanId)}) at the end of your current paid period.`,
+  });
+  appendSubscriptionAuditLog({
+    actorUid: params.uid,
+    actorRole: 'user',
+    targetUid: params.uid,
+    action: 'subscription_downgrade_scheduled',
+    details: { fromPlanId: currentPlanId, targetPlanId: params.targetPlanId },
+  });
+  return { ok: true, state: getUserPremiumState(params.uid) };
 }
 
 export function cancelUserSubscription(params: {
@@ -16786,6 +17005,533 @@ export function reviewImpersonationAccount(params: {
     overview: getAdminImpersonationOverview(),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Global Translation Cache, Video Subtitle Tracks & Async Subtitle Jobs
+// ---------------------------------------------------------------------------
+
+export interface CachedTranslationRecord {
+  cacheKey: string;
+  providerId: string;
+  sourceLanguageCode: string;
+  sourceLanguageName: string;
+  targetLanguageCode: string;
+  targetLanguageName: string;
+  translatedText: string;
+  sameLanguage: boolean;
+  supportStatus: 'verified' | 'experimental' | 'unsupported';
+  createdAt: string;
+}
+
+export interface SubtitleJobRecord {
+  id: string;
+  videoId: string;
+  requestedByUid: string;
+  languageHint: string;
+  status: 'queued' | 'processing' | 'ready' | 'failed';
+  detectedLanguageCode?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getCachedTranslation(cacheKey: string): CachedTranslationRecord | null {
+  const cleanKey = String(cacheKey || '').trim();
+  if (!cleanKey) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM translation_cache WHERE cache_key = ? LIMIT 1')
+    .get(cleanKey) as SqlRow | undefined;
+  if (!row) return null;
+  const rawStatus = String(row.support_status || 'verified');
+  const supportStatus: CachedTranslationRecord['supportStatus'] =
+    rawStatus === 'experimental' || rawStatus === 'unsupported' ? rawStatus : 'verified';
+  return {
+    cacheKey: String(row.cache_key),
+    providerId: String(row.provider_id),
+    sourceLanguageCode: String(row.source_language_code),
+    sourceLanguageName: String(row.source_language_name),
+    targetLanguageCode: String(row.target_language_code),
+    targetLanguageName: String(row.target_language_name),
+    translatedText: String(row.translated_text),
+    sameLanguage: Number(row.same_language || 0) === 1,
+    supportStatus,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function saveCachedTranslation(entry: {
+  cacheKey: string;
+  providerId: string;
+  sourceLanguageCode: string;
+  sourceLanguageName: string;
+  targetLanguageCode: string;
+  targetLanguageName: string;
+  translatedText: string;
+  sameLanguage?: boolean;
+  supportStatus?: 'verified' | 'experimental' | 'unsupported';
+}): void {
+  const cleanKey = String(entry.cacheKey || '').trim();
+  if (!cleanKey || !entry.translatedText) return;
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO translation_cache (
+       cache_key, provider_id, source_language_code, source_language_name,
+       target_language_code, target_language_name, translated_text,
+       same_language, support_status, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       translated_text = excluded.translated_text,
+       same_language = excluded.same_language,
+       support_status = excluded.support_status,
+       created_at = excluded.created_at`
+  ).run(
+    cleanKey,
+    String(entry.providerId || 'gemini-helium'),
+    String(entry.sourceLanguageCode || 'auto'),
+    String(entry.sourceLanguageName || entry.sourceLanguageCode || 'Unknown'),
+    String(entry.targetLanguageCode || 'en'),
+    String(entry.targetLanguageName || entry.targetLanguageCode || 'English'),
+    String(entry.translatedText),
+    entry.sameLanguage ? 1 : 0,
+    entry.supportStatus || 'verified',
+    now
+  );
+}
+
+function rowToSubtitleTrack(row: SqlRow): SubtitleTrackPayload {
+  let cues: SubtitleCue[] = [];
+  try {
+    const parsed = JSON.parse(String(row.cues_json || '[]'));
+    if (Array.isArray(parsed)) {
+      cues = parsed
+        .filter((c) => c && Number.isFinite(Number(c.startSec)) && Number.isFinite(Number(c.endSec)))
+        .map((c, idx) => ({
+          index: Number.isFinite(Number(c.index)) ? Number(c.index) : idx + 1,
+          startSec: Number(c.startSec),
+          endSec: Number(c.endSec),
+          text: sanitizeCueText(String(c.text || '')),
+        }))
+        .filter((c) => c.text.length > 0);
+    }
+  } catch {
+    cues = [];
+  }
+  const sourceTypeRaw = String(row.source_type || 'auto');
+  const sourceType: SubtitleTrackPayload['sourceType'] =
+    sourceTypeRaw === 'creator' || sourceTypeRaw === 'translated' ? sourceTypeRaw : 'auto';
+  return {
+    id: String(row.id),
+    videoId: String(row.video_id),
+    languageCode: String(row.language_code),
+    languageName: String(row.language_name),
+    sourceType,
+    sourceLanguageCode: row.source_language_code ? String(row.source_language_code) : undefined,
+    isOriginal: Number(row.is_original || 0) === 1,
+    format: 'vtt',
+    cues,
+    vttContent: String(row.vtt_content || cuesToWebVtt(cues)),
+    provider: row.provider ? String(row.provider) : undefined,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function listVideoSubtitleTracks(videoId: string): SubtitleTrackPayload[] {
+  const cleanVideoId = String(videoId || '').trim();
+  if (!cleanVideoId) return [];
+  const db = getSqlDb();
+  const rows = db
+    .prepare(
+      `SELECT * FROM video_subtitle_tracks
+       WHERE video_id = ?
+       ORDER BY is_original DESC, language_code ASC`
+    )
+    .all(cleanVideoId) as SqlRow[];
+  return rows.map(rowToSubtitleTrack);
+}
+
+export function getVideoSubtitleTrack(
+  videoId: string,
+  languageCode: string,
+  isOriginal?: boolean
+): SubtitleTrackPayload | null {
+  const cleanVideoId = String(videoId || '').trim();
+  const normLang = normalizeLanguageCode(languageCode) || String(languageCode || '').trim();
+  if (!cleanVideoId || !normLang) return null;
+  const db = getSqlDb();
+  const row =
+    typeof isOriginal === 'boolean'
+      ? (db
+          .prepare(
+            `SELECT * FROM video_subtitle_tracks
+             WHERE video_id = ? AND language_code = ? AND is_original = ?
+             LIMIT 1`
+          )
+          .get(cleanVideoId, normLang, isOriginal ? 1 : 0) as SqlRow | undefined)
+      : (db
+          .prepare(
+            `SELECT * FROM video_subtitle_tracks
+             WHERE video_id = ? AND language_code = ?
+             ORDER BY is_original DESC
+             LIMIT 1`
+          )
+          .get(cleanVideoId, normLang) as SqlRow | undefined);
+  return row ? rowToSubtitleTrack(row) : null;
+}
+
+export function upsertVideoSubtitleTrack(params: {
+  videoId: string;
+  languageCode: string;
+  languageName?: string;
+  sourceType: 'auto' | 'creator' | 'translated';
+  sourceLanguageCode?: string | null;
+  isOriginal: boolean;
+  cues: SubtitleCue[];
+  vttContent?: string;
+  provider?: string;
+  createdByUid?: string | null;
+}): SubtitleTrackPayload {
+  const cleanVideoId = String(params.videoId || '').trim();
+  const normLang = normalizeLanguageCode(params.languageCode) || 'en';
+  const langEntry = getLanguageEntry(normLang);
+  const langName = params.languageName || langEntry?.name || normLang;
+  const sanitizedCues: SubtitleCue[] = params.cues
+    .map((c, idx) => ({
+      index: idx + 1,
+      startSec: Math.max(0, Math.round(Number(c.startSec) * 1000) / 1000),
+      endSec: Math.max(
+        Math.round(Number(c.startSec) * 1000) / 1000 + 0.2,
+        Math.round(Number(c.endSec) * 1000) / 1000
+      ),
+      text: sanitizeCueText(c.text),
+    }))
+    .filter((c) => c.text.length > 0);
+  const vttContent = params.vttContent ? String(params.vttContent) : cuesToWebVtt(sanitizedCues);
+  const id = `sub_${crypto.createHash('sha256').update(`${cleanVideoId}|${normLang}|${params.isOriginal ? 1 : 0}`).digest('hex').slice(0, 20)}`;
+  const now = new Date().toISOString();
+  const db = getSqlDb();
+
+  db.prepare(
+    `INSERT INTO video_subtitle_tracks (
+       id, video_id, language_code, language_name, source_type,
+       source_language_code, is_original, cues_json, vtt_content,
+       provider, created_by_uid, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(video_id, language_code, is_original) DO UPDATE SET
+       language_name = excluded.language_name,
+       source_type = excluded.source_type,
+       source_language_code = excluded.source_language_code,
+       cues_json = excluded.cues_json,
+       vtt_content = excluded.vtt_content,
+       provider = excluded.provider,
+       created_by_uid = excluded.created_by_uid,
+       updated_at = excluded.updated_at`
+  ).run(
+    id,
+    cleanVideoId,
+    normLang,
+    langName,
+    params.sourceType,
+    params.sourceLanguageCode || null,
+    params.isOriginal ? 1 : 0,
+    JSON.stringify(sanitizedCues),
+    vttContent,
+    String(params.provider || ''),
+    params.createdByUid || null,
+    now
+  );
+
+  return {
+    id,
+    videoId: cleanVideoId,
+    languageCode: normLang,
+    languageName: langName,
+    sourceType: params.sourceType,
+    sourceLanguageCode: params.sourceLanguageCode || undefined,
+    isOriginal: params.isOriginal,
+    format: 'vtt',
+    cues: sanitizedCues,
+    vttContent,
+    provider: params.provider || undefined,
+    updatedAt: now,
+  };
+}
+
+function rowToSubtitleJob(row: SqlRow): SubtitleJobRecord {
+  const rawStatus = String(row.status || 'queued');
+  const status: SubtitleJobRecord['status'] =
+    rawStatus === 'processing' || rawStatus === 'ready' || rawStatus === 'failed'
+      ? rawStatus
+      : 'queued';
+  return {
+    id: String(row.id),
+    videoId: String(row.video_id),
+    requestedByUid: String(row.requested_by_uid),
+    languageHint: String(row.language_hint || 'auto'),
+    status,
+    detectedLanguageCode: row.detected_language_code ? String(row.detected_language_code) : null,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function getLatestSubtitleJob(videoId: string): SubtitleJobRecord | null {
+  const cleanVideoId = String(videoId || '').trim();
+  if (!cleanVideoId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare(
+      `SELECT * FROM subtitle_jobs
+       WHERE video_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .get(cleanVideoId) as SqlRow | undefined;
+  return row ? rowToSubtitleJob(row) : null;
+}
+
+export function enqueueSubtitleJob(params: {
+  videoId: string;
+  requestedByUid: string;
+  languageHint?: string;
+}): SubtitleJobRecord {
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  const id = `subjob_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const cleanHint =
+    params.languageHint && params.languageHint !== 'auto'
+      ? normalizeLanguageCode(params.languageHint) || 'auto'
+      : 'auto';
+  db.prepare(
+    `INSERT INTO subtitle_jobs (
+       id, video_id, requested_by_uid, language_hint, status,
+       detected_language_code, error_message, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, 'queued', NULL, NULL, ?, ?)`
+  ).run(
+    id,
+    String(params.videoId || '').trim(),
+    String(params.requestedByUid || '').trim(),
+    cleanHint,
+    now,
+    now
+  );
+  return {
+    id,
+    videoId: String(params.videoId || '').trim(),
+    requestedByUid: String(params.requestedByUid || '').trim(),
+    languageHint: cleanHint,
+    status: 'queued',
+    detectedLanguageCode: null,
+    errorMessage: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function updateSubtitleJobStatus(params: {
+  jobId: string;
+  status: SubtitleJobRecord['status'];
+  detectedLanguageCode?: string | null;
+  errorMessage?: string | null;
+}): void {
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE subtitle_jobs
+     SET status = ?,
+         detected_language_code = COALESCE(?, detected_language_code),
+         error_message = ?,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(
+    params.status,
+    params.detectedLanguageCode || null,
+    params.errorMessage ? String(params.errorMessage).slice(0, 260) : null,
+    now,
+    String(params.jobId || '').trim()
+  );
+}
+
+export function getSocialPostOwnerAndMedia(videoId: string): {
+  id: string;
+  authorUid: string;
+  mediaUrl: string | null;
+  mediaType: string | null;
+} | null {
+  const cleanId = String(videoId || '').trim();
+  if (!cleanId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT id, author_uid, media_url, media_type FROM social_posts WHERE id = ? LIMIT 1')
+    .get(cleanId) as SqlRow | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    authorUid: String(row.author_uid),
+    mediaUrl: row.media_url ? String(row.media_url) : null,
+    mediaType: row.media_type ? String(row.media_type) : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Visual Media Safety Scans (Blood / Graphic Injury Detection & Review)
+// ---------------------------------------------------------------------------
+
+export interface MediaSafetyScanRecord {
+  mediaId: string;
+  mediaType: 'image' | 'video';
+  status: 'pending' | 'safe' | 'sensitive' | 'review_required' | 'prohibited';
+  confidence: number;
+  categories: string[];
+  blurredRegions: Array<{
+    xPct: number;
+    yPct: number;
+    wPct: number;
+    hPct: number;
+    label: string;
+  }>;
+  explanation: string;
+  provider: string;
+  reviewedByAdmin: boolean;
+  reviewedByUid?: string | null;
+  updatedAt: string;
+}
+
+function rowToMediaSafetyScan(row: SqlRow): MediaSafetyScanRecord {
+  let categories: string[] = [];
+  let blurredRegions: MediaSafetyScanRecord['blurredRegions'] = [];
+  try {
+    const parsedCats = JSON.parse(String(row.categories_json || '[]'));
+    if (Array.isArray(parsedCats)) categories = parsedCats.map((c) => String(c));
+  } catch {
+    categories = [];
+  }
+  try {
+    const parsedBoxes = JSON.parse(String(row.blurred_regions_json || '[]'));
+    if (Array.isArray(parsedBoxes)) {
+      blurredRegions = parsedBoxes
+        .filter((b) => b && Number.isFinite(Number(b.wPct)) && Number.isFinite(Number(b.hPct)))
+        .map((b) => ({
+          xPct: Number(b.xPct) || 0,
+          yPct: Number(b.yPct) || 0,
+          wPct: Number(b.wPct) || 100,
+          hPct: Number(b.hPct) || 100,
+          label: String(b.label || 'sensitive region'),
+        }));
+    }
+  } catch {
+    blurredRegions = [];
+  }
+  const rawStatus = String(row.status || 'pending');
+  const status: MediaSafetyScanRecord['status'] =
+    rawStatus === 'safe' ||
+    rawStatus === 'sensitive' ||
+    rawStatus === 'review_required' ||
+    rawStatus === 'prohibited'
+      ? rawStatus
+      : 'pending';
+  return {
+    mediaId: String(row.media_id),
+    mediaType: String(row.media_type) === 'video' ? 'video' : 'image',
+    status,
+    confidence: Math.max(0, Math.min(1, Number(row.confidence) || 0)),
+    categories,
+    blurredRegions,
+    explanation: String(row.explanation || ''),
+    provider: String(row.provider || ''),
+    reviewedByAdmin: Number(row.reviewed_by_admin || 0) === 1,
+    reviewedByUid: row.reviewed_by_uid ? String(row.reviewed_by_uid) : null,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function getMediaSafetyScan(mediaId: string): MediaSafetyScanRecord | null {
+  const cleanId = String(mediaId || '').trim();
+  if (!cleanId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM media_safety_scans WHERE media_id = ? LIMIT 1')
+    .get(cleanId) as SqlRow | undefined;
+  return row ? rowToMediaSafetyScan(row) : null;
+}
+
+export function upsertMediaSafetyScan(params: {
+  mediaId: string;
+  mediaType?: 'image' | 'video';
+  status: MediaSafetyScanRecord['status'];
+  confidence?: number;
+  categories?: string[];
+  blurredRegions?: MediaSafetyScanRecord['blurredRegions'];
+  explanation?: string;
+  provider?: string;
+  reviewedByAdmin?: boolean;
+  reviewedByUid?: string | null;
+}): MediaSafetyScanRecord {
+  const cleanId = String(params.mediaId || '').trim();
+  const now = new Date().toISOString();
+  const db = getSqlDb();
+  db.prepare(
+    `INSERT INTO media_safety_scans (
+       media_id, media_type, status, confidence, categories_json,
+       blurred_regions_json, explanation, provider, reviewed_by_admin,
+       reviewed_by_uid, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(media_id) DO UPDATE SET
+       media_type = excluded.media_type,
+       status = excluded.status,
+       confidence = excluded.confidence,
+       categories_json = excluded.categories_json,
+       blurred_regions_json = excluded.blurred_regions_json,
+       explanation = excluded.explanation,
+       provider = excluded.provider,
+       reviewed_by_admin = excluded.reviewed_by_admin,
+       reviewed_by_uid = excluded.reviewed_by_uid,
+       updated_at = excluded.updated_at`
+  ).run(
+    cleanId,
+    params.mediaType === 'video' ? 'video' : 'image',
+    params.status,
+    Math.max(0, Math.min(1, Number(params.confidence) || 0)),
+    JSON.stringify(params.categories || []),
+    JSON.stringify(params.blurredRegions || []),
+    String(params.explanation || '').slice(0, 260),
+    String(params.provider || ''),
+    params.reviewedByAdmin ? 1 : 0,
+    params.reviewedByUid || null,
+    now
+  );
+  return {
+    mediaId: cleanId,
+    mediaType: params.mediaType === 'video' ? 'video' : 'image',
+    status: params.status,
+    confidence: Math.max(0, Math.min(1, Number(params.confidence) || 0)),
+    categories: params.categories || [],
+    blurredRegions: params.blurredRegions || [],
+    explanation: String(params.explanation || '').slice(0, 260),
+    provider: String(params.provider || ''),
+    reviewedByAdmin: Boolean(params.reviewedByAdmin),
+    reviewedByUid: params.reviewedByUid || null,
+    updatedAt: now,
+  };
+}
+
+export function listPendingMediaSafetyReviews(limit = 50): MediaSafetyScanRecord[] {
+  const db = getSqlDb();
+  const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  const rows = db
+    .prepare(
+      `SELECT * FROM media_safety_scans
+       WHERE status IN ('review_required', 'sensitive', 'prohibited')
+       ORDER BY updated_at DESC
+       LIMIT ?`
+    )
+    .all(safeLimit) as SqlRow[];
+  return rows.map(rowToMediaSafetyScan);
+}
+
+
 
 
 

@@ -20,10 +20,11 @@ import {
   Sparkles,
   UserCheck,
   UserPlus,
+  Users,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
 import { ProfileWaveHeader } from './ProfileWaveHeader';
-import { FeedStyleRefreshButton } from './AppRefreshShell';
+import { VybeRefreshButton } from './VybeRefreshSystem';
 import { ResilientPostMedia } from './ResilientMedia';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
@@ -184,10 +185,18 @@ export function CreatorProfileView({
     <section
       data-testid="creator-profile-view"
       data-creator-uid={creator.uid}
-      className="w-full h-full overflow-y-auto no-scrollbar bg-[#0B0B0D] pb-24 lg:pb-8"
+      className="relative w-full h-full overflow-y-auto no-scrollbar bg-[#10101B] pb-24 lg:pb-8"
+      style={{
+        backgroundImage:
+          'radial-gradient(65% 40% at 15% 8%, rgba(160,32,240,0.16) 0%, transparent 65%), radial-gradient(55% 38% at 88% 12%, rgba(0,240,255,0.11) 0%, transparent 65%)',
+      }}
     >
       {/* Top Back Navigation Header */}
-      <header className="sticky top-0 z-30 bg-[#0B0B0D]/95 backdrop-blur-md border-b border-white/10 px-4 lg:px-8 h-13 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 bg-[#17132A]/95 backdrop-blur-md border-b border-vybePurple/30 px-4 lg:px-8 h-13 flex items-center justify-between gap-3">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 inset-x-0 h-[1.5px] bg-[linear-gradient(90deg,#00F0FF_0%,#A020F0_52%,#FF2A85_100%)] opacity-85"
+        />
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -208,14 +217,14 @@ export function CreatorProfileView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <FeedStyleRefreshButton size="sm" label="creator profile" />
+          <VybeRefreshButton size="sm" label="creator profile" />
           {onHideCreator && (
             <button
               type="button"
               onClick={() => onHideCreator(creator.handle, creator.name)}
               aria-label={`Hide ${creator.handle}`}
               title="Hide creator from feeds"
-              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-amber-400/50 flex items-center justify-center text-zinc-300 hover:text-amber-300 transition cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-amber-400/50 flex items-center justify-center text-zinc-200 hover:text-amber-300 transition cursor-pointer shrink-0"
             >
               <EyeOff className="w-4 h-4" />
             </button>
@@ -226,7 +235,7 @@ export function CreatorProfileView({
               onClick={() => onBlockCreator(creator.handle, creator.name)}
               aria-label={`Block ${creator.handle}`}
               title="Block user"
-              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-rose-400/50 flex items-center justify-center text-zinc-300 hover:text-rose-400 transition cursor-pointer shrink-0"
+              className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-rose-400/50 flex items-center justify-center text-zinc-200 hover:text-rose-400 transition cursor-pointer shrink-0"
             >
               <ShieldBan className="w-4 h-4" />
             </button>
@@ -236,7 +245,7 @@ export function CreatorProfileView({
             onClick={() => onReportCreator(creator.handle)}
             aria-label={`Report ${creator.handle}`}
             title="Report creator"
-            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-rose-400/50 flex items-center justify-center text-zinc-300 hover:text-rose-400 transition cursor-pointer shrink-0"
+            className="w-9 h-9 rounded-xl bg-[#1F1A36]/90 border border-vybePurple/30 hover:border-rose-400/50 flex items-center justify-center text-zinc-200 hover:text-rose-400 transition cursor-pointer shrink-0"
           >
             <Flag className="w-4 h-4" />
           </button>
@@ -419,31 +428,33 @@ export function CreatorProfileView({
             )}
           </div>
 
-          {/* Stats Row (Followers / Following / Likes) */}
-          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 border-y border-white/10">
-            <div className="text-center py-1.5">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
-                {creator.followersCount || '0'}
+          {/* Stats Card (Followers / Following / Likes) */}
+          <div className="grid grid-cols-3 divide-x divide-vybePurple/35 mt-5 py-3 px-1 rounded-2xl bg-[#131026]/95 border border-vybePurple/40 shadow-[0_8px_28px_rgba(160,32,240,0.18)]">
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Users className="w-4 h-4 text-[#8B5CF6] shrink-0" />
+                <span>{creator.followersCount || '0'}</span>
               </div>
-              <div className="text-[11px] text-zinc-400">Followers</div>
+              <div className="text-xs font-medium text-zinc-200/90">Followers</div>
             </div>
-            <div className="text-center py-1.5 border-x border-white/10">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
-                {formatNumber(creator.followingCount || 0)}
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <UserCheck className="w-4 h-4 text-vybeCyan shrink-0" />
+                <span>{formatNumber(creator.followingCount || 0)}</span>
               </div>
-              <div className="text-[11px] text-zinc-400">Following</div>
+              <div className="text-xs font-medium text-zinc-200/90">Following</div>
             </div>
-            <div className="text-center py-1.5">
-              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums inline-flex items-center justify-center gap-1">
+            <div className="flex flex-col items-center justify-center gap-1 py-1.5">
+              <div className="inline-flex items-center gap-1.5 font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                <Heart className="w-4 h-4 text-vybePink shrink-0" />
                 <span>{displayLikes}</span>
-                <Heart className="w-3.5 h-3.5 text-vybePink fill-vybePink" />
               </div>
-              <div className="text-[11px] text-zinc-400">Likes</div>
+              <div className="text-xs font-medium text-zinc-200/90">Likes</div>
             </div>
           </div>
 
           {/* Content Tabs: Posts, Videos, Reposts, Likes */}
-          <div className="flex items-center justify-between border-b border-white/10 mt-1">
+          <div className="flex items-center justify-between border-b border-white/10 mt-2">
             <div
               role="tablist"
               aria-label="Creator content tabs"
@@ -488,23 +499,23 @@ export function CreatorProfileView({
                     aria-label={`${t.label} (${t.count})`}
                     title={`${t.label} (${t.count})`}
                     onClick={() => setContentTab(t.id)}
-                    className={`relative min-w-0 w-full min-h-[62px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
-                      active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                    className={`relative min-w-0 w-full min-h-[64px] py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer ${
+                      active ? 'text-vybeCyan' : 'text-zinc-300/85 hover:text-white'
                     }`}
                   >
-                    <span className="flex items-center justify-center">{t.icon}</span>
+                    <span className={`flex items-center justify-center ${active ? 'text-vybeCyan' : 'text-zinc-200'}`}>{t.icon}</span>
                     <span className="text-[10px] sm:text-[11px] font-bold leading-tight whitespace-nowrap">
                       {t.label}
                     </span>
                     <span
-                      className={`text-[9px] sm:text-[10px] font-mono tabular-nums leading-none ${
-                        active ? 'text-vybeCyan' : 'text-zinc-400'
+                      className={`text-[10px] font-mono font-bold tabular-nums leading-none ${
+                        active ? 'text-vybeCyan' : 'text-zinc-300'
                       }`}
                     >
                       {t.count}
                     </span>
                     {active && (
-                      <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan" />
+                      <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-vybeCyan shadow-[0_0_12px_rgba(0,240,255,0.75)]" />
                     )}
                   </button>
                 );

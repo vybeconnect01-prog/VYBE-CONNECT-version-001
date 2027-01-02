@@ -112,7 +112,14 @@ service cloud.firestore {
         (!('verified' in data) || data.verified is bool) &&
         (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
         (!('ageVerified' in data) || data.ageVerified is bool) &&
-        data.subscriptionTier in ['free', 'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus', 'basic', 'pro', 'ultimate'] &&
+        data.subscriptionTier in [
+          'free',
+          'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus',
+          'vybe_vip_monthly', 'vybe_vip_annual',
+          'vybe_elite_monthly', 'vybe_elite_annual',
+          'vybe_ultra_monthly', 'vybe_ultra_annual',
+          'basic', 'pro', 'ultimate'
+        ] &&
         data.accountStatus in ['active', 'suspended'] &&
         data.createdAt is timestamp;
     }
@@ -140,7 +147,8 @@ service cloud.firestore {
       return data.keys().hasAll(['authorUid', 'authorName', 'handle', 'caption', 'status', 'createdAt']) &&
         data.keys().hasOnly([
           'authorUid', 'authorName', 'authorAvatarUrl', 'handle', 'avatarInitials', 'verified', 'isOfficialAccount',
-          'caption', 'sound', 'category', 'mediaUrl', 'posterUrl', 'mediaType', 'mediaId', 'storagePath',
+          'caption', 'sound', 'soundId', 'soundUrl', 'soundCoverUrl', 'soundArtist', 'isOriginalSound',
+          'category', 'mediaUrl', 'posterUrl', 'mediaType', 'mediaId', 'storagePath',
           'mimeType', 'width', 'height', 'sourceWidth', 'sourceHeight', 'maxQuality', 'durationSec', 'fileSizeBytes', 'visualTag', 'themeIndex',
           'hashtags', 'likesCount', 'commentsCount', 'sharesCount', 'savesCount', 'viewsCount',
           'status', 'createdAt', 'updatedAt'
@@ -154,6 +162,11 @@ service cloud.firestore {
         (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
         data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 300 &&
         (!('sound' in data) || (data.sound is string && data.sound.size() <= 120)) &&
+        (!('soundId' in data) || (data.soundId is string && data.soundId.size() <= 128)) &&
+        (!('soundUrl' in data) || (data.soundUrl is string && data.soundUrl.size() <= 2000)) &&
+        (!('soundCoverUrl' in data) || (data.soundCoverUrl is string && data.soundCoverUrl.size() <= 2000)) &&
+        (!('soundArtist' in data) || (data.soundArtist is string && data.soundArtist.size() <= 80)) &&
+        (!('isOriginalSound' in data) || data.isOriginalSound is bool) &&
         (!('category' in data) || (data.category is string && data.category.size() <= 40)) &&
         (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2000)) &&
         (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 200000)) &&
@@ -482,6 +495,96 @@ service cloud.firestore {
         data.viewedAt is timestamp;
     }
 
+    function isValidSoundTrack(data) {
+      return data.keys().hasAll(['id', 'title', 'label', 'audioUrl', 'uploaderUid', 'uploaderHandle', 'moderationStatus', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'title', 'label', 'artist', 'album', 'coverUrl', 'description', 'genre', 'tags',
+          'durationSec', 'allowReuse', 'rightsDeclared', 'isOriginalSound', 'audioUrl',
+          'uploaderUid', 'uploaderHandle', 'playsCount', 'savesCount', 'usesCount',
+          'moderationStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 160 &&
+        (!('artist' in data) || (data.artist is string && data.artist.size() <= 80)) &&
+        (!('album' in data) || (data.album is string && data.album.size() <= 80)) &&
+        (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 2000)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+        (!('genre' in data) || (data.genre is string && data.genre.size() <= 40)) &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 && (data.tags.size() == 0 || data.tags[0] is string))) &&
+        (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 7200)) &&
+        (!('allowReuse' in data) || data.allowReuse is bool) &&
+        (!('rightsDeclared' in data) || data.rightsDeclared is bool) &&
+        (!('isOriginalSound' in data) || data.isOriginalSound is bool) &&
+        data.audioUrl is string && data.audioUrl.size() >= 1 && data.audioUrl.size() <= 2000 &&
+        data.uploaderUid is string && data.uploaderUid.size() >= 1 && data.uploaderUid.size() <= 128 &&
+        data.uploaderHandle is string && data.uploaderHandle.size() >= 2 && data.uploaderHandle.size() <= 40 &&
+        (!('playsCount' in data) || (data.playsCount is int && data.playsCount >= 0)) &&
+        (!('savesCount' in data) || (data.savesCount is int && data.savesCount >= 0)) &&
+        (!('usesCount' in data) || (data.usesCount is int && data.usesCount >= 0)) &&
+        data.moderationStatus in ['active', 'restricted', 'removed'] &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidSavedSound(data) {
+      return data.keys().hasAll(['uid', 'soundId', 'title', 'createdAt']) &&
+        data.keys().hasOnly([
+          'uid', 'soundId', 'title', 'artist', 'coverUrl', 'audioUrl',
+          'uploaderHandle', 'isOriginalSound', 'createdAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.soundId is string && data.soundId.size() >= 1 && data.soundId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        (!('artist' in data) || (data.artist is string && data.artist.size() <= 80)) &&
+        (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 2000)) &&
+        (!('audioUrl' in data) || (data.audioUrl is string && data.audioUrl.size() <= 2000)) &&
+        (!('uploaderHandle' in data) || (data.uploaderHandle is string && data.uploaderHandle.size() <= 40)) &&
+        (!('isOriginalSound' in data) || data.isOriginalSound is bool) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidStatus(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'type', 'createdAt', 'expiresAt']) &&
+        data.keys().hasOnly([
+          'authorUid', 'authorName', 'authorHandle', 'authorAvatarUrl', 'isOfficialAccount',
+          'type', 'mediaUrl', 'caption', 'bgColor', 'createdAt', 'expiresAt'
+        ]) &&
+        data.authorUid is string && data.authorUid == request.auth.uid &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+        (!('authorHandle' in data) || (data.authorHandle is string && data.authorHandle.size() <= 40)) &&
+        (!('authorAvatarUrl' in data) || (data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 2000)) &&
+        (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
+        data.type in ['image', 'video', 'audio', 'text'] &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2000)) &&
+        (!('caption' in data) || (data.caption is string && data.caption.size() <= 500)) &&
+        (!('bgColor' in data) || (data.bgColor is string && data.bgColor.size() <= 80)) &&
+        data.createdAt is timestamp &&
+        data.expiresAt is timestamp;
+    }
+
+    function isValidUserLanguagePreferences(data) {
+      return data.keys().hasAll([
+          'preferredLanguage', 'originalLanguage',
+          'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn'
+        ]) &&
+        data.keys().hasOnly([
+          'preferredLanguage', 'originalLanguage',
+          'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn',
+          'updatedAt'
+        ]) &&
+        data.preferredLanguage is string &&
+        data.preferredLanguage.size() >= 2 && data.preferredLanguage.size() <= 16 &&
+        data.preferredLanguage.matches('^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') &&
+        data.originalLanguage is string &&
+        data.originalLanguage.size() >= 2 && data.originalLanguage.size() <= 16 &&
+        data.originalLanguage.matches('^(auto|[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?)$') &&
+        data.autoTranslateComments is bool &&
+        data.autoTranslateSubtitles is bool &&
+        data.defaultSubtitlesOn is bool &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 40));
+    }
+
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
       allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
@@ -539,6 +642,21 @@ service cloud.firestore {
         allow delete: if false;
       }
 
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isValidId(userId) && prefId == 'language' && isOwner(userId) &&
+          isValidUserLanguagePreferences(incoming());
+        allow update: if isValidId(userId) && prefId == 'language' && isOwner(userId) &&
+          isValidUserLanguagePreferences(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'preferredLanguage', 'originalLanguage',
+            'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && prefId == 'language' && isOwner(userId);
+      }
+
       match /fcmTokens/{tokenId} {
         allow get: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
         allow list: if false;
@@ -580,6 +698,18 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(userId) && isValidId(viewId) && (isOwner(userId) || isAdmin());
       }
+
+      match /savedSounds/{soundId} {
+        allow get: if isValidId(userId) && isValidId(soundId) && isOwner(userId);
+        allow list: if isSignedIn() && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(soundId) && isVerifiedUser() && isOwner(userId) &&
+          isValidSavedSound(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().soundId == soundId &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(soundId) && isOwner(userId);
+      }
     }
 
     // 2. Videos & nested Comments
@@ -607,7 +737,10 @@ service cloud.firestore {
           isAdmin() || (
             isAccountActive() &&
             existing().authorUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'hashtags', 'sound', 'authorAvatarUrl', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'caption', 'hashtags', 'sound', 'soundId', 'soundUrl', 'soundCoverUrl',
+              'soundArtist', 'isOriginalSound', 'authorAvatarUrl', 'updatedAt'
+            ]) &&
             incoming().updatedAt == request.time
           )
         );
@@ -970,6 +1103,50 @@ service cloud.firestore {
         incoming().lastSeenAt == request.time &&
         incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // 16. Music & Sound Metadata Library (public read for active/restricted, owner/admin writes)
+    match /sounds/{soundId} {
+      allow get: if isValidId(soundId) && (existing().moderationStatus != 'removed' || (isSignedIn() && existing().uploaderUid == request.auth.uid) || isAdmin());
+      allow list: if existing().moderationStatus != 'removed' || (isSignedIn() && existing().uploaderUid == request.auth.uid) || isAdmin();
+      allow create: if isValidId(soundId) && isAccountActive() &&
+        isValidSoundTrack(incoming()) &&
+        incoming().id == soundId &&
+        incoming().uploaderUid == request.auth.uid &&
+        incoming().moderationStatus == 'active' &&
+        incoming().get('playsCount', 0) == 0 &&
+        incoming().get('savesCount', 0) == 0 &&
+        incoming().get('usesCount', 0) == 0 &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(soundId) && isVerifiedUser() &&
+        isValidSoundTrack(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().uploaderUid == existing().uploaderUid &&
+        incoming().createdAt == existing().createdAt && (
+          isAdmin() || (
+            isAccountActive() &&
+            existing().uploaderUid == request.auth.uid &&
+            incoming().moderationStatus == existing().moderationStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'label', 'artist', 'album', 'coverUrl', 'description',
+              'genre', 'tags', 'allowReuse', 'updatedAt'
+            ]) &&
+            incoming().updatedAt == request.time
+          )
+        );
+      allow delete: if isValidId(soundId) && isAdmin();
+    }
+
+    // 17. Ephemeral 24-hour Status Updates (signed-in reads, owner creates/deletes)
+    match /statuses/{statusId} {
+      allow get, list: if isSignedIn();
+      allow create: if isValidId(statusId) && isAccountActive() &&
+        isValidStatus(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(statusId) && isVerifiedUser() &&
+        (existing().authorUid == request.auth.uid || isAdmin());
     }
   }
 }

@@ -35,8 +35,8 @@ if [ -f "$DB_FILE" ]; then
   ' "$DB_FILE" "${STAGE_DIR}/vybe.sqlite"
 fi
 
-# Copy uploaded videos, thumbnails, encrypted private media, sounds, and server state
-for sub in uploads private-uploads sounds server-state.json; do
+# Copy uploaded videos, thumbnails, encrypted private media, sounds, encryption key, staging DB, and server state
+for sub in uploads private-uploads sounds server-state.json .local-encryption.key vybe.staging.sqlite; do
   if [ -e "${DATA_DIR}/${sub}" ]; then
     cp -a "${DATA_DIR}/${sub}" "${STAGE_DIR}/"
   fi

@@ -47,7 +47,59 @@ export const DEFAULT_ECONOMY_CONFIG: EconomyConfig = {
   minDepositUsd: 1,
   standardMaxDepositUsd: 500,
   highValueDepositReviewUsd: 500,
+  // Virtual Gifts Blueprint Audit Resolutions
+  creatorEarningsHoldDays: 7, // 7-14 day chargeback & refund clearance hold before withdrawal
+  bonusDeductionOrder: 'bonus_first', // Promotional Bonus VC consumed first
+  bonusCashEligibilityPercent: 0, // Bonus VC generates 0% withdrawable cash earnings
+  creatorShareBasis: 'net_post_fee_usd', // 70/30 applied on net post-fee revenue to prevent negative margins
 };
+
+/**
+ * Authoritative Virtual Gifts Architecture Policy (resolves all 5 blueprint audit gaps):
+ * 1. Database Source of Truth: SQLite (`server/sqlDb.ts` via `runInSqlTransaction`) is the single
+ *    authoritative ledger for all wallet debits/credits, gift transactions, and payouts.
+ *    Firestore stores read-only public/UX sync projections only — never split ledger writes.
+ * 2. VC -> USD & 70/30 Accounting: Bonus VC is spent first (`bonus_first`) with 0% cash
+ *    eligibility. Purchased VC converts at 100 VC = $1.00 USD; the 70/30 split applies to net
+ *    post-fee revenue so gateway/store fees cannot produce negative margins.
+ * 3. Animation Pipeline: Vector gifts use Lottie/dotLottie or Rive; heavy gifts use compressed
+ *    alpha WebM/HEVC/SVGA; static WebP + `prefers-reduced-motion` fallbacks on all devices.
+ * 4. Concurrency & Live Fan-Out: Atomic SQLite transaction locks + idempotency keys +
+ *    combo batching (e.g., "Rose x5") and burst rate limits prevent race conditions and WS floods.
+ * 5. Chargeback Holding Window: 7-day default clearance window (configurable 7-14 days) before
+ *    creator gift earnings clear for payout withdrawal.
+ */
+export const VIRTUAL_GIFTS_ECONOMY_POLICY = {
+  authoritativeLedgerDb: 'sqlite' as const,
+  firestoreRole: 'read_only_projection' as const,
+  vcPerUsd: 100,
+  usdPerVc: 0.01,
+  deductionOrder: 'bonus_first' as const,
+  bonusVcCashEligibilityPercent: 0,
+  creatorSplitPercent: 70,
+  platformSplitPercent: 30,
+  splitBasis: 'net_post_fee_revenue' as const,
+  defaultChargebackHoldDays: 7,
+  minChargebackHoldDays: 7,
+  maxChargebackHoldDays: 14,
+} as const;
+
+export const GIFT_ANIMATION_PIPELINE_SPEC = {
+  lightweightVectorFormats: ['lottie', 'dotlottie', 'rive'] as const,
+  heavyShowcaseFormats: ['webm_alpha', 'hevc_alpha', 'svga'] as const,
+  fallbackFormat: 'webp_static' as const,
+  honorPrefersReducedMotion: true,
+  disallowRaw4kVideoOnMobilePwa: true,
+} as const;
+
+export const LIVE_GIFT_FANOUT_POLICY = {
+  requireIdempotencyKey: true,
+  useAtomicBalanceTransaction: true,
+  comboBatchWindowMs: 1200,
+  comboMaxStackPerBadge: 99,
+  burstAlertThresholdPer30s: 15,
+  maxQueuedCelebrations: 6,
+} as const;
 
 /**
  * Official 8 USD Coin Purchase Packages (100 VC = $1.00 USD, zero automatic bonus coins).

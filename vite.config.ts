@@ -44,67 +44,67 @@ export default defineConfig(() => {
           start_url: '/',
           icons: [
             {
-              src: '/pwa-48x48.png?v=2',
+              src: '/pwa-48x48.png?v=3',
               sizes: '48x48',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-72x72.png?v=2',
+              src: '/pwa-72x72.png?v=3',
               sizes: '72x72',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-96x96.png?v=2',
+              src: '/pwa-96x96.png?v=3',
               sizes: '96x96',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-128x128.png?v=2',
+              src: '/pwa-128x128.png?v=3',
               sizes: '128x128',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-144x144.png?v=2',
+              src: '/pwa-144x144.png?v=3',
               sizes: '144x144',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-152x152.png?v=2',
+              src: '/pwa-152x152.png?v=3',
               sizes: '152x152',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-192x192.png?v=2',
+              src: '/pwa-192x192.png?v=3',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-384x384.png?v=2',
+              src: '/pwa-384x384.png?v=3',
               sizes: '384x384',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png?v=2',
+              src: '/pwa-512x512.png?v=3',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-192x192.png?v=2',
+              src: '/pwa-maskable-192x192.png?v=3',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'maskable',
             },
             {
-              src: '/pwa-maskable-512x512.png?v=2',
+              src: '/pwa-maskable-512x512.png?v=3',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -233,19 +233,33 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id: string) {
-            if (!id.includes('node_modules')) return undefined;
-            if (id.includes('/firebase/') || id.includes('/@firebase/')) return 'vendor-firebase';
-            if (
-              id.includes('/react/') ||
-              id.includes('/react-dom/') ||
-              id.includes('/react-is/') ||
-              id.includes('/scheduler/')
-            ) {
-              return 'vendor-react';
+            if (id.includes('node_modules')) {
+              if (id.includes('/firebase/') || id.includes('/@firebase/')) return 'vendor-firebase';
+              if (
+                id.includes('/react/') ||
+                id.includes('/react-dom/') ||
+                id.includes('/react-is/') ||
+                id.includes('/scheduler/')
+              ) {
+                return 'vendor-react';
+              }
+              if (id.includes('/lucide-react/')) return 'vendor-icons';
+              if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
+              if (id.includes('/three/')) return 'vendor-three';
+              return undefined;
             }
-            if (id.includes('/lucide-react/')) return 'vendor-icons';
-            if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
-            if (id.includes('/three/')) return 'vendor-three';
+            if (
+              id.includes('/src/data/languageCatalogue') ||
+              id.includes('/src/utils/subtitles') ||
+              id.includes('/src/hooks/useLanguagePreferences') ||
+              id.includes('/src/components/CommentTranslateControl') ||
+              id.includes('/src/components/VideoSubtitlesOverlay') ||
+              id.includes('/src/components/LanguageSettingsPanel')
+            ) {
+              return 'vybe-i18n';
+            }
+            if (id.includes('/src/components/FeedView')) return 'vybe-feed';
+            if (id.includes('/src/components/Modals')) return 'vybe-modals';
             return undefined;
           },
         },

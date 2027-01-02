@@ -386,7 +386,7 @@ export function GoogleSearchAgentView({ initialQuery }: GoogleSearchAgentViewPro
         </div>
 
         {errorMsg && (
-          <div className="p-3.5 rounded-2xl bg-red-500/15 border border-red-500/35 text-xs text-red-200 flex items-start gap-2.5">
+          <div className="p-3.5 rounded-2xl bg-rose-950/75 border border-rose-400/45 text-xs text-rose-100 flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
             <span>{errorMsg}</span>
           </div>

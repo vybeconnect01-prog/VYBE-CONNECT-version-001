@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Bell,
+  BellOff,
   Camera,
   Check,
   CheckCheck,
@@ -49,12 +50,14 @@ import {
   Sparkles,
   Wallet,
 } from 'lucide-react';
+import { notificationFeedback } from '../lib/notificationFeedback';
+import { useNotificationPreferences } from '../hooks/useNotificationPreferences';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
-import { FeedStyleRefreshButton } from './AppRefreshShell';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
 import { usePeerCallWebRTC } from '../hooks/useLiveWebRTC';
 import { isOfficialVybeAccount } from '../utils/verification';
+import { isFakeOrSeededChatThread } from '../utils/chatIntegrity';
 import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
   AppSection,
@@ -76,7 +79,11 @@ import {
 } from '../lib/mediaUpload';
 import {
   claimAudioFocus,
+  clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
+  hardenInAppMediaElement,
+  isInAppDecodableMediaUrl,
   releaseAudioFocus,
 } from '../lib/mediaPlaybackManager';
 import {
@@ -93,7 +100,6 @@ import {
   isQuarantinedE2eeMessage,
 } from '../lib/inboxUnread';
 import { VybePremiumBadge } from './VybePremiumBadge';
-import { WhatsAppStatusRow } from './WhatsAppStatusRow';
 
 export interface ChatMessageAttachmentMeta {
   mediaUrl?: string;
@@ -341,20 +347,32 @@ function ResolvedMediaContent({
     return (
       <div className="space-y-1.5">
         <video
+          ref={(node) => {
+            if (node) hardenInAppMediaElement(node);
+          }}
           src={resolvedUrl}
           controls
           playsInline
-          controlsList="nodownload"
+          disablePictureInPicture
+          disableRemotePlayback
+          controlsList="nodownload noplaybackrate noremoteplayback"
           preload="metadata"
           onPlay={(e) => {
             const videoEl = e.currentTarget;
             videoEl.volume = getPersistedVolume();
+            clearMediaSession();
             claimAudioFocus(`chat-video-${msg.id}`, () => {
               if (!videoEl.paused) videoEl.pause();
             });
           }}
-          onPause={() => releaseAudioFocus(`chat-video-${msg.id}`)}
-          onEnded={() => releaseAudioFocus(`chat-video-${msg.id}`)}
+          onPause={() => {
+            clearMediaSession();
+            releaseAudioFocus(`chat-video-${msg.id}`);
+          }}
+          onEnded={() => {
+            clearMediaSession();
+            releaseAudioFocus(`chat-video-${msg.id}`);
+          }}
           className="rounded-xl max-h-64 w-full bg-black"
         />
         {msg.text && msg.text !== '[video]' && msg.text !== msg.fileName && (
@@ -421,6 +439,8 @@ function VoiceMessagePlayer({
   isMe: boolean;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bufferPlayerRef = useRef(createInAppBufferPlayer());
+  const usingBufferRef = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [total, setTotal] = useState(durationSec ?? 0);
@@ -434,22 +454,37 @@ function VoiceMessagePlayer({
   }, [durationSec]);
 
   useEffect(() => {
+    if (!playing || !usingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      const t = bufferPlayerRef.current.getCurrentTime();
+      const d = bufferPlayerRef.current.getDuration();
+      setElapsed(t);
+      if (Number.isFinite(d) && d > 0) setTotal(d);
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    const onTime = () => setElapsed(el.currentTime || 0);
+    const onTime = () => {
+      if (!usingBufferRef.current) setElapsed(el.currentTime || 0);
+    };
     const onMeta = () => {
-      if (Number.isFinite(el.duration) && el.duration > 0) {
+      if (!usingBufferRef.current && Number.isFinite(el.duration) && el.duration > 0) {
         setTotal(el.duration);
       }
     };
     const onEnd = () => {
       setPlaying(false);
       setElapsed(0);
+      clearMediaSession();
       releaseAudioFocus(focusId);
     };
     const onErr = () => {
       setPlaying(false);
       setAudioFailed(true);
+      clearMediaSession();
       releaseAudioFocus(focusId);
     };
     el.addEventListener('timeupdate', onTime);
@@ -457,6 +492,8 @@ function VoiceMessagePlayer({
     el.addEventListener('ended', onEnd);
     el.addEventListener('error', onErr);
     return () => {
+      usingBufferRef.current = false;
+      bufferPlayerRef.current.stop();
       el.removeEventListener('timeupdate', onTime);
       el.removeEventListener('loadedmetadata', onMeta);
       el.removeEventListener('ended', onEnd);
@@ -465,25 +502,74 @@ function VoiceMessagePlayer({
     };
   }, [safeUrl, focusId]);
 
+  const stopVoicePlayback = () => {
+    usingBufferRef.current = false;
+    bufferPlayerRef.current.stop();
+    const el = audioRef.current;
+    if (el && !el.paused) el.pause();
+    clearMediaSession();
+    setPlaying(false);
+  };
+
   const togglePlay = async () => {
     const el = audioRef.current;
-    if (!el || !safeUrl) return;
+    if (!safeUrl) return;
     try {
       if (playing) {
-        el.pause();
-        setPlaying(false);
+        stopVoicePlayback();
         releaseAudioFocus(focusId);
       } else {
         claimAudioFocus(focusId, () => {
-          if (!el.paused) el.pause();
-          setPlaying(false);
+          stopVoicePlayback();
         });
-        el.volume = getPersistedVolume();
-        await el.play();
-        setPlaying(true);
+        const vol = getPersistedVolume();
+        const fallbackToHtmlAudio = () => {
+          usingBufferRef.current = false;
+          if (!el) {
+            setPlaying(false);
+            setAudioFailed(true);
+            releaseAudioFocus(focusId);
+            return;
+          }
+          clearMediaSession();
+          el.volume = vol;
+          void el
+            .play()
+            .then(() => {
+              clearMediaSession();
+              setPlaying(true);
+            })
+            .catch(() => {
+              setPlaying(false);
+              setAudioFailed(true);
+              releaseAudioFocus(focusId);
+            });
+        };
+
+        if (isInAppDecodableMediaUrl(safeUrl)) {
+          if (el && !el.paused) el.pause();
+          usingBufferRef.current = true;
+          setPlaying(true);
+          bufferPlayerRef.current.play({
+            url: safeUrl,
+            offsetSec: 0,
+            loop: false,
+            volume: vol,
+            onEnded: () => {
+              usingBufferRef.current = false;
+              setPlaying(false);
+              setElapsed(0);
+              clearMediaSession();
+              releaseAudioFocus(focusId);
+            },
+            onFallback: fallbackToHtmlAudio,
+          });
+        } else {
+          fallbackToHtmlAudio();
+        }
       }
     } catch {
-      setPlaying(false);
+      stopVoicePlayback();
       setAudioFailed(true);
       releaseAudioFocus(focusId);
     }
@@ -515,7 +601,17 @@ function VoiceMessagePlayer({
 
   return (
     <div className="flex items-center gap-2.5 min-w-[195px] max-w-[260px]">
-      <audio ref={audioRef} src={safeUrl} preload="metadata" className="hidden" />
+      <audio
+        ref={(node) => {
+          if (node) hardenInAppMediaElement(node);
+          audioRef.current = node;
+        }}
+        src={safeUrl}
+        playsInline
+        controlsList="nodownload noplaybackrate noremoteplayback"
+        preload="metadata"
+        className="hidden"
+      />
       <button
         type="button"
         onClick={() => void togglePlay()}
@@ -680,8 +776,14 @@ export function InboxView({
     setDrawerMode(requestedDrawerMode.mode);
   }, [requestedDrawerMode?.seq, requestedDrawerMode?.mode, requestedThreadTarget?.threadId]);
 
+  const { prefs: notifPrefs, toggleConversationMute } = useNotificationPreferences();
+
   useEffect(() => {
     onActiveThreadChange?.(selectedThreadId);
+    notificationFeedback.setActiveConversationThread(selectedThreadId);
+    return () => {
+      notificationFeedback.setActiveConversationThread(null);
+    };
   }, [selectedThreadId, onActiveThreadChange]);
 
   useEffect(() => {
@@ -698,11 +800,28 @@ export function InboxView({
   const [threadFilter, setThreadFilter] = useState<'all' | 'groups' | 'requests'>(
     'all'
   );
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [inboxSearchOpen, setInboxSearchOpen] = useState(false);
+  const [inboxSearchQuery, setInboxSearchQuery] = useState('');
+  const inboxSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState('');
+  const threadSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [replyText, setReplyText] = useState('');
+  const draftBufferPlayerRef = useRef(createInAppBufferPlayer());
+  const draftUsingBufferRef = useRef(false);
+
+  useEffect(() => {
+    setThreadSearchOpen(false);
+    setThreadSearchQuery('');
+  }, [selectedThreadId]);
+
+  useEffect(() => {
+    const player = draftBufferPlayerRef.current;
+    return () => {
+      draftUsingBufferRef.current = false;
+      player.stop();
+    };
+  }, []);
 
   // Media / Document Picker & Upload State
   const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
@@ -1462,50 +1581,39 @@ export function InboxView({
       n.category === 'account'
   );
 
-  const latestActivity = socialActivity[0];
-  const hasUnreadActivity = socialActivity.some((n) => n.unread);
-  const unreadActivityCount = socialActivity.filter((n) => n.unread).length;
-  const latestProfileView = profileViewNotifs[0];
-  const hasUnreadProfileViews = profileViewNotifs.some((n) => n.unread);
-  const unreadProfileViewsCount = profileViewNotifs.filter((n) => n.unread).length;
-  const latestSystem = systemNotifs[0];
-  const hasUnreadSystem = systemNotifs.some((n) => n.unread);
-  const unreadSystemCount = systemNotifs.filter((n) => n.unread).length;
-
-  const q = searchQuery.trim().toLowerCase();
-  const visibleThreads = threads.filter((t) => {
-    const matchesTab =
-      threadFilter === 'groups'
-        ? Boolean(t.isGroup)
-        : threadFilter === 'requests'
-        ? Boolean(t.isRequest)
-        : q
-        ? true
-        : !t.isRequest;
-    const matchesQuery =
-      !q ||
-      t.name.toLowerCase().includes(q) ||
-      t.handle.toLowerCase().includes(q) ||
-      t.preview.toLowerCase().includes(q) ||
-      t.messages.some((m) => m.text.toLowerCase().includes(q));
-    return matchesTab && matchesQuery;
-  });
-
-  const handleRunSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      searchInputRef.current?.focus();
-      setSearchFeedback('Type a name, @handle, or message keyword to search.');
+  const seenActivityPopupIdsRef = useRef<Set<string | number>>(new Set());
+  // Surface new Activity & New Follower alerts as lightweight non-blocking popups
+  useEffect(() => {
+    const unread = socialActivity.filter((n) => n.unread);
+    if (unread.length === 0) return;
+    if (seenActivityPopupIdsRef.current.size === 0) {
+      // Seed initially loaded unread alerts so mounting Chat doesn't spam old popups
+      for (const n of unread) seenActivityPopupIdsRef.current.add(n.id);
       return;
     }
-    searchInputRef.current?.blur();
-    setSearchFeedback(
-      `${visibleThreads.length} ${
-        visibleThreads.length === 1 ? 'conversation' : 'conversations'
-      } matched "${trimmed}"`
-    );
-  };
+    const fresh = unread.find((n) => !seenActivityPopupIdsRef.current.has(n.id));
+    if (fresh) {
+      seenActivityPopupIdsRef.current.add(fresh.id);
+      const isFollowAlert = fresh.text.toLowerCase().includes('follow');
+      onShowToast?.(fresh.text, isFollowAlert ? '👤' : '✨');
+    }
+  }, [socialActivity, onShowToast]);
+
+  const normalizedInboxQuery = inboxSearchQuery.trim().toLowerCase();
+  const visibleThreads = threads.filter((t) => {
+    if (isFakeOrSeededChatThread(t)) return false;
+    if (threadFilter === 'groups' && !t.isGroup) return false;
+    if (threadFilter === 'requests' && !t.isRequest) return false;
+    if (threadFilter === 'all' && t.isRequest) return false;
+    if (normalizedInboxQuery) {
+      return (
+        t.name.toLowerCase().includes(normalizedInboxQuery) ||
+        t.handle.toLowerCase().includes(normalizedInboxQuery) ||
+        (t.preview || '').toLowerCase().includes(normalizedInboxQuery)
+      );
+    }
+    return true;
+  });
 
   const handleOpenThread = (threadId: string) => {
     setDrawerMode('none');
@@ -1546,10 +1654,13 @@ export function InboxView({
   }, [selectedThreadId, activeThread?.messages.length]);
 
   const discardVoiceDraft = () => {
+    draftUsingBufferRef.current = false;
+    draftBufferPlayerRef.current.stop();
     if (draftAudioRef.current) {
       draftAudioRef.current.pause();
       draftAudioRef.current.currentTime = 0;
     }
+    clearMediaSession();
     setIsPlayingDraft(false);
     setDraftPlayTime(0);
     setVoiceDraft((prev) => {
@@ -1846,18 +1957,66 @@ export function InboxView({
     }
   };
 
+  useEffect(() => {
+    if (!isPlayingDraft || !draftUsingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      setDraftPlayTime(draftBufferPlayerRef.current.getCurrentTime());
+    }, 120);
+    return () => window.clearInterval(timer);
+  }, [isPlayingDraft]);
+
   const toggleDraftAudioPlayback = async () => {
     const el = draftAudioRef.current;
-    if (!el || !voiceDraft) return;
+    if (!voiceDraft) return;
     try {
       if (isPlayingDraft) {
-        el.pause();
+        draftUsingBufferRef.current = false;
+        draftBufferPlayerRef.current.stop();
+        if (el) el.pause();
+        clearMediaSession();
         setIsPlayingDraft(false);
       } else {
-        await el.play();
-        setIsPlayingDraft(true);
+        const vol = getPersistedVolume();
+        const fallbackToHtml = () => {
+          draftUsingBufferRef.current = false;
+          if (!el) {
+            setIsPlayingDraft(false);
+            return;
+          }
+          clearMediaSession();
+          el.volume = vol;
+          void el
+            .play()
+            .then(() => {
+              clearMediaSession();
+              setIsPlayingDraft(true);
+            })
+            .catch(() => setIsPlayingDraft(false));
+        };
+        if (isInAppDecodableMediaUrl(voiceDraft.url)) {
+          if (el) el.pause();
+          draftUsingBufferRef.current = true;
+          setIsPlayingDraft(true);
+          draftBufferPlayerRef.current.play({
+            url: voiceDraft.url,
+            offsetSec: 0,
+            loop: false,
+            volume: vol,
+            onEnded: () => {
+              draftUsingBufferRef.current = false;
+              setIsPlayingDraft(false);
+              setDraftPlayTime(0);
+              clearMediaSession();
+            },
+            onFallback: fallbackToHtml,
+          });
+        } else {
+          fallbackToHtml();
+        }
       }
     } catch {
+      draftUsingBufferRef.current = false;
+      draftBufferPlayerRef.current.stop();
       setIsPlayingDraft(false);
     }
   };
@@ -2389,16 +2548,20 @@ export function InboxView({
   /* 1. ACTIVE CHAT ROOM VIEW */
   if (activeThread) {
     return (
-      <section className="w-full h-full min-h-0 bg-obsidian flex flex-col">
-        <div className="max-w-3xl w-full mx-auto h-full min-h-0 flex flex-col bg-obsidian lg:border-x lg:border-white/10">
+      <section className="w-full h-full min-h-0 bg-[radial-gradient(ellipse_at_top_right,rgba(160,32,240,0.18),transparent_48%),radial-gradient(ellipse_at_bottom_left,rgba(0,240,255,0.10),transparent_48%),#10101B] flex flex-col">
+        <div className="max-w-3xl w-full mx-auto h-full min-h-0 flex flex-col bg-obsidian/70 lg:border-x lg:border-vybePurple/25">
           {/* Chat Header */}
-          <header className="shrink-0 px-4 py-3 bg-surface/90 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-3">
+          <header className="relative shrink-0 px-4 py-3 bg-[#17132A]/95 backdrop-blur-md border-b border-vybePurple/30 flex items-center justify-between gap-3">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/60 via-vybePurple/75 to-vybePink/60"
+            />
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
                 onClick={() => setSelectedThreadId(null)}
                 aria-label="Back to Inbox"
-                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer shrink-0"
+                className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-vybePurple/25 border border-white/10 hover:border-vybePurple/40 flex items-center justify-center text-white hover:text-vybeCyan cursor-pointer shrink-0 transition"
               >
                 <ArrowLeft className="w-5 h-5" />
               </button>
@@ -2416,14 +2579,14 @@ export function InboxView({
                   }
                   aria-label={`View ${activeThread.name}'s profile`}
                   title={`View ${activeThread.handle}'s profile`}
-                  className="relative w-10 h-10 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                  className="relative w-10 h-10 rounded-full p-[2px] vybe-gradient-bg shrink-0 cursor-pointer hover:opacity-95 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60 shadow-[0_0_12px_rgba(160,32,240,0.35)]"
                 >
                   <UserAvatar
                     uid={activeThread.peerUid}
                     handle={activeThread.handle}
                     name={activeThread.name}
                     src={activeThread.avatarUrl}
-                    sizeClass="w-10 h-10"
+                    sizeClass="w-full h-full"
                   />
                   {activePresence && (
                     <span
@@ -2436,7 +2599,7 @@ export function InboxView({
                           ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
                           : 'Offline'
                       }
-                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                      className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[#17132A] ${
                         activePresence.online
                           ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
                           : 'bg-zinc-500'
@@ -2447,19 +2610,21 @@ export function InboxView({
               ) : (
                 <div className="relative w-10 h-10 rounded-full shrink-0">
                   {activeThread.isGroup && !activeThread.avatarUrl ? (
-                    <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5">
-                      <div className="w-full h-full rounded-full bg-card flex items-center justify-center text-xs font-bold text-white">
+                    <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5 shadow-[0_0_12px_rgba(160,32,240,0.35)]">
+                      <div className="w-full h-full rounded-full bg-[#1C1733] flex items-center justify-center text-xs font-bold text-white">
                         <Users className="w-4 h-4 text-vybeCyan" />
                       </div>
                     </div>
                   ) : (
-                    <UserAvatar
-                      uid={activeThread.peerUid}
-                      handle={activeThread.handle}
-                      name={activeThread.name}
-                      src={activeThread.avatarUrl}
-                      sizeClass="w-10 h-10"
-                    />
+                    <div className="w-full h-full rounded-full p-[2px] vybe-gradient-bg">
+                      <UserAvatar
+                        uid={activeThread.peerUid}
+                        handle={activeThread.handle}
+                        name={activeThread.name}
+                        src={activeThread.avatarUrl}
+                        sizeClass="w-full h-full"
+                      />
+                    </div>
                   )}
                   {!activeThread.isGroup && activePresence && (
                     <span
@@ -2577,6 +2742,27 @@ export function InboxView({
             </div>
 
             <div className="relative flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setThreadSearchOpen((open) => {
+                    const next = !open;
+                    if (!next) setThreadSearchQuery('');
+                    else window.setTimeout(() => threadSearchInputRef.current?.focus(), 40);
+                    return next;
+                  });
+                }}
+                aria-label={threadSearchOpen ? 'Close message search' : 'Search in conversation'}
+                title="Search messages"
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer ${
+                  threadSearchOpen
+                    ? 'bg-vybeCyan/20 text-vybeCyan border border-vybeCyan/40'
+                    : 'hover:bg-white/10 text-zinc-200 hover:text-vybeCyan'
+                }`}
+              >
+                {threadSearchOpen ? <X className="w-4 h-4" /> : <Search className="w-4 h-4" />}
+              </button>
+
               {giftsVisible && onSendGiftToUser && !activeThread.isGroup && (
                 <button
                   type="button"
@@ -2600,10 +2786,10 @@ export function InboxView({
                 onClick={() => setCallMenuOpen((o) => !o)}
                 aria-label={`Call ${activeThread.name}`}
                 title="Audio or Video call"
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer ${
+                className={`w-9 h-9 rounded-full flex items-center justify-center border transition cursor-pointer ${
                   callMenuOpen
-                    ? 'bg-vybePurple text-white'
-                    : 'hover:bg-white/10 text-zinc-200 hover:text-vybeCyan'
+                    ? 'vybe-gradient-bg text-white border-white/20 shadow-[0_0_14px_rgba(160,32,240,0.4)]'
+                    : 'bg-vybeCyan/12 border-vybeCyan/30 text-vybeCyan hover:bg-vybeCyan/20'
                 }`}
               >
                 <Smartphone className="w-4.5 h-4.5" />
@@ -2664,6 +2850,35 @@ export function InboxView({
 
               <button
                 type="button"
+                onClick={() => {
+                  const isMuted = Boolean(notifPrefs.mutedConversations[activeThread.id]);
+                  void toggleConversationMute(activeThread.id, !isMuted);
+                }}
+                aria-label={
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? `Unmute ${activeThread.handle}`
+                    : `Mute ${activeThread.handle}`
+                }
+                title={
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? 'Unmute conversation notifications'
+                    : 'Mute conversation notifications'
+                }
+                data-testid="chat-mute-conversation-btn"
+                className={`w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer transition ${
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? 'text-amber-300'
+                    : 'text-zinc-400 hover:text-vybeCyan'
+                }`}
+              >
+                {notifPrefs.mutedConversations[activeThread.id] ? (
+                  <BellOff className="w-4 h-4" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => onReportThread(activeThread.handle)}
                 aria-label={`Report ${activeThread.handle}`}
                 title="Report user"
@@ -2686,20 +2901,98 @@ export function InboxView({
             </div>
           </header>
 
+          {/* In-Conversation Message Search Bar */}
+          {threadSearchOpen && (
+            <div className="shrink-0 px-3 py-2 bg-[#17132A]/95 border-b border-vybePurple/30 flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-vybeCyan absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={threadSearchInputRef}
+                  type="text"
+                  value={threadSearchQuery}
+                  onChange={(e) => setThreadSearchQuery(e.target.value)}
+                  placeholder="Search messages in this chat..."
+                  aria-label="Search messages in this conversation"
+                  className="w-full bg-[#1F1A36] border border-vybePurple/35 focus:border-vybeCyan rounded-full pl-8 pr-8 py-1.5 text-xs text-white placeholder-zinc-400 focus:outline-none transition"
+                />
+                {threadSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setThreadSearchQuery('');
+                      threadSearchInputRef.current?.focus();
+                    }}
+                    aria-label="Clear message search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {threadSearchQuery.trim() && (
+                <span className="text-[11px] font-mono tabular-nums text-vybeCyan shrink-0">
+                  {activeThread.messages.filter((m) => {
+                    const qLower = threadSearchQuery.trim().toLowerCase();
+                    return (
+                      m.text.toLowerCase().includes(qLower) ||
+                      (m.fileName || '').toLowerCase().includes(qLower) ||
+                      m.sender.toLowerCase().includes(qLower)
+                    );
+                  }).length}{' '}
+                  found
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Messages Stream */}
-          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3">
+          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3 bg-[radial-gradient(circle_at_15%_20%,rgba(160,32,240,0.12),transparent_42%),radial-gradient(circle_at_85%_75%,rgba(255,42,133,0.10),transparent_42%),radial-gradient(circle_at_50%_50%,rgba(0,240,255,0.05),transparent_55%)]">
             {activeThread.messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-10">
-                <div className="text-4xl mb-2">👋</div>
-                <div className="text-sm font-bold text-white">
-                  Say hi to {activeThread.name}
+                <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-2xl mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.38)]">
+                  👋
                 </div>
-                <p className="text-xs text-zinc-400 mt-1 max-w-[240px]">
+                <div className="text-sm font-extrabold text-white">
+                  Say hi to <span className="text-vybeCyan">{activeThread.name}</span>
+                </div>
+                <p className="text-xs text-zinc-300 mt-1 max-w-[240px]">
                   Send text, photos, videos, documents, or hold the pink arrow for voice notes.
                 </p>
               </div>
+            ) : threadSearchQuery.trim() &&
+              activeThread.messages.filter((m) => {
+                const qLower = threadSearchQuery.trim().toLowerCase();
+                return (
+                  m.text.toLowerCase().includes(qLower) ||
+                  (m.fileName || '').toLowerCase().includes(qLower) ||
+                  m.sender.toLowerCase().includes(qLower)
+                );
+              }).length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center py-10 space-y-1.5">
+                <Search className="w-6 h-6 text-zinc-500" />
+                <div className="text-xs font-bold text-zinc-200">
+                  No messages match &ldquo;{threadSearchQuery.trim()}&rdquo;
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setThreadSearchQuery('')}
+                  className="text-[11px] font-semibold text-vybeCyan hover:underline cursor-pointer"
+                >
+                  Clear search
+                </button>
+              </div>
             ) : (
-              activeThread.messages.map((msg) => {
+              activeThread.messages
+                .filter((m) => {
+                  const qLower = threadSearchQuery.trim().toLowerCase();
+                  if (!qLower) return true;
+                  return (
+                    m.text.toLowerCase().includes(qLower) ||
+                    (m.fileName || '').toLowerCase().includes(qLower) ||
+                    m.sender.toLowerCase().includes(qLower)
+                  );
+                })
+                .map((msg) => {
                 const msgSenderUid =
                   !msg.isMe
                     ? msg.senderUid || (!activeThread.isGroup ? activeThread.peerUid : undefined)
@@ -2716,7 +3009,7 @@ export function InboxView({
                 if (msg.isMe) {
                   return (
                     <div key={msg.id} className="flex flex-col items-end">
-                      <div className="px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]">
+                      <div className="px-3.5 py-2.5 rounded-2xl rounded-br-sm max-w-[82%] text-xs leading-relaxed vybe-gradient-bg border border-white/15 text-white font-semibold shadow-[0_6px_22px_rgba(160,32,240,0.34)]">
                         {isQuarantinedE2eeMessage(msg) &&
                         msg.messageType !== 'voice' &&
                         msg.messageType !== 'image' &&
@@ -2838,7 +3131,7 @@ export function InboxView({
                       />
                     )}
                     <div className="flex flex-col items-start max-w-[78%] min-w-0">
-                      <div className="px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed bg-card border border-white/10 text-zinc-100 max-w-full">
+                      <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm text-xs leading-relaxed bg-[#1F1A36] border border-vybePurple/30 text-zinc-100 max-w-full shadow-[0_4px_14px_rgba(0,0,0,0.32)]">
                         {activeThread.isGroup && (
                           <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
                             {onOpenCreatorProfile && msgSenderHandle ? (
@@ -2916,7 +3209,11 @@ export function InboxView({
           </div>
 
           {/* Composer Dock (Staged Previews / Errors / Recording / Preview / Clean 3-Control Input Row) */}
-          <div className="shrink-0 p-3 border-t border-white/10 bg-surface space-y-2 pb-4 lg:pb-3">
+          <div className="relative shrink-0 p-3 border-t border-vybePurple/30 bg-[#17132A]/95 backdrop-blur-md space-y-2 pb-4 lg:pb-3">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-gradient-to-r from-vybeCyan/55 via-vybePurple/70 to-vybePink/55"
+            />
             {/* Hidden Native Device / Browser Pickers */}
             <input
               ref={mediaLibraryInputRef}
@@ -3116,13 +3413,19 @@ export function InboxView({
             {!isRecordingVoice && voiceDraft && (
               <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-card border border-vybePink/40">
                 <audio
-                  ref={draftAudioRef}
+                  ref={(node) => {
+                    if (node) hardenInAppMediaElement(node);
+                    draftAudioRef.current = node;
+                  }}
                   src={voiceDraft.url}
+                  playsInline
+                  controlsList="nodownload noplaybackrate noremoteplayback"
                   preload="metadata"
                   onTimeUpdate={(e) => setDraftPlayTime(e.currentTarget.currentTime || 0)}
                   onEnded={() => {
                     setIsPlayingDraft(false);
                     setDraftPlayTime(0);
+                    clearMediaSession();
                   }}
                   className="hidden"
                 />
@@ -3197,7 +3500,7 @@ export function InboxView({
                 disabled={uploadingState.active || isRecordingVoice}
                 aria-label="Attach photo, video, camera or document"
                 title="Attach media or document"
-                className="w-10 h-10 rounded-full bg-card border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan hover:border-vybeCyan/40 cursor-pointer shrink-0 transition disabled:opacity-50"
+                className="w-10 h-10 rounded-full bg-vybeCyan/12 border border-vybeCyan/35 flex items-center justify-center text-vybeCyan hover:bg-vybeCyan/20 hover:border-vybeCyan/60 cursor-pointer shrink-0 transition disabled:opacity-50"
               >
                 <Camera className="w-4.5 h-4.5" />
               </button>
@@ -3218,7 +3521,7 @@ export function InboxView({
                     ? 'Release pink arrow to stop...'
                     : `Message ${activeThread.name}...`
                 }
-                className="flex-1 min-w-0 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+                className="flex-1 min-w-0 bg-[#1F1A36] border border-vybePurple/35 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-400 focus:outline-none focus:border-vybeCyan focus:ring-2 focus:ring-vybeCyan/20 transition"
               />
 
               <button
@@ -3262,8 +3565,8 @@ export function InboxView({
                     stopVoiceRecording(false);
                   }
                 }}
-                className={`w-10 h-10 rounded-full bg-vybePink text-white font-extrabold flex items-center justify-center cursor-pointer hover:brightness-110 active:scale-95 transition shrink-0 select-none touch-none shadow-[0_4px_16px_rgba(255,46,147,0.35)] disabled:opacity-50 ${
-                  isRecordingVoice ? 'ring-4 ring-vybePink/35 scale-105' : ''
+                className={`w-10 h-10 rounded-full vybe-gradient-bg border border-white/15 text-white font-extrabold flex items-center justify-center cursor-pointer hover:brightness-110 active:scale-95 transition shrink-0 select-none touch-none shadow-[0_4px_18px_rgba(255,42,133,0.42)] disabled:opacity-50 ${
+                  isRecordingVoice ? 'ring-4 ring-vybePink/40 scale-105' : ''
                 }`}
               >
                 {uploadingState.active ? (
@@ -3716,23 +4019,23 @@ export function InboxView({
 
   /* 3. MAIN INBOX LIST */
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pb-24 lg:pb-8">
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-[#07070E] pb-24 lg:pb-8">
       <div className="max-w-2xl mx-auto">
-        {/* Top Header: Add Friends | Inbox ● ▾ | Search */}
-        <header className="sticky top-0 z-20 bg-obsidian/95 backdrop-blur-md px-4 pt-3.5 pb-2.5 flex items-center justify-between border-b border-white/5">
+        {/* Top Header: Add Friends | Inbox ● Active ▾ | Search */}
+        <header className="sticky top-0 z-20 bg-[#07070E]/95 backdrop-blur-md px-4 pt-3.5 pb-3 flex items-center justify-between border-b border-white/[0.06]">
           <button
             type="button"
             onClick={onOpenMatch}
             aria-label="Find friends and creators"
-            className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer"
+            className="w-10 h-10 -ml-1.5 rounded-full hover:bg-white/10 flex items-center justify-center text-white transition cursor-pointer shrink-0"
           >
-            <UserPlus className="w-5 h-5" />
+            <UserPlus className="w-6 h-6 stroke-[1.8]" />
           </button>
 
           <button
             type="button"
             onClick={() => onTogglePresenceVisibility?.()}
-            className="flex items-center gap-2 cursor-pointer group"
+            className="flex items-center gap-2.5 cursor-pointer group"
             title={
               selfInvisible
                 ? 'Your active status is hidden (Offline). Tap to appear online.'
@@ -3741,13 +4044,13 @@ export function InboxView({
                 : 'Connecting...'
             }
           >
-            <span className="font-display font-extrabold text-lg text-white">
+            <span className="font-display font-extrabold text-[20px] tracking-tight text-white">
               Inbox
             </span>
             {showPremiumBadge && (
               <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
             )}
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-card border border-white/10">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1C1C2B] border border-white/10">
               <span
                 data-self-presence={selfOnline && !selfInvisible ? 'online' : 'offline'}
                 className={`w-2.5 h-2.5 rounded-full ${
@@ -3756,265 +4059,119 @@ export function InboxView({
                     : 'bg-zinc-500'
                 }`}
               />
-              <span className="text-[10px] font-semibold text-zinc-300">
+              <span className="text-xs font-semibold text-zinc-200">
                 {selfOnline && !selfInvisible ? 'Active' : 'Offline'}
               </span>
-              <ChevronDown className="w-3 h-3 text-zinc-300" />
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-300" />
             </span>
           </button>
 
-          <div className="flex items-center gap-0.5 shrink-0">
-            <FeedStyleRefreshButton size="sm" label="inbox" />
-            <button
-              type="button"
-              onClick={() => {
-                if (searchOpen) {
-                  setSearchOpen(false);
-                  setSearchQuery('');
-                  setSearchFeedback(null);
-                } else {
-                  setSearchOpen(true);
-                  window.setTimeout(() => searchInputRef.current?.focus(), 40);
-                }
-              }}
-              aria-label={searchOpen ? 'Close search' : 'Open search'}
-              className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
-            >
-              {searchOpen ? (
-                <X className="w-5 h-5 text-zinc-300" />
-              ) : (
-                <Search className="w-5 h-5" />
-              )}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setInboxSearchOpen((open) => {
+                const next = !open;
+                if (!next) setInboxSearchQuery('');
+                else window.setTimeout(() => inboxSearchInputRef.current?.focus(), 40);
+                return next;
+              });
+            }}
+            aria-label={inboxSearchOpen ? 'Close inbox search' : 'Search conversations'}
+            className={`w-10 h-10 -mr-1.5 rounded-full flex items-center justify-center transition cursor-pointer shrink-0 ${
+              inboxSearchOpen
+                ? 'bg-white/15 text-vybeCyan'
+                : 'hover:bg-white/10 text-white'
+            }`}
+          >
+            {inboxSearchOpen ? (
+              <X className="w-5 h-5" />
+            ) : (
+              <Search className="w-6 h-6 stroke-[1.8]" />
+            )}
+          </button>
         </header>
 
-        {/* Expandable Search & Thread Filter Bar */}
-        {searchOpen && (
-          <div className="px-4 pb-3 space-y-2.5">
-            <form onSubmit={handleRunSearch} className="relative flex items-center">
+        {/* Inline Conversation Search Bar */}
+        {inboxSearchOpen && (
+          <div className="px-4 pt-3 pb-1">
+            <div className="relative">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                ref={searchInputRef}
-                type="text"
-                enterKeyHint="search"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setSearchFeedback(null);
-                }}
-                placeholder="Search chats, creators, or messages..."
-                className="w-full bg-card border border-white/15 focus:border-vybeCyan rounded-xl py-2.5 pl-4 pr-12 text-xs text-white placeholder-zinc-500 focus:outline-none transition"
+                ref={inboxSearchInputRef}
+                type="search"
+                value={inboxSearchQuery}
+                onChange={(e) => setInboxSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                aria-label="Search conversations"
+                className="w-full h-10 pl-10 pr-9 rounded-full bg-[#161622] border border-white/10 focus:border-vybeCyan/50 outline-none text-sm text-white placeholder:text-zinc-500"
               />
-              <button
-                type="submit"
-                aria-label="Search messages and creators"
-                title="Search"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg bg-vybePurple/20 hover:bg-vybePurple text-vybeCyan hover:text-white flex items-center justify-center transition cursor-pointer"
-              >
-                <Search className="w-4 h-4" />
-              </button>
-            </form>
-
-            {searchFeedback && (
-              <div className="flex items-center justify-between text-[11px] text-vybeCyan px-1">
-                <span>{searchFeedback}</span>
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSearchFeedback(null);
-                      searchInputRef.current?.focus();
-                    }}
-                    className="text-zinc-400 hover:text-white underline cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="flex items-center gap-2">
-              {[
-                { id: 'all' as const, label: 'All Chats' },
-                { id: 'groups' as const, label: 'Groups' },
-                { id: 'requests' as const, label: 'Requests' },
-              ].map((tab) => (
+              {inboxSearchQuery && (
                 <button
-                  key={tab.id}
                   type="button"
-                  onClick={() => setThreadFilter(tab.id)}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold cursor-pointer transition ${
-                    threadFilter === tab.id
-                      ? 'bg-vybePurple text-white font-bold'
-                      : 'bg-card border border-white/10 text-zinc-400 hover:text-white'
-                  }`}
+                  onClick={() => {
+                    setInboxSearchQuery('');
+                    inboxSearchInputRef.current?.focus();
+                  }}
+                  aria-label="Clear search"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
                 >
-                  {tab.label}
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              ))}
+              )}
             </div>
           </div>
         )}
 
-        {/* Horizontal Stories / "What's up?" Tray (Hidden while actively searching so results appear immediately) */}
-        {!(searchOpen && q) && (
-        <>
-        <WhatsAppStatusRow
-          currentUser={{
-            name: user.name,
-            initials: getInitials(user.name),
-            avatarUrl: user.avatarUrl,
-          }}
-          initialCreators={[]}
-          onSendReply={(creator, text) => {
-            if (creator.threadId) {
-              onSendDirectMessage(creator.threadId, text, 'text');
-              handleOpenThread(creator.threadId);
-            }
-          }}
-        />
-
-        {/* Pinned Activity, Profile Views & System Notification Rows */}
-        <div className="px-4 space-y-1">
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('all');
-              setDrawerMode('activity');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full vybe-gradient-bg flex items-center justify-center text-white shrink-0 shadow-[0_0_16px_rgba(160,32,240,0.3)]">
-                <Zap className="w-6 h-6 fill-white" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  Activity &amp; new followers
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestActivity
-                    ? latestActivity.text
-                    : giftsVisible
-                    ? 'Likes, follows, mentions & virtual gifts'
-                    : 'Likes, follows, comments & mentions'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadActivity && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
-                  {unreadActivityCount > 99 ? '99+' : unreadActivityCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('profile_views');
-              setDrawerMode('profile_views');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full bg-card border border-fuchsia-500/35 flex items-center justify-center text-fuchsia-400 shrink-0">
-                <Footprints className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  Profile views
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestProfileView
-                    ? latestProfileView.text
-                    : 'See who viewed your profile'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadProfileViews && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-fuchsia-500 text-white text-[10px] font-black flex items-center justify-center">
-                  {unreadProfileViewsCount > 99 ? '99+' : unreadProfileViewsCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNotifFilterTab('all');
-              setDrawerMode('system');
-            }}
-            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
-          >
-            <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-full bg-card border border-vybeCyan/30 flex items-center justify-center text-vybeCyan shrink-0">
-                <Bell className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-[15px] font-bold text-white truncate">
-                  System &amp; wallet alerts
-                </div>
-                <div className="text-xs text-zinc-400 truncate mt-0.5">
-                  {latestSystem
-                    ? latestSystem.text
-                    : 'Payments, withdrawals, security & account updates'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {hasUnreadSystem && (
-                <span className="px-1.5 min-w-[20px] h-5 rounded-full bg-vybeCyan text-obsidian text-[10px] font-black flex items-center justify-center">
-                  {unreadSystemCount > 99 ? '99+' : unreadSystemCount}
-                </span>
-              )}
-              <ChevronRight className="w-4 h-4 text-zinc-600" />
-            </div>
-          </button>
-        </div>
-        </>
-        )}
-
-        {/* Conversations List (Matches Screenshot Rows) */}
-        <div className="px-4 mt-1 space-y-1">
+        {/* Conversations List */}
+        <div className="px-3 mt-2 space-y-0.5">
           {visibleThreads.length === 0 ? (
-            <div className="py-12 px-4 flex flex-col items-center justify-center text-center">
-              <div className="w-12 h-12 rounded-full bg-card border border-white/10 flex items-center justify-center text-vybeCyan mb-3">
-                <MessageCircle className="w-5 h-5" />
+            <div className="py-16 px-4 flex flex-col items-center justify-center text-center">
+              <div className="w-14 h-14 rounded-2xl vybe-gradient-bg flex items-center justify-center text-white mb-3 shadow-[0_8px_24px_rgba(160,32,240,0.35)]">
+                <MessageCircle className="w-6 h-6" />
               </div>
               <div className="text-sm font-bold text-white">
-                {q || threadFilter !== 'all' ? 'No matching conversations' : 'No messages yet'}
+                {normalizedInboxQuery
+                  ? 'No matching chats'
+                  : threadFilter !== 'all'
+                  ? 'No matching conversations'
+                  : 'No messages yet'}
               </div>
               <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                {q || threadFilter !== 'all'
-                  ? 'Try another search term or switch back to All chats.'
+                {normalizedInboxQuery
+                  ? `No conversations match "${inboxSearchQuery.trim()}".`
+                  : threadFilter !== 'all'
+                  ? 'Switch back to All chats to see your conversations.'
                   : 'Start a conversation or discover creators to connect with on Vybe Connect.'}
               </p>
-              {!q && threadFilter === 'all' && (
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onOpenMatch}
-                    className="px-4 py-2 rounded-xl vybe-gradient-bg text-white text-xs font-bold shadow cursor-pointer hover:opacity-95 transition"
-                  >
-                    Start a chat
-                  </button>
-                  {onNavigateSection && (
+              {normalizedInboxQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setInboxSearchQuery('')}
+                  className="mt-4 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer transition"
+                >
+                  Clear search
+                </button>
+              ) : (
+                threadFilter === 'all' && (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={() => onNavigateSection('discover')}
-                      className="px-4 py-2 rounded-xl bg-card border border-white/12 text-zinc-100 text-xs font-bold cursor-pointer hover:bg-white/10 transition"
+                      onClick={onOpenMatch}
+                      className="px-4 py-2 rounded-xl vybe-gradient-bg text-white text-xs font-bold shadow cursor-pointer hover:opacity-95 transition"
                     >
-                      Discover users
+                      Start a chat
                     </button>
-                  )}
-                </div>
+                    {onNavigateSection && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateSection('discover')}
+                        className="px-4 py-2 rounded-xl bg-card border border-white/12 text-zinc-100 text-xs font-bold cursor-pointer hover:bg-white/10 transition"
+                      >
+                        Discover users
+                      </button>
+                    )}
+                  </div>
+                )
               )}
             </div>
           ) : (
@@ -4052,7 +4209,11 @@ export function InboxView({
                     handleOpenThread(thread.id);
                   }
                 }}
-                className="w-full py-2.5 px-1 rounded-2xl hover:bg-white/[0.03] active:bg-white/[0.06] flex items-center justify-between gap-3 transition cursor-pointer select-none"
+                className={`w-full py-3 px-2 rounded-2xl flex items-center justify-between gap-3 transition cursor-pointer select-none ${
+                  rowUnread > 0
+                    ? 'bg-white/[0.04] hover:bg-white/[0.08]'
+                    : 'hover:bg-white/[0.04] active:bg-white/[0.08]'
+                }`}
               >
                 <div className="flex items-center gap-3.5 min-w-0">
                   {/* Avatar + Blue/Grey Online Presence Dot */}
@@ -4073,14 +4234,16 @@ export function InboxView({
                       onMouseDown={(e) => e.stopPropagation()}
                       aria-label={`View ${thread.name}'s profile`}
                       title={`View ${thread.handle}'s profile`}
-                      className="relative w-12 h-12 rounded-full shrink-0 cursor-pointer hover:opacity-90 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60"
+                      className={`relative w-12 h-12 rounded-full shrink-0 cursor-pointer hover:opacity-95 transition focus:outline-none focus:ring-2 focus:ring-vybeCyan/60 ${
+                        rowUnread > 0 ? 'p-[2px] vybe-gradient-bg shadow-[0_0_12px_rgba(255,42,133,0.32)]' : ''
+                      }`}
                     >
                       <UserAvatar
                         uid={thread.peerUid}
                         handle={thread.handle}
                         name={thread.name}
                         src={thread.avatarUrl}
-                        sizeClass="w-12 h-12"
+                        sizeClass={rowUnread > 0 ? 'w-full h-full' : 'w-12 h-12'}
                       />
                       <span
                         aria-label={peerPresence.online ? 'Online' : 'Offline'}

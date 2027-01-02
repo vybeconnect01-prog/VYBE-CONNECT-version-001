@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResilientPostMedia } from './ResilientMedia';
-import { FeedStyleRefreshButton } from './AppRefreshShell';
+import { VybeRefreshButton } from './VybeRefreshSystem';
 import {
   ArrowLeft,
   BarChart3,
@@ -33,12 +33,20 @@ import { TOP_CREATORS, TRENDING_SOUNDS, VIBE_THEMES } from '../data/seedData';
 import {
   claimAudioFocus,
   clearMediaSession,
+  createInAppBufferPlayer,
   getPersistedVolume,
+  hardenInAppMediaElement,
+  isInAppDecodableMediaUrl,
   releaseAudioFocus,
   setPersistedVolume,
   subscribeVolumeChange,
 } from '../lib/mediaPlaybackManager';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
+import {
+  listSavedSoundIdsFromFirestore,
+  publishSoundToFirestore,
+  setSavedSoundInFirestore,
+} from '../lib/vybeFirestore';
 import {
   DiscoveryPreferencesState,
   MusicCreatorDashboardSummary,
@@ -79,6 +87,20 @@ interface SoundsDiscoverViewProps {
   }) => void;
   onSoundUploaded?: (sound: StoredPlatformSound) => void;
   onSoundUpdated?: (sound: StoredPlatformSound) => void;
+  initialSoundTarget?: {
+    seq: number;
+    soundName?: string;
+    soundId?: string;
+    soundUrl?: string;
+    sourceLabel: 'Original Sound' | 'Vybe Studio';
+    sourceName: string;
+    coverUrl?: string;
+    postId?: string;
+    authorHandle?: string;
+    authorAvatarUrl?: string;
+    isStudioAudio: boolean;
+  } | null;
+  onConsumeInitialSoundTarget?: () => void;
   onShowToast?: (text: string, icon?: string) => void;
 }
 
@@ -105,6 +127,7 @@ interface UnifiedMusicTrack {
   audioUrl?: string;
   themeIndex: number;
   isServerTrack: boolean;
+  isOriginalSound?: boolean;
   moderationStatus: 'active' | 'restricted' | 'removed';
   createdAt?: string;
 }
@@ -151,6 +174,8 @@ export function SoundsDiscoverView({
   onUseSound,
   onSoundUploaded,
   onSoundUpdated,
+  initialSoundTarget = null,
+  onConsumeInitialSoundTarget,
   onShowToast,
 }: SoundsDiscoverViewProps) {
   const [musicTab, setMusicTab] = useState<'explore' | 'saved' | 'dashboard'>('explore');
@@ -162,6 +187,8 @@ export function SoundsDiscoverView({
 
   // Embedded Scoped Audio Player State (NEVER auto-plays on mount or return)
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bufferPlayerRef = useRef(createInAppBufferPlayer());
+  const usingBufferRef = useRef(false);
   const usingSynthRef = useRef(false);
   const recordedPlayIdsRef = useRef<Set<string>>(new Set());
   const [activeTrack, setActiveTrack] = useState<UnifiedMusicTrack | null>(null);
@@ -211,6 +238,8 @@ export function SoundsDiscoverView({
   const stopPlaybackAndRelease = useCallback(() => {
     releaseAudioFocus('sounds-discover-player');
     clearMediaSession();
+    bufferPlayerRef.current.stop();
+    usingBufferRef.current = false;
     vybeSoundEngine.stop();
     usingSynthRef.current = false;
     const el = audioRef.current;
@@ -243,6 +272,24 @@ export function SoundsDiscoverView({
   }, []);
 
   useEffect(() => {
+    if (!user?.uid) return;
+    let cancelled = false;
+    void listSavedSoundIdsFromFirestore(user.uid).then((ids) => {
+      if (cancelled || ids.length === 0) return;
+      setLocalSavedIds((prev) => {
+        const next = { ...prev };
+        for (const id of ids) {
+          if (!(id in next)) next[id] = true;
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid]);
+
+  useEffect(() => {
     const onPageHide = () => {
       stopPlaybackAndRelease();
     };
@@ -252,6 +299,27 @@ export function SoundsDiscoverView({
       stopPlaybackAndRelease();
     };
   }, [stopPlaybackAndRelease]);
+
+  useEffect(() => {
+    bufferPlayerRef.current.setVolume(volume);
+    vybeSoundEngine.setVolume(volume);
+    if (audioRef.current) {
+      audioRef.current.volume = Math.max(0, Math.min(1, volume));
+      audioRef.current.muted = volume === 0;
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    if (!isPlaying || !usingBufferRef.current) return;
+    const timer = window.setInterval(() => {
+      if (!usingBufferRef.current) return;
+      const cur = bufferPlayerRef.current.getCurrentTime();
+      const dur = bufferPlayerRef.current.getDuration();
+      setCurrentTimeSec(cur);
+      if (dur > 0) setAudioDurationSec(dur);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isPlaying]);
 
   useEffect(() => {
     return () => {
@@ -475,6 +543,150 @@ export function SoundsDiscoverView({
     [filteredTracks]
   );
 
+  const originalCreatorSounds = useMemo<UnifiedMusicTrack[]>(() => {
+    const seen = new Set<string>();
+    const results: UnifiedMusicTrack[] = [];
+
+    for (const track of filteredTracks) {
+      if (track.isOriginalSound || track.isServerTrack) {
+        const key = track.id.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push(track);
+        }
+      }
+    }
+
+    for (const post of posts) {
+      if (post.status !== 'published') continue;
+      if (excludedHandleSet.has((post.handle || '').trim().toLowerCase())) continue;
+      const soundLabel = (post.sound || '').trim();
+      if (!soundLabel) continue;
+      const matchesQuery =
+        !q ||
+        soundLabel.toLowerCase().includes(q) ||
+        (post.handle || '').toLowerCase().includes(q) ||
+        (post.authorName || '').toLowerCase().includes(q);
+      if (!matchesQuery) continue;
+
+      const syntheticId = post.soundId || `original-${post.id}`;
+      const dedupeKey = (post.soundId || soundLabel).toLowerCase();
+      if (seen.has(dedupeKey) || dismissedTrackIds[syntheticId]) continue;
+      const alreadyInAll = allTracks.some(
+        (t) =>
+          (post.soundId && t.id === post.soundId) ||
+          t.label.toLowerCase() === soundLabel.toLowerCase() ||
+          t.title.toLowerCase() === soundLabel.toLowerCase()
+      );
+      if (alreadyInAll) continue;
+
+      seen.add(dedupeKey);
+      const matchingPosts = posts.filter(
+        (p) =>
+          p.status === 'published' &&
+          ((post.soundId && p.soundId === post.soundId) ||
+            p.sound.toLowerCase() === soundLabel.toLowerCase())
+      );
+      results.push({
+        id: syntheticId,
+        title: soundLabel.toLowerCase().startsWith('original')
+          ? soundLabel
+          : `Original Sound — ${post.handle}`,
+        label: soundLabel,
+        artist: post.soundArtist || post.authorName || post.handle.replace(/^@/, ''),
+        coverUrl: post.soundCoverUrl || post.authorAvatarUrl || post.posterUrl,
+        description: `Original creator audio recorded by ${post.handle} inside Vybe Connect.`,
+        genre: 'Original Sound',
+        tags: ['Original Sound'],
+        durationSec: post.durationSec ?? 0,
+        allowReuse: true,
+        playsCount: matchingPosts.reduce((sum, p) => sum + (p.views ?? 0), 0),
+        uniqueListenersCount: matchingPosts.length,
+        savesCount: matchingPosts.reduce((sum, p) => sum + (p.saves ?? 0), 0),
+        isSavedByMe: Boolean(localSavedIds[syntheticId]),
+        usesCount: matchingPosts.length || 1,
+        usesDisplay: `${matchingPosts.length || 1} video${matchingPosts.length === 1 ? '' : 's'}`,
+        uploaderUid: post.authorUid,
+        uploaderHandle: post.handle,
+        audioUrl: post.soundUrl,
+        themeIndex: post.themeIndex ?? 0,
+        isServerTrack: Boolean(post.soundId),
+        isOriginalSound: true,
+        moderationStatus: 'active',
+        createdAt: post.publishedAt,
+      });
+      if (results.length >= 8) break;
+    }
+
+    return results.slice(0, 8);
+  }, [allTracks, dismissedTrackIds, excludedHandleSet, filteredTracks, localSavedIds, posts, q]);
+
+  const recentlyUsedSounds = useMemo<UnifiedMusicTrack[]>(() => {
+    const sortedPosts = [...posts]
+      .filter((p) => p.status === 'published' && (p.sound || '').trim().length > 0)
+      .filter((p) => !excludedHandleSet.has((p.handle || '').trim().toLowerCase()))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+
+    const seen = new Set<string>();
+    const results: UnifiedMusicTrack[] = [];
+
+    for (const post of sortedPosts) {
+      const soundLabel = post.sound.trim();
+      const matched = allTracks.find(
+        (t) =>
+          (post.soundId && t.id === post.soundId) ||
+          t.label.toLowerCase() === soundLabel.toLowerCase() ||
+          t.title.toLowerCase() === soundLabel.toLowerCase()
+      );
+      const trackId = matched?.id || post.soundId || `original-${post.id}`;
+      const dedupeKey = matched ? matched.id.toLowerCase() : (post.soundId || soundLabel).toLowerCase();
+      if (seen.has(dedupeKey) || dismissedTrackIds[trackId]) continue;
+
+      const entry: UnifiedMusicTrack =
+        matched ?? {
+          id: trackId,
+          title: soundLabel,
+          label: soundLabel,
+          artist: post.soundArtist || post.authorName || post.handle.replace(/^@/, ''),
+          coverUrl: post.soundCoverUrl || post.authorAvatarUrl || post.posterUrl,
+          description: `Recently used inside Vybe Connect by ${post.handle}.`,
+          genre: post.isOriginalSound ? 'Original Sound' : 'Music',
+          tags: ['Recently Used'],
+          durationSec: post.durationSec ?? 0,
+          allowReuse: true,
+          playsCount: post.views ?? 0,
+          uniqueListenersCount: 1,
+          savesCount: post.saves ?? 0,
+          isSavedByMe: Boolean(localSavedIds[trackId]),
+          usesCount: 1,
+          usesDisplay: '1 video',
+          uploaderUid: post.authorUid,
+          uploaderHandle: post.handle,
+          audioUrl: post.soundUrl,
+          themeIndex: post.themeIndex ?? 0,
+          isServerTrack: Boolean(post.soundId),
+          isOriginalSound: post.isOriginalSound ?? !post.soundId,
+          moderationStatus: 'active',
+          createdAt: post.publishedAt,
+        };
+
+      if (
+        q &&
+        !entry.title.toLowerCase().includes(q) &&
+        !entry.artist.toLowerCase().includes(q) &&
+        !entry.uploaderHandle.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+
+      seen.add(dedupeKey);
+      results.push(entry);
+      if (results.length >= 8) break;
+    }
+
+    return results;
+  }, [allTracks, dismissedTrackIds, excludedHandleSet, localSavedIds, posts, q]);
+
   const recommendedMusic = useMemo(() => {
     const prefGenres = new Set(
       (discoveryPreferences?.preferredGenres || []).map((g: string) => g.toLowerCase())
@@ -585,6 +797,11 @@ export function SoundsDiscoverView({
       const sameTrack = activeTrack?.id === track.id;
 
       const pauseTrack = () => {
+        if (usingBufferRef.current) {
+          setCurrentTimeSec(bufferPlayerRef.current.getCurrentTime());
+        }
+        bufferPlayerRef.current.stop();
+        usingBufferRef.current = false;
         el?.pause();
         vybeSoundEngine.stop();
         usingSynthRef.current = false;
@@ -598,6 +815,8 @@ export function SoundsDiscoverView({
         claimAudioFocus(
           'sounds-discover-player',
           () => {
+            bufferPlayerRef.current.stop();
+            usingBufferRef.current = false;
             el?.pause();
             vybeSoundEngine.stop();
             usingSynthRef.current = false;
@@ -608,20 +827,59 @@ export function SoundsDiscoverView({
         );
       };
 
+      const startUrlPlayback = (url: string, offsetSec: number, toastMsg: string) => {
+        vybeSoundEngine.stop();
+        usingSynthRef.current = false;
+        bufferPlayerRef.current.stop();
+        const fallbackToHtmlAudio = () => {
+          usingBufferRef.current = false;
+          if (!el) return;
+          const sameSrc =
+            el.src === url || (!url.startsWith('blob:') && el.src.endsWith(url));
+          if (!sameSrc) {
+            el.src = url;
+          }
+          try {
+            el.currentTime = offsetSec;
+          } catch {
+            // ignore before metadata
+          }
+          el.volume = Math.max(0, Math.min(1, volume));
+          el.muted = volume === 0;
+          void el.play().catch(() => {
+            onShowToast?.(toastMsg, '🎵');
+          });
+        };
+
+        if (isInAppDecodableMediaUrl(url)) {
+          el?.pause();
+          usingBufferRef.current = true;
+          bufferPlayerRef.current.play({
+            url,
+            offsetSec,
+            loop: false,
+            volume,
+            onEnded: () => {
+              usingBufferRef.current = false;
+              setIsPlaying(false);
+              setCurrentTimeSec(0);
+              clearMediaSession();
+            },
+            onFallback: fallbackToHtmlAudio,
+          });
+        } else {
+          fallbackToHtmlAudio();
+        }
+        setIsPlaying(true);
+      };
+
       if (sameTrack) {
         if (isPlaying) {
           pauseTrack();
         } else {
           startTrackFocus();
           if (track.audioUrl && el) {
-            vybeSoundEngine.stop();
-            usingSynthRef.current = false;
-            el.volume = volume;
-            el.muted = volume === 0;
-            void el.play().catch(() => {
-              onShowToast?.('Tap play again to start audio.', '🎵');
-            });
-            setIsPlaying(true);
+            startUrlPlayback(track.audioUrl, currentTimeSec || 0, 'Tap play again to start audio.');
           } else {
             vybeSoundEngine.start(track.themeIndex);
             usingSynthRef.current = true;
@@ -632,6 +890,8 @@ export function SoundsDiscoverView({
       }
 
       // Starting a different track cleanly resets any prior audio source and claims focus
+      bufferPlayerRef.current.stop();
+      usingBufferRef.current = false;
       vybeSoundEngine.stop();
       usingSynthRef.current = false;
       startTrackFocus();
@@ -640,15 +900,7 @@ export function SoundsDiscoverView({
       setAudioDurationSec(track.durationSec || 0);
 
       if (track.audioUrl && el) {
-        el.pause();
-        el.src = track.audioUrl;
-        el.currentTime = 0;
-        el.volume = volume;
-        el.muted = volume === 0;
-        void el.play().catch(() => {
-          onShowToast?.('Tap play to start audio playback.', '🎵');
-        });
-        setIsPlaying(true);
+        startUrlPlayback(track.audioUrl, 0, 'Tap play to start audio playback.');
       } else {
         if (el) {
           el.pause();
@@ -661,7 +913,7 @@ export function SoundsDiscoverView({
 
       recordTrackPlayIfNeeded(track);
     },
-    [activeTrack?.id, isPlaying, onShowToast, recordTrackPlayIfNeeded, volume]
+    [activeTrack?.id, currentTimeSec, isPlaying, onShowToast, recordTrackPlayIfNeeded, volume]
   );
 
   const handleOpenTrackDetail = useCallback(
@@ -760,6 +1012,74 @@ export function SoundsDiscoverView({
     [getAuthToken, onSoundUpdated]
   );
 
+  // Auto-open the exact internal audio detail page when arriving from a Feed video's audio bar or spinning disc
+  const lastConsumedSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!initialSoundTarget || lastConsumedSeqRef.current === initialSoundTarget.seq) return;
+    lastConsumedSeqRef.current = initialSoundTarget.seq;
+
+    const targetId = initialSoundTarget.soundId?.trim();
+    const targetName = initialSoundTarget.soundName?.trim().toLowerCase() || '';
+
+    const matched = allTracks.find(
+      (t) =>
+        (targetId && t.id === targetId) ||
+        (targetName &&
+          (t.label.toLowerCase() === targetName ||
+            t.title.toLowerCase() === targetName))
+    );
+
+    if (matched) {
+      handleOpenTrackDetail(matched);
+      onConsumeInitialSoundTarget?.();
+      return;
+    }
+
+    const matchingPosts = posts.filter(
+      (p) =>
+        (targetId && p.soundId === targetId) ||
+        (targetName && p.sound.toLowerCase() === targetName)
+    );
+
+    const syntheticTrack: UnifiedMusicTrack = {
+      id: targetId || `original-${initialSoundTarget.postId || initialSoundTarget.seq}`,
+      title:
+        initialSoundTarget.soundName ||
+        (initialSoundTarget.authorHandle
+          ? `Original Sound — ${initialSoundTarget.authorHandle}`
+          : 'Original Sound'),
+      label: initialSoundTarget.soundName || 'Original Sound',
+      artist:
+        initialSoundTarget.sourceName ||
+        initialSoundTarget.authorHandle?.replace(/^@/, '') ||
+        'Vybe Creator',
+      coverUrl: initialSoundTarget.coverUrl || initialSoundTarget.authorAvatarUrl,
+      description: initialSoundTarget.isStudioAudio
+        ? 'Featured Vybe Studio audio track attached inside Vybe Connect.'
+        : `Original audio recorded by ${initialSoundTarget.authorHandle || initialSoundTarget.sourceName} inside Vybe Connect.`,
+      genre: initialSoundTarget.isStudioAudio ? 'Vybe Studio' : 'Original Sound',
+      tags: [initialSoundTarget.sourceLabel],
+      durationSec: 0,
+      allowReuse: true,
+      playsCount: matchingPosts.reduce((sum, p) => sum + (p.views ?? 0), 0),
+      uniqueListenersCount: matchingPosts.length,
+      savesCount: matchingPosts.reduce((sum, p) => sum + (p.saves ?? 0), 0),
+      isSavedByMe: false,
+      usesCount: matchingPosts.length || 1,
+      usesDisplay: `${matchingPosts.length || 1} video${matchingPosts.length === 1 ? '' : 's'}`,
+      uploaderHandle: initialSoundTarget.authorHandle || initialSoundTarget.sourceName || '@vybe',
+      audioUrl: initialSoundTarget.soundUrl,
+      themeIndex: 0,
+      isServerTrack: Boolean(targetId && targetId.length > 0 && !targetId.startsWith('original-')),
+      isOriginalSound: !initialSoundTarget.isStudioAudio,
+      moderationStatus: 'active',
+    };
+    setDetailTrack(syntheticTrack);
+    setDetailServerVideos(null);
+    setReportOpen(false);
+    onConsumeInitialSoundTarget?.();
+  }, [allTracks, handleOpenTrackDetail, initialSoundTarget, onConsumeInitialSoundTarget, posts]);
+
   const handleToggleSaveTrack = useCallback(
     async (track: UnifiedMusicTrack) => {
       if (!track.isServerTrack) {
@@ -773,6 +1093,21 @@ export function SoundsDiscoverView({
           },
         }));
         onShowToast?.(nextSaved ? 'Saved to Music Library' : 'Removed from Saved Music', '🔖');
+        if (user?.uid) {
+          void setSavedSoundInFirestore(
+            user.uid,
+            {
+              id: track.id,
+              title: track.title,
+              artist: track.artist,
+              coverUrl: track.coverUrl,
+              audioUrl: track.audioUrl,
+              uploaderHandle: track.uploaderHandle,
+              isOriginalSound: track.isOriginalSound,
+            },
+            nextSaved
+          );
+        }
         return;
       }
 
@@ -807,12 +1142,27 @@ export function SoundsDiscoverView({
             savesCount: data.savesCount ?? track.savesCount,
           },
         }));
+        if (user?.uid) {
+          void setSavedSoundInFirestore(
+            user.uid,
+            {
+              id: track.id,
+              title: track.title,
+              artist: track.artist,
+              coverUrl: track.coverUrl,
+              audioUrl: track.audioUrl,
+              uploaderHandle: track.uploaderHandle,
+              isOriginalSound: track.isOriginalSound,
+            },
+            saved
+          );
+        }
         onShowToast?.(saved ? 'Saved to Music Library' : 'Removed from Saved Music', '🔖');
       } catch {
         onShowToast?.('Failed to update saved track.', '⚠️');
       }
     },
-    [getAuthToken, onShowToast]
+    [getAuthToken, onShowToast, user?.uid]
   );
 
   const handleTriggerUseSound = useCallback(
@@ -961,6 +1311,9 @@ export function SoundsDiscoverView({
 
       onSoundUploaded?.(data.sound);
       const uploadedSound = data.sound;
+      if (user?.uid) {
+        void publishSoundToFirestore(user.uid, uploadedSound, { isOriginalSound: true });
+      }
       const uploadedTrack: UnifiedMusicTrack = {
         id: uploadedSound.id,
         title: uploadedSound.title,
@@ -1242,7 +1595,7 @@ export function SoundsDiscoverView({
       <audio
         ref={(node) => {
           if (node) {
-            (node as HTMLAudioElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+            hardenInAppMediaElement(node);
           }
           audioRef.current = node;
         }}
@@ -1319,7 +1672,7 @@ export function SoundsDiscoverView({
               )}
             </div>
 
-            <FeedStyleRefreshButton size="sm" label="music" />
+            <VybeRefreshButton size="sm" label="music" />
 
             <button
               type="button"
@@ -1532,7 +1885,9 @@ export function SoundsDiscoverView({
                 </div>
                 {filteredCreators.length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    No creators match &ldquo;{searchQuery}&rdquo;.
+                    {searchQuery.trim()
+                      ? `No creators match “${searchQuery.trim()}”.`
+                      : 'Discover and follow creators directly from your Feed or search by @handle.'}
                   </p>
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -1607,7 +1962,7 @@ export function SoundsDiscoverView({
               </div>
 
               {/* Popular Songs */}
-              <div className="pt-2 border-t border-white/8">
+              <div className="pt-2 border-t border-white/8" data-testid="sounds-popular-section">
                 <div className="flex items-center justify-between mb-2.5">
                   <h2 className="font-display font-bold text-xs uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
                     <Headphones className="w-3.5 h-3.5 text-vybePink" />
@@ -1617,6 +1972,44 @@ export function SoundsDiscoverView({
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   {popularSongs.map((t) => renderTrackCard(t))}
                 </div>
+              </div>
+
+              {/* Original Creator Sounds */}
+              <div className="pt-2 border-t border-white/8" data-testid="sounds-original-section">
+                <div className="flex items-center justify-between mb-2.5">
+                  <h2 className="font-display font-bold text-xs uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
+                    <Disc3 className="w-3.5 h-3.5 text-vybeCyan" />
+                    <span>Original Creator Sounds</span>
+                  </h2>
+                </div>
+                {originalCreatorSounds.length === 0 ? (
+                  <p className="text-xs text-zinc-500">
+                    Original creator audio from videos and uploads will appear here automatically.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {originalCreatorSounds.map((t) => renderTrackCard(t, 'Original'))}
+                  </div>
+                )}
+              </div>
+
+              {/* Recently Used Sounds */}
+              <div className="pt-2 border-t border-white/8" data-testid="sounds-recently-used-section">
+                <div className="flex items-center justify-between mb-2.5">
+                  <h2 className="font-display font-bold text-xs uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-purple-300" />
+                    <span>Recently Used Sounds</span>
+                  </h2>
+                </div>
+                {recentlyUsedSounds.length === 0 ? (
+                  <p className="text-xs text-zinc-500">
+                    Sounds recently featured in Feed videos will appear here.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {recentlyUsedSounds.map((t) => renderTrackCard(t, 'Recently Used'))}
+                  </div>
+                )}
               </div>
 
               {/* Recently Uploaded */}
@@ -1815,6 +2208,26 @@ export function SoundsDiscoverView({
                 {isPlaying ? <Pause className="w-4.5 h-4.5" /> : <Play className="w-4.5 h-4.5 ml-0.5" />}
               </button>
 
+              <div
+                data-testid="sounds-mini-player-disc"
+                data-spinning={isPlaying ? 'true' : 'false'}
+                className="w-10 h-10 rounded-full border-2 border-white/25 overflow-hidden bg-[#141422] flex items-center justify-center shrink-0 animate-spin-slow relative"
+                style={{ animationPlayState: isPlaying ? 'running' : 'paused' }}
+              >
+                {activeTrack.coverUrl ? (
+                  <>
+                    <img
+                      src={activeTrack.coverUrl}
+                      alt={activeTrack.title}
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute w-2.5 h-2.5 rounded-full bg-black border border-white/70" />
+                  </>
+                ) : (
+                  <Disc3 className="w-5 h-5 text-white" />
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => handleOpenTrackDetail(activeTrack)}
@@ -1846,7 +2259,27 @@ export function SoundsDiscoverView({
                   onChange={(e) => {
                     const t = Number(e.target.value);
                     setCurrentTimeSec(t);
-                    if (audioRef.current) {
+                    if (usingBufferRef.current && activeTrack?.audioUrl && isPlaying) {
+                      bufferPlayerRef.current.play({
+                        url: activeTrack.audioUrl,
+                        offsetSec: t,
+                        loop: false,
+                        volume,
+                        onEnded: () => {
+                          usingBufferRef.current = false;
+                          setIsPlaying(false);
+                          setCurrentTimeSec(0);
+                          clearMediaSession();
+                        },
+                        onFallback: () => {
+                          usingBufferRef.current = false;
+                          if (audioRef.current) {
+                            audioRef.current.currentTime = t;
+                            void audioRef.current.play().catch(() => {});
+                          }
+                        },
+                      });
+                    } else if (audioRef.current) {
                       audioRef.current.currentTime = t;
                     }
                   }}
@@ -1921,13 +2354,14 @@ export function SoundsDiscoverView({
           onClick={() => setDetailTrack(null)}
         >
           <div
+            data-testid="sound-detail-modal"
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-2xl max-h-[90vh] overflow-y-auto no-scrollbar rounded-t-3xl sm:rounded-3xl bg-[#12121C] border border-white/15 p-5 space-y-5 animate-slide-up"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3.5 min-w-0">
                 <div
-                  className="w-20 h-20 rounded-2xl overflow-hidden border border-white/15 flex items-center justify-center shrink-0"
+                  className="w-20 h-20 rounded-2xl overflow-hidden border border-white/15 flex items-center justify-center shrink-0 relative"
                   style={{
                     background:
                       VIBE_THEMES[effectiveDetailTrack.themeIndex % VIBE_THEMES.length]
@@ -1941,13 +2375,28 @@ export function SoundsDiscoverView({
                       className="w-full h-full object-cover"
                     />
                   ) : (
-                    <Disc3 className="w-9 h-9 text-white/85" />
+                    <Disc3
+                      className="w-9 h-9 text-white/85 animate-spin-slow"
+                      style={{
+                        animationPlayState:
+                          activeTrack?.id === effectiveDetailTrack.id && isPlaying
+                            ? 'running'
+                            : 'paused',
+                      }}
+                    />
                   )}
                 </div>
                 <div className="min-w-0 space-y-1">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-vybeCyan">
-                    {effectiveDetailTrack.genre}
-                    {effectiveDetailTrack.album ? ` · ${effectiveDetailTrack.album}` : ''}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-vybeCyan">
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-white border border-white/15">
+                      {effectiveDetailTrack.isOriginalSound ? 'Original Sound' : 'Vybe Studio'}
+                    </span>
+                    {!effectiveDetailTrack.isOriginalSound && (
+                      <span>
+                        {effectiveDetailTrack.genre}
+                        {effectiveDetailTrack.album ? ` · ${effectiveDetailTrack.album}` : ''}
+                      </span>
+                    )}
                   </div>
                   <h3 className="font-display font-extrabold text-lg text-white truncate">
                     {effectiveDetailTrack.title}
@@ -2052,6 +2501,7 @@ export function SoundsDiscoverView({
 
               <button
                 type="button"
+                data-testid="sound-detail-use-button"
                 onClick={() => handleTriggerUseSound(effectiveDetailTrack)}
                 disabled={!effectiveDetailTrack.allowReuse}
                 className="flex-1 min-h-[44px] px-4 py-2 rounded-xl vybe-gradient-bg hover:brightness-110 disabled:opacity-45 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer shadow-lg"
@@ -2120,7 +2570,7 @@ export function SoundsDiscoverView({
             )}
 
             {/* Videos Using This Sound */}
-            <div className="pt-2 border-t border-white/10 space-y-2.5">
+            <div className="pt-2 border-t border-white/10 space-y-2.5" data-testid="sound-detail-videos">
               <div className="flex items-center justify-between">
                 <h4 className="font-display font-bold text-xs uppercase tracking-wider text-zinc-300">
                   Videos Using This Sound ({detailVideos.length})

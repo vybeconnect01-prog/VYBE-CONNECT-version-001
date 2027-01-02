@@ -726,7 +726,7 @@ export function GoogleWorkspaceView({
         </div>
 
         {errorMsg && (
-          <div className="p-3.5 rounded-2xl bg-red-500/12 border border-red-500/35 text-xs text-red-200 flex items-center justify-between gap-3">
+          <div className="p-3.5 rounded-2xl bg-rose-950/75 border border-rose-400/45 text-xs text-rose-100 flex items-center justify-between gap-3">
             <span>{errorMsg}</span>
             <button
               type="button"
