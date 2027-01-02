@@ -83,6 +83,17 @@ export function formatFirebaseAuthError(
   const mode = options.mode ?? 'signin';
   const localIp = hostname ? isLocalIpAliasHost(hostname) : false;
 
+  if (err instanceof Error && err.message.includes('DB_TIMEOUT')) {
+    const nextStep = mode === 'signup' ? ' Your account may already exist, so use Sign In.' : '';
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isLocalIpAlias: localIp,
+      suggestedEmailFallback: false,
+      message: `Your phone's browser storage did not respond. Close Vybe Connect completely (including other tabs), reopen it and try again.${nextStep}`,
+    };
+  }
+
   if (code === 'auth/unauthorized-domain') {
     const projectId = firebaseConfig.projectId;
     const hostLabel = hostname || 'this domain';
