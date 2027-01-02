@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart2,
+  Captions,
   Check,
   ChevronDown,
   Coins,
@@ -143,6 +144,12 @@ interface CameraCreateStudioProps {
     isPrivate?: boolean;
     clientRequestId?: string;
     asDraft?: boolean;
+    subtitleDraft?: {
+      content: string;
+      fileName: string;
+      languageCode: string;
+      cueCount: number;
+    };
   }) => Promise<{ ok: boolean; error?: string } | void> | void;
 }
 
@@ -274,6 +281,13 @@ export function CameraCreateStudio({
   const [caption, setCaption] = useState(
     'Late night Nairobi vibes on VYBE CONNECT #VybeConnect #Amapiano'
   );
+  const [subtitleDraft, setSubtitleDraft] = useState<{
+    content: string;
+    fileName: string;
+    languageCode: string;
+    cueCount: number;
+  } | null>(null);
+  const [subtitleDraftError, setSubtitleDraftError] = useState<string | null>(null);
   const [textCardCopy, setTextCardCopy] = useState(
     'Drop your vibe today on VYBE CONNECT ✨'
   );
@@ -936,6 +950,7 @@ export function CameraCreateStudio({
       isPrivate: visibility === 'private',
       clientRequestId: clientRequestIdRef.current,
       asDraft,
+      subtitleDraft: kind === 'video' && subtitleDraft ? subtitleDraft : undefined,
     };
   };
 
@@ -1321,6 +1336,8 @@ export function CameraCreateStudio({
       } catch {
         // ignore
       }
+      setSubtitleDraft(null);
+      setSubtitleDraftError(null);
       clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     } finally {
       publishLockRef.current = false;
@@ -3001,6 +3018,74 @@ export function CameraCreateStudio({
                 <ImagePlus className="w-4 h-4 text-vybeCyan" />
                 <span>Select Photo or Video (Uploads Automatically)</span>
               </button>
+
+              {capturedKind === 'video' && (
+                <div className="rounded-xl bg-card border border-white/10 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Captions className="w-4 h-4 text-vybeCyan shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white">Subtitles (Optional)</div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          Upload .SRT or .VTT captions, or leave blank for auto-captions.
+                        </div>
+                      </div>
+                    </div>
+                    <label className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-white cursor-pointer shrink-0">
+                      {subtitleDraft ? 'Replace' : 'Upload'}
+                      <input
+                        type="file"
+                        accept=".srt,.vtt,text/vtt,application/x-subrip"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setSubtitleDraftError(null);
+                          if (file.size > 512 * 1024) {
+                            setSubtitleDraftError('Subtitle file must be under 512 KB.');
+                            return;
+                          }
+                          try {
+                            const content = await file.text();
+                            const { parseSubtitles } = await import('../utils/subtitles');
+                            const parsed = parseSubtitles(content);
+                            if (!parsed.ok) {
+                              setSubtitleDraftError(parsed.error || 'Invalid SRT/WebVTT file.');
+                              return;
+                            }
+                            setSubtitleDraft({
+                              content,
+                              fileName: file.name,
+                              languageCode: 'en',
+                              cueCount: parsed.cues.length,
+                            });
+                          } catch {
+                            setSubtitleDraftError('Could not read subtitle file.');
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {subtitleDraft && (
+                    <div className="flex items-center justify-between text-[11px] text-vybeCyan bg-vybeCyan/10 border border-vybeCyan/25 rounded-lg px-2.5 py-1.5">
+                      <span className="truncate">
+                        {subtitleDraft.fileName} ({subtitleDraft.cueCount} cues)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSubtitleDraft(null)}
+                        className="text-zinc-300 hover:text-white font-semibold ml-2 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                  {subtitleDraftError && (
+                    <p className="text-[11px] text-amber-300/90">{subtitleDraftError}</p>
+                  )}
+                </div>
+              )}
 
               <label className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-card border border-white/10 text-xs cursor-pointer">
                 <div className="min-w-0">

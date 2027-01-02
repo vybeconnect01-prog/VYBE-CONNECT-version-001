@@ -273,19 +273,37 @@ self.addEventListener('push', (event) => {
     if (oldest) seenPushTags.delete(oldest);
   }
 
+  const rawKind = String(data.category || data.kind || '').toLowerCase();
+  const vibratePattern =
+    rawKind === 'incoming_video_call' || rawKind === 'incoming_voice_call' || rawKind === 'call'
+      ? [420, 260, 420, 700]
+      : rawKind === 'virtual_gift' || rawKind === 'gift'
+        ? [100, 80, 100]
+        : rawKind === 'live_invite' || rawKind === 'live'
+          ? [90, 70, 90, 70, 110]
+          : rawKind === 'wallet_transaction' || rawKind === 'wallet'
+            ? [60, 70, 60]
+            : rawKind === 'system_announcement' || rawKind === 'system'
+              ? [160, 80, 90, 80, 160]
+              : rawKind === 'new_follower' || rawKind === 'follow'
+                ? [100, 80, 100]
+                : [90];
+
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
-      icon: '/pwa-192x192.png?v=2',
-      badge: '/pwa-96x96.png?v=2',
+      icon: '/pwa-192x192.png?v=3',
+      badge: '/pwa-96x96.png?v=3',
       tag,
       renotify: false,
+      vibrate: vibratePattern,
       data: {
         threadId: target.threadId,
         deepLink: target.deepLink,
         postId: target.postId,
         profileHandle: target.profileHandle,
         url: target.url,
+        category: rawKind || 'direct_message',
       },
     })
   );

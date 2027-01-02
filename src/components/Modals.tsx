@@ -33,6 +33,8 @@ import {
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
+import { CommentTranslateControl } from './CommentTranslateControl';
+import { SUBSTANCE_REPORT_REASONS } from '../data/substanceSafety';
 import { VybeLogo } from './VybeLogo';
 import {
   getCurrentAuthHostname,
@@ -357,9 +359,12 @@ export function CommentsDrawer({
               </div>
             </div>
           ) : (
-            <p className={`${isReply ? 'text-[11px]' : 'text-xs'} text-white mt-0.5 leading-relaxed break-words`}>
-              {c.text}
-            </p>
+            <>
+              <p className={`${isReply ? 'text-[11px]' : 'text-xs'} text-white mt-0.5 leading-relaxed break-words`}>
+                {c.text}
+              </p>
+              <CommentTranslateControl commentId={c.id} text={c.text} compact={isReply} />
+            </>
           )}
 
           {!isEditing && (
@@ -2670,6 +2675,7 @@ export function ReportModal({ target, onClose, onSubmit }: ReportModalProps) {
     'Fraud, scam, or payment manipulation',
     'Copyright or intellectual property infringement',
     'Underage / unsafe content violation',
+    ...SUBSTANCE_REPORT_REASONS,
     'Spam or artificial engagement',
   ];
 

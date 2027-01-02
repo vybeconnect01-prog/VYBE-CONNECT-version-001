@@ -47,6 +47,7 @@ import {
 } from './server/antiBot';
 import {
   enqueueVideoRenditionLadder,
+  extractMonoAudioForSubtitles,
   processPrivateVideo,
   processUploadedVideo,
   resolveInsideDirectory,
@@ -256,6 +257,15 @@ import {
   verifyLedgerAndAuditIntegrity,
   verifySecurityPinHash,
   verifyUserTotpOrRecovery,
+  getCachedTranslation,
+  saveCachedTranslation,
+  listVideoSubtitleTracks,
+  getVideoSubtitleTrack,
+  upsertVideoSubtitleTrack,
+  getLatestSubtitleJob,
+  enqueueSubtitleJob,
+  updateSubtitleJobStatus,
+  getSocialPostOwnerAndMedia,
   type DirectMessageStatusUpdate,
   type DirectMessageType,
   type ServerDirectMessageRecord,
@@ -322,6 +332,20 @@ import {
   buildOfficialVybePlusPlans,
 } from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
+import {
+  getLanguageEntry,
+  normalizeLanguageCode,
+} from './src/data/languageCatalogue';
+import {
+  cuesToWebVtt,
+  parseSubtitles,
+} from './src/utils/subtitles';
+import {
+  getLanguageCatalogueWithCapabilities,
+  getSpeechToTextProvider,
+  getTranslationProvider,
+  translateTextDeduplicated,
+} from './server/translationService';
 import {
   AdminFinancialRangePreset,
   CallMode,
@@ -11224,6 +11248,455 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       res.json({ ok: true, subscription: result.state });
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Global Translation & Automatic Video Subtitles API
+  // -------------------------------------------------------------------------
+
+  const activeSubtitleVideoJobs = new Set<string>();
+  const ALLOWED_REMOTE_SUBTITLE_HOSTS = new Set([
+    'firebasestorage.googleapis.com',
+    'storage.googleapis.com',
+  ]);
+  const MAX_REMOTE_SUBTITLE_VIDEO_BYTES = 40 * 1024 * 1024; // 40 MB safety cap
+
+  const resolveVideoFileForSubtitleExtraction = async (
+    mediaUrlRaw: string | null | undefined
+  ): Promise<{ filePath: string; isTemp: boolean } | null> => {
+    const raw = String(mediaUrlRaw || '').trim();
+    if (!raw) return null;
+
+    // Case 1: Local uploads path (/uploads/...)
+    if (raw.startsWith('/uploads/')) {
+      try {
+        const relativePart = raw.slice('/uploads/'.length).split('?')[0];
+        if (!relativePart || relativePart.includes('..')) return null;
+        const localPath = resolveInsideDirectory(uploadsDir, relativePart);
+        if (localPath && fs.existsSync(localPath)) {
+          return { filePath: localPath, isTemp: false };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+
+    // Case 2: Trusted Firebase Storage HTTPS URL (download to temp dir, remove in finally)
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' || !ALLOWED_REMOTE_SUBTITLE_HOSTS.has(parsed.hostname)) {
+        return null;
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const response = await fetch(parsed.toString(), { signal: controller.signal });
+        if (!response.ok) return null;
+        const contentLength = Number(response.headers.get('content-length') || 0);
+        if (contentLength > MAX_REMOTE_SUBTITLE_VIDEO_BYTES) return null;
+        const arrayBuf = await response.arrayBuffer();
+        if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_REMOTE_SUBTITLE_VIDEO_BYTES) {
+          return null;
+        }
+        const tmpDir = path.join(uploadsDir, '.subtitle_tmp');
+        fs.mkdirSync(tmpDir, { recursive: true });
+        const tempFile = resolveInsideDirectory(
+          tmpDir,
+          `remote_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`
+        );
+        if (!tempFile) return null;
+        fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
+        return { filePath: tempFile, isTemp: true };
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      return null;
+    }
+  };
+
+  app.get('/api/languages', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      ...getLanguageCatalogueWithCapabilities(),
+    });
+  });
+
+  app.post(
+    '/api/translate/comment',
+    createRateLimiter(30, 60_000),
+    async (req: Request, res: Response) => {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const rawTarget = typeof req.body?.targetLanguage === 'string' ? req.body.targetLanguage.trim() : '';
+      const sourceHint =
+        typeof req.body?.sourceLanguageHint === 'string' && req.body.sourceLanguageHint.trim()
+          ? req.body.sourceLanguageHint.trim()
+          : null;
+
+      if (!text) {
+        res.status(400).json({ ok: false, errorCode: 'invalid_input', error: 'Comment text is required.' });
+        return;
+      }
+      const normalizedTarget = normalizeLanguageCode(rawTarget);
+      if (!normalizedTarget) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawTarget || 'unknown'}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const result = await translateTextDeduplicated({
+        text,
+        targetLanguageCode: normalizedTarget,
+        sourceLanguageHint: sourceHint,
+        readCache: (cacheKey) => {
+          const hit = getCachedTranslation(cacheKey);
+          if (!hit) return null;
+          return {
+            ok: true,
+            translatedText: hit.translatedText,
+            sourceLanguageCode: hit.sourceLanguageCode,
+            sourceLanguageName: hit.sourceLanguageName,
+            targetLanguageCode: hit.targetLanguageCode,
+            targetLanguageName: hit.targetLanguageName,
+            provider: hit.providerId,
+            cached: true,
+            sameLanguage: hit.sameLanguage,
+            supportStatus: hit.supportStatus,
+          };
+        },
+        writeCache: (cacheKey, entry) => {
+          if (!entry.ok || !entry.translatedText) return;
+          saveCachedTranslation({
+            cacheKey,
+            providerId: entry.provider,
+            sourceLanguageCode: entry.sourceLanguageCode || 'auto',
+            sourceLanguageName: entry.sourceLanguageName || entry.sourceLanguageCode || 'Unknown',
+            targetLanguageCode: entry.targetLanguageCode || normalizedTarget,
+            targetLanguageName: entry.targetLanguageName || normalizedTarget,
+            translatedText: entry.translatedText,
+            sameLanguage: entry.sameLanguage,
+            supportStatus: entry.supportStatus,
+          });
+        },
+      });
+
+      if (!result.ok) {
+        const status =
+          result.errorCode === 'unsupported_language'
+            ? 422
+            : result.errorCode === 'provider_unconfigured'
+              ? 503
+              : result.errorCode === 'invalid_input'
+                ? 400
+                : 502;
+        res.status(status).json(result);
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  app.get('/api/videos/:videoId/subtitles', (req: Request, res: Response) => {
+    const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+    if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+      res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+      return;
+    }
+    const tracks = listVideoSubtitleTracks(videoId);
+    const latestJob = getLatestSubtitleJob(videoId);
+    res.json({
+      ok: true,
+      videoId,
+      tracks,
+      latestJob,
+      asrConfigured: getSpeechToTextProvider().isConfigured(),
+      translationConfigured: getTranslationProvider().isConfigured(),
+    });
+  });
+
+  app.post(
+    '/api/videos/:videoId/subtitles/upload',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const postMeta = getSocialPostOwnerAndMedia(videoId);
+      const isAdmin = Boolean(
+        req.authUser?.emailVerified && req.authUser?.email?.toLowerCase() === ADMIN_EMAIL
+      );
+      if (postMeta && postMeta.authorUid !== uid && !isAdmin) {
+        res.status(403).json({ ok: false, error: 'Only the video creator can upload subtitles for this post.' });
+        return;
+      }
+
+      const rawContent = typeof req.body?.content === 'string' ? req.body.content : '';
+      const rawLang = typeof req.body?.languageCode === 'string' ? req.body.languageCode : 'en';
+      const normalizedLang = normalizeLanguageCode(rawLang);
+      if (!normalizedLang) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawLang}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const parsed = parseSubtitles(rawContent);
+      if (!parsed.ok) {
+        res.status(400).json({ ok: false, error: parsed.error || 'Invalid SRT/WebVTT subtitle file.' });
+        return;
+      }
+
+      const entry = getLanguageEntry(normalizedLang);
+      const vttContent = cuesToWebVtt(parsed.cues);
+      const track = upsertVideoSubtitleTrack({
+        videoId,
+        languageCode: normalizedLang,
+        languageName: entry?.name || normalizedLang,
+        sourceType: 'creator',
+        sourceLanguageCode: normalizedLang,
+        isOriginal: true,
+        cues: parsed.cues,
+        vttContent,
+        provider: 'creator-upload',
+        createdByUid: uid,
+      });
+
+      res.status(201).json({
+        ok: true,
+        detectedFormat: parsed.detectedFormat,
+        track,
+      });
+    }
+  );
+
+  app.post(
+    '/api/videos/:videoId/subtitles/generate',
+    createRateLimiter(10, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const asr = getSpeechToTextProvider();
+      if (!asr.isConfigured()) {
+        res.status(503).json({
+          ok: false,
+          errorCode: 'provider_unconfigured',
+          error: 'Automatic subtitle generation is temporarily unavailable on the server.',
+        });
+        return;
+      }
+
+      const rawHint =
+        typeof req.body?.languageHint === 'string' && req.body.languageHint.trim()
+          ? req.body.languageHint.trim()
+          : 'auto';
+      if (rawHint !== 'auto') {
+        const normHint = normalizeLanguageCode(rawHint);
+        if (!normHint || asr.supportsLanguage(normHint) === 'unsupported') {
+          res.status(422).json({
+            ok: false,
+            errorCode: 'unsupported_language',
+            error: `Speech recognition for "${rawHint}" is not supported.`,
+          });
+          return;
+        }
+      }
+
+      if (activeSubtitleVideoJobs.has(videoId)) {
+        const existingJob = getLatestSubtitleJob(videoId);
+        res.status(202).json({ ok: true, alreadyRunning: true, job: existingJob });
+        return;
+      }
+
+      const postMeta = getSocialPostOwnerAndMedia(videoId);
+      const providedMediaUrl =
+        typeof req.body?.mediaUrl === 'string' && req.body.mediaUrl.trim()
+          ? req.body.mediaUrl.trim()
+          : null;
+      const targetMediaUrl = postMeta?.mediaUrl || providedMediaUrl;
+      if (!targetMediaUrl) {
+        res.status(404).json({ ok: false, error: 'Video media source could not be found for subtitle generation.' });
+        return;
+      }
+
+      const durationSec = Number(req.body?.durationSec) || undefined;
+      const job = enqueueSubtitleJob({ videoId, requestedByUid: uid, languageHint: rawHint });
+      activeSubtitleVideoJobs.add(videoId);
+
+      // Process asynchronously so uploads and video playback stay completely responsive.
+      setImmediate(async () => {
+        let resolved: { filePath: string; isTemp: boolean } | null = null;
+        try {
+          updateSubtitleJobStatus({ jobId: job.id, status: 'processing' });
+          resolved = await resolveVideoFileForSubtitleExtraction(targetMediaUrl);
+          if (!resolved) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: 'Source video could not be accessed for audio extraction.',
+            });
+            return;
+          }
+
+          const extracted = await extractMonoAudioForSubtitles({
+            videoFilePath: resolved.filePath,
+            maxDurationSec: 180,
+          });
+          if (!extracted.ok || !extracted.audioBuffer) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: extracted.error || 'Could not extract audio track.',
+            });
+            return;
+          }
+
+          const result = await asr.transcribeAudioToCues({
+            audioBuffer: extracted.audioBuffer,
+            mimeType: extracted.mimeType || 'audio/mp3',
+            durationSec,
+            languageHint: rawHint === 'auto' ? null : rawHint,
+          });
+
+          if (!result.ok || !result.cues || result.cues.length === 0) {
+            updateSubtitleJobStatus({
+              jobId: job.id,
+              status: 'failed',
+              errorMessage: result.error || 'No spoken dialogue detected.',
+            });
+            return;
+          }
+
+          const langCode = result.detectedLanguageCode || 'en';
+          upsertVideoSubtitleTrack({
+            videoId,
+            languageCode: langCode,
+            languageName: result.detectedLanguageName,
+            sourceType: 'auto',
+            sourceLanguageCode: langCode,
+            isOriginal: true,
+            cues: result.cues,
+            vttContent: cuesToWebVtt(result.cues),
+            provider: result.provider,
+            createdByUid: uid,
+          });
+
+          updateSubtitleJobStatus({
+            jobId: job.id,
+            status: 'ready',
+            detectedLanguageCode: langCode,
+            errorMessage: null,
+          });
+        } catch (err) {
+          updateSubtitleJobStatus({
+            jobId: job.id,
+            status: 'failed',
+            errorMessage: err instanceof Error ? err.message.slice(0, 180) : 'Subtitle job failed.',
+          });
+        } finally {
+          if (resolved?.isTemp && resolved.filePath) {
+            try {
+              if (fs.existsSync(resolved.filePath)) fs.unlinkSync(resolved.filePath);
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+          activeSubtitleVideoJobs.delete(videoId);
+        }
+      });
+
+      res.status(202).json({ ok: true, job });
+    }
+  );
+
+  app.post(
+    '/api/videos/:videoId/subtitles/translate',
+    createRateLimiter(20, 60_000),
+    async (req: Request, res: Response) => {
+      const videoId = String(req.params.videoId || '').trim().slice(0, 128);
+      if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
+        res.status(400).json({ ok: false, error: 'Invalid videoId.' });
+        return;
+      }
+      const rawTarget = typeof req.body?.targetLanguage === 'string' ? req.body.targetLanguage.trim() : '';
+      const targetLang = normalizeLanguageCode(rawTarget);
+      if (!targetLang) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'unsupported_language',
+          error: `Language "${rawTarget || 'unknown'}" is not in the supported 100-language catalogue.`,
+        });
+        return;
+      }
+
+      const existing = getVideoSubtitleTrack(videoId, targetLang);
+      if (existing) {
+        res.json({ ok: true, cached: true, track: existing });
+        return;
+      }
+
+      const allTracks = listVideoSubtitleTracks(videoId);
+      const original = allTracks.find((t) => t.isOriginal) || allTracks[0];
+      if (!original || original.cues.length === 0) {
+        res.status(404).json({ ok: false, error: 'No base subtitle track is available to translate yet.' });
+        return;
+      }
+
+      const provider = getTranslationProvider();
+      const translated = await provider.translateCues({
+        cues: original.cues,
+        sourceLanguageCode: original.languageCode,
+        targetLanguageCode: targetLang,
+      });
+
+      if (!translated.ok || !translated.cues) {
+        const status =
+          translated.errorCode === 'unsupported_language'
+            ? 422
+            : translated.errorCode === 'provider_unconfigured'
+              ? 503
+              : 502;
+        res.status(status).json(translated);
+        return;
+      }
+
+      const targetEntry = getLanguageEntry(targetLang);
+      const saved = upsertVideoSubtitleTrack({
+        videoId,
+        languageCode: targetLang,
+        languageName: targetEntry?.name || targetLang,
+        sourceType: 'translated',
+        sourceLanguageCode: original.languageCode,
+        isOriginal: false,
+        cues: translated.cues,
+        vttContent: cuesToWebVtt(translated.cues),
+        provider: translated.provider,
+      });
+
+      res.json({ ok: true, cached: false, track: saved });
     }
   );
 

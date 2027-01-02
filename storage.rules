@@ -35,7 +35,8 @@ service firebase.storage {
         'artwork',
         'models3d',
         'documents',
-        'statuses'
+        'statuses',
+        'subtitles'
       ];
     }
 
@@ -56,6 +57,11 @@ service firebase.storage {
           request.resource.contentType.matches('^video/.*') ||
           request.resource.contentType.matches('^audio/.*')
         )) ||
+        (folder == 'subtitles' && request.resource.contentType in [
+          'text/vtt',
+          'application/x-subrip',
+          'text/plain'
+        ]) ||
         (folder == 'models3d' && (
           request.resource.contentType.matches('^model/gltf.*') ||
           request.resource.contentType == 'application/octet-stream'
@@ -83,9 +89,11 @@ service firebase.storage {
             ? 500 * 1024 * 1024
             : folder == 'statuses'
               ? 50 * 1024 * 1024
-              : (folder in ['avatars', 'covers', 'thumbnails'])
-                ? 10 * 1024 * 1024
-                : 25 * 1024 * 1024
+              : folder == 'subtitles'
+                ? 512 * 1024
+                : (folder in ['avatars', 'covers', 'thumbnails'])
+                  ? 10 * 1024 * 1024
+                  : 25 * 1024 * 1024
         );
     }
 

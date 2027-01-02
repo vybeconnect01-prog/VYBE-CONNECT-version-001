@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Bell,
+  BellOff,
   Camera,
   Check,
   CheckCheck,
@@ -49,6 +50,8 @@ import {
   Sparkles,
   Wallet,
 } from 'lucide-react';
+import { notificationFeedback } from '../lib/notificationFeedback';
+import { useNotificationPreferences } from '../hooks/useNotificationPreferences';
 import { VerifiedBadge } from './VerifiedBadge';
 import { UserAvatar } from './UserAvatar';
 import { subscribeLivePeerAvatar } from '../lib/avatarRegistry';
@@ -773,8 +776,14 @@ export function InboxView({
     setDrawerMode(requestedDrawerMode.mode);
   }, [requestedDrawerMode?.seq, requestedDrawerMode?.mode, requestedThreadTarget?.threadId]);
 
+  const { prefs: notifPrefs, toggleConversationMute } = useNotificationPreferences();
+
   useEffect(() => {
     onActiveThreadChange?.(selectedThreadId);
+    notificationFeedback.setActiveConversationThread(selectedThreadId);
+    return () => {
+      notificationFeedback.setActiveConversationThread(null);
+    };
   }, [selectedThreadId, onActiveThreadChange]);
 
   useEffect(() => {
@@ -2839,6 +2848,35 @@ export function InboxView({
                 </>
               )}
 
+              <button
+                type="button"
+                onClick={() => {
+                  const isMuted = Boolean(notifPrefs.mutedConversations[activeThread.id]);
+                  void toggleConversationMute(activeThread.id, !isMuted);
+                }}
+                aria-label={
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? `Unmute ${activeThread.handle}`
+                    : `Mute ${activeThread.handle}`
+                }
+                title={
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? 'Unmute conversation notifications'
+                    : 'Mute conversation notifications'
+                }
+                data-testid="chat-mute-conversation-btn"
+                className={`w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer transition ${
+                  notifPrefs.mutedConversations[activeThread.id]
+                    ? 'text-amber-300'
+                    : 'text-zinc-400 hover:text-vybeCyan'
+                }`}
+              >
+                {notifPrefs.mutedConversations[activeThread.id] ? (
+                  <BellOff className="w-4 h-4" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => onReportThread(activeThread.handle)}

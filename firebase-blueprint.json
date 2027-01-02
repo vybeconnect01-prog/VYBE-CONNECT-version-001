@@ -520,6 +520,20 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "soundId", "title", "createdAt"]
+    },
+    "UserLanguagePreferences": {
+      "title": "UserLanguagePreferences",
+      "description": "Owner-only global translation and subtitle display preferences across the 100-language catalogue.",
+      "type": "object",
+      "properties": {
+        "preferredLanguage": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "originalLanguage": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "autoTranslateComments": { "type": "boolean" },
+        "autoTranslateSubtitles": { "type": "boolean" },
+        "defaultSubtitlesOn": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["preferredLanguage", "originalLanguage", "autoTranslateComments", "autoTranslateSubtitles", "defaultSubtitlesOn"]
     }
   },
   "firestore": {
@@ -634,6 +648,10 @@
     "/statuses/{statusId}": {
       "schema": { "$ref": "#/entities/StatusUpdate" },
       "description": "Ephemeral 24-hour photo, video, audio, and text status updates."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/UserLanguagePreferences" },
+      "description": "Owner-only global language, comment translation, and subtitle preferences."
     }
   }
 }

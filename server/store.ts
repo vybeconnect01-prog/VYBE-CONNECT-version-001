@@ -36,6 +36,16 @@ import {
   buildStorageCapacityPlan,
 } from '../src/lib/storageCapacity';
 import {
+  type SubtitleCue,
+  type SubtitleTrackPayload,
+  cuesToWebVtt,
+  sanitizeCueText,
+} from '../src/utils/subtitles';
+import {
+  getLanguageEntry,
+  normalizeLanguageCode,
+} from '../src/data/languageCatalogue';
+import {
   OFFICIAL_VYBE_EMAIL,
   OFFICIAL_VYBE_HANDLE,
   OFFICIAL_VYBE_NAME,
@@ -16995,6 +17005,533 @@ export function reviewImpersonationAccount(params: {
     overview: getAdminImpersonationOverview(),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Global Translation Cache, Video Subtitle Tracks & Async Subtitle Jobs
+// ---------------------------------------------------------------------------
+
+export interface CachedTranslationRecord {
+  cacheKey: string;
+  providerId: string;
+  sourceLanguageCode: string;
+  sourceLanguageName: string;
+  targetLanguageCode: string;
+  targetLanguageName: string;
+  translatedText: string;
+  sameLanguage: boolean;
+  supportStatus: 'verified' | 'experimental' | 'unsupported';
+  createdAt: string;
+}
+
+export interface SubtitleJobRecord {
+  id: string;
+  videoId: string;
+  requestedByUid: string;
+  languageHint: string;
+  status: 'queued' | 'processing' | 'ready' | 'failed';
+  detectedLanguageCode?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getCachedTranslation(cacheKey: string): CachedTranslationRecord | null {
+  const cleanKey = String(cacheKey || '').trim();
+  if (!cleanKey) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM translation_cache WHERE cache_key = ? LIMIT 1')
+    .get(cleanKey) as SqlRow | undefined;
+  if (!row) return null;
+  const rawStatus = String(row.support_status || 'verified');
+  const supportStatus: CachedTranslationRecord['supportStatus'] =
+    rawStatus === 'experimental' || rawStatus === 'unsupported' ? rawStatus : 'verified';
+  return {
+    cacheKey: String(row.cache_key),
+    providerId: String(row.provider_id),
+    sourceLanguageCode: String(row.source_language_code),
+    sourceLanguageName: String(row.source_language_name),
+    targetLanguageCode: String(row.target_language_code),
+    targetLanguageName: String(row.target_language_name),
+    translatedText: String(row.translated_text),
+    sameLanguage: Number(row.same_language || 0) === 1,
+    supportStatus,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function saveCachedTranslation(entry: {
+  cacheKey: string;
+  providerId: string;
+  sourceLanguageCode: string;
+  sourceLanguageName: string;
+  targetLanguageCode: string;
+  targetLanguageName: string;
+  translatedText: string;
+  sameLanguage?: boolean;
+  supportStatus?: 'verified' | 'experimental' | 'unsupported';
+}): void {
+  const cleanKey = String(entry.cacheKey || '').trim();
+  if (!cleanKey || !entry.translatedText) return;
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO translation_cache (
+       cache_key, provider_id, source_language_code, source_language_name,
+       target_language_code, target_language_name, translated_text,
+       same_language, support_status, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       translated_text = excluded.translated_text,
+       same_language = excluded.same_language,
+       support_status = excluded.support_status,
+       created_at = excluded.created_at`
+  ).run(
+    cleanKey,
+    String(entry.providerId || 'gemini-helium'),
+    String(entry.sourceLanguageCode || 'auto'),
+    String(entry.sourceLanguageName || entry.sourceLanguageCode || 'Unknown'),
+    String(entry.targetLanguageCode || 'en'),
+    String(entry.targetLanguageName || entry.targetLanguageCode || 'English'),
+    String(entry.translatedText),
+    entry.sameLanguage ? 1 : 0,
+    entry.supportStatus || 'verified',
+    now
+  );
+}
+
+function rowToSubtitleTrack(row: SqlRow): SubtitleTrackPayload {
+  let cues: SubtitleCue[] = [];
+  try {
+    const parsed = JSON.parse(String(row.cues_json || '[]'));
+    if (Array.isArray(parsed)) {
+      cues = parsed
+        .filter((c) => c && Number.isFinite(Number(c.startSec)) && Number.isFinite(Number(c.endSec)))
+        .map((c, idx) => ({
+          index: Number.isFinite(Number(c.index)) ? Number(c.index) : idx + 1,
+          startSec: Number(c.startSec),
+          endSec: Number(c.endSec),
+          text: sanitizeCueText(String(c.text || '')),
+        }))
+        .filter((c) => c.text.length > 0);
+    }
+  } catch {
+    cues = [];
+  }
+  const sourceTypeRaw = String(row.source_type || 'auto');
+  const sourceType: SubtitleTrackPayload['sourceType'] =
+    sourceTypeRaw === 'creator' || sourceTypeRaw === 'translated' ? sourceTypeRaw : 'auto';
+  return {
+    id: String(row.id),
+    videoId: String(row.video_id),
+    languageCode: String(row.language_code),
+    languageName: String(row.language_name),
+    sourceType,
+    sourceLanguageCode: row.source_language_code ? String(row.source_language_code) : undefined,
+    isOriginal: Number(row.is_original || 0) === 1,
+    format: 'vtt',
+    cues,
+    vttContent: String(row.vtt_content || cuesToWebVtt(cues)),
+    provider: row.provider ? String(row.provider) : undefined,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function listVideoSubtitleTracks(videoId: string): SubtitleTrackPayload[] {
+  const cleanVideoId = String(videoId || '').trim();
+  if (!cleanVideoId) return [];
+  const db = getSqlDb();
+  const rows = db
+    .prepare(
+      `SELECT * FROM video_subtitle_tracks
+       WHERE video_id = ?
+       ORDER BY is_original DESC, language_code ASC`
+    )
+    .all(cleanVideoId) as SqlRow[];
+  return rows.map(rowToSubtitleTrack);
+}
+
+export function getVideoSubtitleTrack(
+  videoId: string,
+  languageCode: string,
+  isOriginal?: boolean
+): SubtitleTrackPayload | null {
+  const cleanVideoId = String(videoId || '').trim();
+  const normLang = normalizeLanguageCode(languageCode) || String(languageCode || '').trim();
+  if (!cleanVideoId || !normLang) return null;
+  const db = getSqlDb();
+  const row =
+    typeof isOriginal === 'boolean'
+      ? (db
+          .prepare(
+            `SELECT * FROM video_subtitle_tracks
+             WHERE video_id = ? AND language_code = ? AND is_original = ?
+             LIMIT 1`
+          )
+          .get(cleanVideoId, normLang, isOriginal ? 1 : 0) as SqlRow | undefined)
+      : (db
+          .prepare(
+            `SELECT * FROM video_subtitle_tracks
+             WHERE video_id = ? AND language_code = ?
+             ORDER BY is_original DESC
+             LIMIT 1`
+          )
+          .get(cleanVideoId, normLang) as SqlRow | undefined);
+  return row ? rowToSubtitleTrack(row) : null;
+}
+
+export function upsertVideoSubtitleTrack(params: {
+  videoId: string;
+  languageCode: string;
+  languageName?: string;
+  sourceType: 'auto' | 'creator' | 'translated';
+  sourceLanguageCode?: string | null;
+  isOriginal: boolean;
+  cues: SubtitleCue[];
+  vttContent?: string;
+  provider?: string;
+  createdByUid?: string | null;
+}): SubtitleTrackPayload {
+  const cleanVideoId = String(params.videoId || '').trim();
+  const normLang = normalizeLanguageCode(params.languageCode) || 'en';
+  const langEntry = getLanguageEntry(normLang);
+  const langName = params.languageName || langEntry?.name || normLang;
+  const sanitizedCues: SubtitleCue[] = params.cues
+    .map((c, idx) => ({
+      index: idx + 1,
+      startSec: Math.max(0, Math.round(Number(c.startSec) * 1000) / 1000),
+      endSec: Math.max(
+        Math.round(Number(c.startSec) * 1000) / 1000 + 0.2,
+        Math.round(Number(c.endSec) * 1000) / 1000
+      ),
+      text: sanitizeCueText(c.text),
+    }))
+    .filter((c) => c.text.length > 0);
+  const vttContent = params.vttContent ? String(params.vttContent) : cuesToWebVtt(sanitizedCues);
+  const id = `sub_${crypto.createHash('sha256').update(`${cleanVideoId}|${normLang}|${params.isOriginal ? 1 : 0}`).digest('hex').slice(0, 20)}`;
+  const now = new Date().toISOString();
+  const db = getSqlDb();
+
+  db.prepare(
+    `INSERT INTO video_subtitle_tracks (
+       id, video_id, language_code, language_name, source_type,
+       source_language_code, is_original, cues_json, vtt_content,
+       provider, created_by_uid, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(video_id, language_code, is_original) DO UPDATE SET
+       language_name = excluded.language_name,
+       source_type = excluded.source_type,
+       source_language_code = excluded.source_language_code,
+       cues_json = excluded.cues_json,
+       vtt_content = excluded.vtt_content,
+       provider = excluded.provider,
+       created_by_uid = excluded.created_by_uid,
+       updated_at = excluded.updated_at`
+  ).run(
+    id,
+    cleanVideoId,
+    normLang,
+    langName,
+    params.sourceType,
+    params.sourceLanguageCode || null,
+    params.isOriginal ? 1 : 0,
+    JSON.stringify(sanitizedCues),
+    vttContent,
+    String(params.provider || ''),
+    params.createdByUid || null,
+    now
+  );
+
+  return {
+    id,
+    videoId: cleanVideoId,
+    languageCode: normLang,
+    languageName: langName,
+    sourceType: params.sourceType,
+    sourceLanguageCode: params.sourceLanguageCode || undefined,
+    isOriginal: params.isOriginal,
+    format: 'vtt',
+    cues: sanitizedCues,
+    vttContent,
+    provider: params.provider || undefined,
+    updatedAt: now,
+  };
+}
+
+function rowToSubtitleJob(row: SqlRow): SubtitleJobRecord {
+  const rawStatus = String(row.status || 'queued');
+  const status: SubtitleJobRecord['status'] =
+    rawStatus === 'processing' || rawStatus === 'ready' || rawStatus === 'failed'
+      ? rawStatus
+      : 'queued';
+  return {
+    id: String(row.id),
+    videoId: String(row.video_id),
+    requestedByUid: String(row.requested_by_uid),
+    languageHint: String(row.language_hint || 'auto'),
+    status,
+    detectedLanguageCode: row.detected_language_code ? String(row.detected_language_code) : null,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function getLatestSubtitleJob(videoId: string): SubtitleJobRecord | null {
+  const cleanVideoId = String(videoId || '').trim();
+  if (!cleanVideoId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare(
+      `SELECT * FROM subtitle_jobs
+       WHERE video_id = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .get(cleanVideoId) as SqlRow | undefined;
+  return row ? rowToSubtitleJob(row) : null;
+}
+
+export function enqueueSubtitleJob(params: {
+  videoId: string;
+  requestedByUid: string;
+  languageHint?: string;
+}): SubtitleJobRecord {
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  const id = `subjob_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const cleanHint =
+    params.languageHint && params.languageHint !== 'auto'
+      ? normalizeLanguageCode(params.languageHint) || 'auto'
+      : 'auto';
+  db.prepare(
+    `INSERT INTO subtitle_jobs (
+       id, video_id, requested_by_uid, language_hint, status,
+       detected_language_code, error_message, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, 'queued', NULL, NULL, ?, ?)`
+  ).run(
+    id,
+    String(params.videoId || '').trim(),
+    String(params.requestedByUid || '').trim(),
+    cleanHint,
+    now,
+    now
+  );
+  return {
+    id,
+    videoId: String(params.videoId || '').trim(),
+    requestedByUid: String(params.requestedByUid || '').trim(),
+    languageHint: cleanHint,
+    status: 'queued',
+    detectedLanguageCode: null,
+    errorMessage: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function updateSubtitleJobStatus(params: {
+  jobId: string;
+  status: SubtitleJobRecord['status'];
+  detectedLanguageCode?: string | null;
+  errorMessage?: string | null;
+}): void {
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE subtitle_jobs
+     SET status = ?,
+         detected_language_code = COALESCE(?, detected_language_code),
+         error_message = ?,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(
+    params.status,
+    params.detectedLanguageCode || null,
+    params.errorMessage ? String(params.errorMessage).slice(0, 260) : null,
+    now,
+    String(params.jobId || '').trim()
+  );
+}
+
+export function getSocialPostOwnerAndMedia(videoId: string): {
+  id: string;
+  authorUid: string;
+  mediaUrl: string | null;
+  mediaType: string | null;
+} | null {
+  const cleanId = String(videoId || '').trim();
+  if (!cleanId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT id, author_uid, media_url, media_type FROM social_posts WHERE id = ? LIMIT 1')
+    .get(cleanId) as SqlRow | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    authorUid: String(row.author_uid),
+    mediaUrl: row.media_url ? String(row.media_url) : null,
+    mediaType: row.media_type ? String(row.media_type) : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Visual Media Safety Scans (Blood / Graphic Injury Detection & Review)
+// ---------------------------------------------------------------------------
+
+export interface MediaSafetyScanRecord {
+  mediaId: string;
+  mediaType: 'image' | 'video';
+  status: 'pending' | 'safe' | 'sensitive' | 'review_required' | 'prohibited';
+  confidence: number;
+  categories: string[];
+  blurredRegions: Array<{
+    xPct: number;
+    yPct: number;
+    wPct: number;
+    hPct: number;
+    label: string;
+  }>;
+  explanation: string;
+  provider: string;
+  reviewedByAdmin: boolean;
+  reviewedByUid?: string | null;
+  updatedAt: string;
+}
+
+function rowToMediaSafetyScan(row: SqlRow): MediaSafetyScanRecord {
+  let categories: string[] = [];
+  let blurredRegions: MediaSafetyScanRecord['blurredRegions'] = [];
+  try {
+    const parsedCats = JSON.parse(String(row.categories_json || '[]'));
+    if (Array.isArray(parsedCats)) categories = parsedCats.map((c) => String(c));
+  } catch {
+    categories = [];
+  }
+  try {
+    const parsedBoxes = JSON.parse(String(row.blurred_regions_json || '[]'));
+    if (Array.isArray(parsedBoxes)) {
+      blurredRegions = parsedBoxes
+        .filter((b) => b && Number.isFinite(Number(b.wPct)) && Number.isFinite(Number(b.hPct)))
+        .map((b) => ({
+          xPct: Number(b.xPct) || 0,
+          yPct: Number(b.yPct) || 0,
+          wPct: Number(b.wPct) || 100,
+          hPct: Number(b.hPct) || 100,
+          label: String(b.label || 'sensitive region'),
+        }));
+    }
+  } catch {
+    blurredRegions = [];
+  }
+  const rawStatus = String(row.status || 'pending');
+  const status: MediaSafetyScanRecord['status'] =
+    rawStatus === 'safe' ||
+    rawStatus === 'sensitive' ||
+    rawStatus === 'review_required' ||
+    rawStatus === 'prohibited'
+      ? rawStatus
+      : 'pending';
+  return {
+    mediaId: String(row.media_id),
+    mediaType: String(row.media_type) === 'video' ? 'video' : 'image',
+    status,
+    confidence: Math.max(0, Math.min(1, Number(row.confidence) || 0)),
+    categories,
+    blurredRegions,
+    explanation: String(row.explanation || ''),
+    provider: String(row.provider || ''),
+    reviewedByAdmin: Number(row.reviewed_by_admin || 0) === 1,
+    reviewedByUid: row.reviewed_by_uid ? String(row.reviewed_by_uid) : null,
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function getMediaSafetyScan(mediaId: string): MediaSafetyScanRecord | null {
+  const cleanId = String(mediaId || '').trim();
+  if (!cleanId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM media_safety_scans WHERE media_id = ? LIMIT 1')
+    .get(cleanId) as SqlRow | undefined;
+  return row ? rowToMediaSafetyScan(row) : null;
+}
+
+export function upsertMediaSafetyScan(params: {
+  mediaId: string;
+  mediaType?: 'image' | 'video';
+  status: MediaSafetyScanRecord['status'];
+  confidence?: number;
+  categories?: string[];
+  blurredRegions?: MediaSafetyScanRecord['blurredRegions'];
+  explanation?: string;
+  provider?: string;
+  reviewedByAdmin?: boolean;
+  reviewedByUid?: string | null;
+}): MediaSafetyScanRecord {
+  const cleanId = String(params.mediaId || '').trim();
+  const now = new Date().toISOString();
+  const db = getSqlDb();
+  db.prepare(
+    `INSERT INTO media_safety_scans (
+       media_id, media_type, status, confidence, categories_json,
+       blurred_regions_json, explanation, provider, reviewed_by_admin,
+       reviewed_by_uid, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(media_id) DO UPDATE SET
+       media_type = excluded.media_type,
+       status = excluded.status,
+       confidence = excluded.confidence,
+       categories_json = excluded.categories_json,
+       blurred_regions_json = excluded.blurred_regions_json,
+       explanation = excluded.explanation,
+       provider = excluded.provider,
+       reviewed_by_admin = excluded.reviewed_by_admin,
+       reviewed_by_uid = excluded.reviewed_by_uid,
+       updated_at = excluded.updated_at`
+  ).run(
+    cleanId,
+    params.mediaType === 'video' ? 'video' : 'image',
+    params.status,
+    Math.max(0, Math.min(1, Number(params.confidence) || 0)),
+    JSON.stringify(params.categories || []),
+    JSON.stringify(params.blurredRegions || []),
+    String(params.explanation || '').slice(0, 260),
+    String(params.provider || ''),
+    params.reviewedByAdmin ? 1 : 0,
+    params.reviewedByUid || null,
+    now
+  );
+  return {
+    mediaId: cleanId,
+    mediaType: params.mediaType === 'video' ? 'video' : 'image',
+    status: params.status,
+    confidence: Math.max(0, Math.min(1, Number(params.confidence) || 0)),
+    categories: params.categories || [],
+    blurredRegions: params.blurredRegions || [],
+    explanation: String(params.explanation || '').slice(0, 260),
+    provider: String(params.provider || ''),
+    reviewedByAdmin: Boolean(params.reviewedByAdmin),
+    reviewedByUid: params.reviewedByUid || null,
+    updatedAt: now,
+  };
+}
+
+export function listPendingMediaSafetyReviews(limit = 50): MediaSafetyScanRecord[] {
+  const db = getSqlDb();
+  const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  const rows = db
+    .prepare(
+      `SELECT * FROM media_safety_scans
+       WHERE status IN ('review_required', 'sensitive', 'prohibited')
+       ORDER BY updated_at DESC
+       LIMIT ?`
+    )
+    .all(safeLimit) as SqlRow[];
+  return rows.map(rowToMediaSafetyScan);
+}
+
+
 
 
 

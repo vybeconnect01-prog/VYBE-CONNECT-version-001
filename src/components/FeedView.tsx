@@ -33,6 +33,7 @@ import {
   VybeTopSyncBar,
   useElasticPullToRefresh,
 } from './VybeRefreshSystem';
+import { VideoSubtitlesOverlay } from './VideoSubtitlesOverlay';
 import {
   recoverPostMediaUrl,
   requestPrivateMediaStreamUrl,
@@ -227,6 +228,7 @@ interface ManagedFeedVideoProps {
   hasAttachedAudio?: boolean;
   dataSaverEnabled?: boolean;
   isMarkedUnavailable?: boolean;
+  isCreator?: boolean;
   onFirstFrameReady?: (postId: string) => void;
   width?: number;
   height?: number;
@@ -337,6 +339,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   hasAttachedAudio = false,
   dataSaverEnabled = false,
   isMarkedUnavailable = false,
+  isCreator = false,
   onFirstFrameReady,
   width,
   height,
@@ -392,6 +395,7 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   } | null>(null);
   const [stallCount, setStallCount] = useState(0);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [ccMenuOpen, setCcMenuOpen] = useState(false);
   const [progressCurrentSec, setProgressCurrentSec] = useState(0);
   const [progressDurationSec, setProgressDurationSec] = useState(0);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -621,12 +625,15 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     }
   }, [postId, playbackScope, src, clearWatchdog]);
 
-  // Close quality popover whenever this slide loses focus
+  // Close quality and CC popovers whenever this slide loses focus
   useEffect(() => {
     if (!isActive && qualityMenuOpen) {
       setQualityMenuOpen(false);
     }
-  }, [isActive, qualityMenuOpen]);
+    if (!isActive && ccMenuOpen) {
+      setCcMenuOpen(false);
+    }
+  }, [isActive, qualityMenuOpen, ccMenuOpen]);
 
   // Fetch freshly generated background renditions once for active videos with a mediaId
   useEffect(() => {
@@ -1371,6 +1378,32 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
           <span>Tap for sound</span>
         </button>
       )}
+      {isActive && !videoError && resolvedSrc && (
+        <VideoSubtitlesOverlay
+          videoId={postId}
+          mediaUrl={resolvedSrc}
+          videoRef={videoRef}
+          isActive={isActive}
+          isCreator={isCreator}
+          menuOpen={ccMenuOpen}
+          onToggleMenu={() => {
+            setQualityMenuOpen(false);
+            setCcMenuOpen((prev) => !prev);
+          }}
+          onCloseMenu={() => setCcMenuOpen(false)}
+          controlContainerClassName={`absolute z-26 flex flex-col items-end ${
+            qualityOptions.length > 0 && onQualityPreferenceChange ? 'right-[92px]' : 'right-3'
+          } ${
+            isTrendingHeader
+              ? (autoplayMuted || !soundEnabled) && !isPaused
+                ? 'top-[max(160px,calc(env(safe-area-inset-top)+156px))]'
+                : 'top-[max(122px,calc(env(safe-area-inset-top)+118px))]'
+              : (autoplayMuted || !soundEnabled) && !isPaused
+              ? 'top-[max(122px,calc(env(safe-area-inset-top)+116px))]'
+              : 'top-[max(84px,calc(env(safe-area-inset-top)+78px))]'
+          }`}
+        />
+      )}
       {isActive && !videoError && resolvedSrc && qualityOptions.length > 0 && onQualityPreferenceChange && (
         <div
           onClick={(e) => e.stopPropagation()}
@@ -1812,6 +1845,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               hasAttachedAudio={Boolean(post.soundUrl || post.soundId)}
               dataSaverEnabled={dataSaverEnabled}
               isMarkedUnavailable={isVideoUnavailable}
+              isCreator={Boolean(post.isMine)}
               onFirstFrameReady={onFirstFrameReady}
               width={post.width}
               height={post.height}

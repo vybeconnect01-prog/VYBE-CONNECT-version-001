@@ -563,6 +563,28 @@ service cloud.firestore {
         data.expiresAt is timestamp;
     }
 
+    function isValidUserLanguagePreferences(data) {
+      return data.keys().hasAll([
+          'preferredLanguage', 'originalLanguage',
+          'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn'
+        ]) &&
+        data.keys().hasOnly([
+          'preferredLanguage', 'originalLanguage',
+          'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn',
+          'updatedAt'
+        ]) &&
+        data.preferredLanguage is string &&
+        data.preferredLanguage.size() >= 2 && data.preferredLanguage.size() <= 16 &&
+        data.preferredLanguage.matches('^[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?$') &&
+        data.originalLanguage is string &&
+        data.originalLanguage.size() >= 2 && data.originalLanguage.size() <= 16 &&
+        data.originalLanguage.matches('^(auto|[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?)$') &&
+        data.autoTranslateComments is bool &&
+        data.autoTranslateSubtitles is bool &&
+        data.defaultSubtitlesOn is bool &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 40));
+    }
+
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
       allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
@@ -618,6 +640,21 @@ service cloud.firestore {
             )
           );
         allow delete: if false;
+      }
+
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) && isValidId(prefId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isValidId(userId) && prefId == 'language' && isOwner(userId) &&
+          isValidUserLanguagePreferences(incoming());
+        allow update: if isValidId(userId) && prefId == 'language' && isOwner(userId) &&
+          isValidUserLanguagePreferences(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'preferredLanguage', 'originalLanguage',
+            'autoTranslateComments', 'autoTranslateSubtitles', 'defaultSubtitlesOn',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && prefId == 'language' && isOwner(userId);
       }
 
       match /fcmTokens/{tokenId} {

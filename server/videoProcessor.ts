@@ -1281,3 +1281,79 @@ export function sendFileWithByteRange(
   });
   stream.pipe(res);
 }
+
+/**
+ * Extract a lightweight 16 kHz mono MP3 audio track from a local video file for
+ * asynchronous speech-to-text subtitle generation without modifying the original media.
+ */
+export async function extractMonoAudioForSubtitles(params: {
+  videoFilePath: string;
+  maxDurationSec?: number;
+}): Promise<{ ok: boolean; audioBuffer?: Buffer; mimeType?: string; error?: string }> {
+  const { videoFilePath, maxDurationSec = 180 } = params;
+  if (!videoFilePath || !fs.existsSync(videoFilePath)) {
+    return { ok: false, error: 'Source video file is not available locally for audio extraction.' };
+  }
+
+  const tmpDir = path.join(path.dirname(videoFilePath), '.subtitle_tmp');
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+  } catch {
+    return { ok: false, error: 'Unable to create temporary audio directory.' };
+  }
+
+  const outPath = path.join(
+    tmpDir,
+    `sub_audio_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp3`
+  );
+  const clampedDur = Math.max(5, Math.min(600, Math.round(maxDurationSec)));
+
+  return new Promise((resolve) => {
+    execFile(
+      FFMPEG_BIN,
+      [
+        '-y',
+        '-i',
+        videoFilePath,
+        '-vn',
+        '-t',
+        String(clampedDur),
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        '-f',
+        'mp3',
+        outPath,
+      ],
+      { timeout: 45_000, maxBuffer: 2 * 1024 * 1024 },
+      (err) => {
+        try {
+          if (err || !fs.existsSync(outPath)) {
+            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+            resolve({ ok: false, error: 'Could not extract audio track from video.' });
+            return;
+          }
+          const stat = fs.statSync(outPath);
+          if (stat.size < 128 || stat.size > 8 * 1024 * 1024) {
+            fs.unlinkSync(outPath);
+            resolve({ ok: false, error: 'Extracted audio track is empty or exceeds size limit.' });
+            return;
+          }
+          const audioBuffer = fs.readFileSync(outPath);
+          fs.unlinkSync(outPath);
+          resolve({ ok: true, audioBuffer, mimeType: 'audio/mp3' });
+        } catch {
+          try {
+            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+          } catch {
+            // ignore cleanup errors
+          }
+          resolve({ ok: false, error: 'Failed while reading extracted audio.' });
+        }
+      }
+    );
+  });
+}

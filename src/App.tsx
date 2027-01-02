@@ -238,6 +238,8 @@ import {
   subscribeForegroundFcmMessages,
   unregisterFcmToken,
 } from './lib/notifications';
+import { notificationFeedback } from './lib/notificationFeedback';
+import { getCurrentNotificationPreferences } from './hooks/useNotificationPreferences';
 import { formatFirebaseAuthError } from './lib/authErrors';
 import {
   isOfficialVybeAccount,
@@ -1465,6 +1467,12 @@ export default function App() {
   const pushSystemOsNotification = useCallback(
     (title: string, body: string, tag?: string, threadId?: string) => {
       const dedupKey = tag || `${title}:${body}`;
+      notificationFeedback.notify({
+        category: threadId ? 'direct_message' : 'system_announcement',
+        eventId: dedupKey,
+        threadId: threadId || null,
+        prefs: getCurrentNotificationPreferences(),
+      });
       showSystemMessageNotification({
         dedupKey,
         title,
@@ -1480,6 +1488,29 @@ export default function App() {
     },
     []
   );
+
+  // Unlock Web Audio API on first gesture and drive incoming video/voice call ringtones.
+  useEffect(() => {
+    const unlock = () => notificationFeedback.unlockAudio();
+    window.addEventListener('pointerdown', unlock, { passive: true, once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, []);
+
+  useEffect(() => {
+    const inActiveCall = Boolean(acceptedInboxCall || acceptedDiscoverCall);
+    notificationFeedback.setInActiveCall(inActiveCall);
+    if (incomingCall && !inActiveCall) {
+      notificationFeedback.startIncomingRingtone(
+        incomingCall.mode === 'video' ? 'video' : 'voice',
+        getCurrentNotificationPreferences()
+      );
+      return () => {
+        notificationFeedback.stopIncomingRingtone();
+      };
+    }
+    notificationFeedback.stopIncomingRingtone();
+    return undefined;
+  }, [incomingCall, acceptedInboxCall, acceptedDiscoverCall]);
 
   const showInAppMessageBanner = useCallback(
     (params: {
@@ -9839,6 +9870,7 @@ export default function App() {
     isPrivate,
     clientRequestId,
     asDraft,
+    subtitleDraft,
   }: {
     caption: string;
     sound: string;
@@ -9871,6 +9903,12 @@ export default function App() {
     isPrivate?: boolean;
     clientRequestId?: string;
     asDraft?: boolean;
+    subtitleDraft?: {
+      content: string;
+      fileName: string;
+      languageCode: string;
+      cueCount: number;
+    };
   }): Promise<{ ok: boolean; error?: string }> => {
     if (asDraft) {
       setCreateModalOpen(false);
@@ -10153,6 +10191,43 @@ export default function App() {
           if (Array.isArray(sd?.sounds)) setStoredSounds(sd.sounds);
         })
         .catch(() => {});
+    }
+
+    // Non-blocking subtitle upload or async automatic caption generation after publish.
+    if (newPost.mediaType === 'video' && fbUser) {
+      void (async () => {
+        try {
+          const token = await fbUser.getIdToken();
+          if (subtitleDraft?.content) {
+            await fetch(`/api/videos/${encodeURIComponent(newPost.id)}/subtitles/upload`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                content: subtitleDraft.content,
+                languageCode: subtitleDraft.languageCode || 'en',
+              }),
+            });
+          } else if (!newPost.isPrivate && newPost.mediaUrl) {
+            await fetch(`/api/videos/${encodeURIComponent(newPost.id)}/subtitles/generate`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                mediaUrl: newPost.mediaUrl,
+                durationSec: newPost.durationSec,
+                languageHint: 'auto',
+              }),
+            });
+          }
+        } catch {
+          // Keep publishing non-blocking; users can also generate/upload from the CC menu.
+        }
+      })();
     }
     return { ok: true };
   };
